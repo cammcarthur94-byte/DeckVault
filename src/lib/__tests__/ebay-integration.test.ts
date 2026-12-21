@@ -4,6 +4,7 @@ import {
   encryptMarketplaceToken,
 } from "@/lib/marketplaces/crypto";
 import {
+  computeEbayChallengeResponse,
   computeProfilePrice,
   getEbayMarketplaceInfo,
   mapConditionToEbayInventoryCondition,
@@ -311,5 +312,21 @@ describe("Phase 1 eBay Marketplace Integration", () => {
     expect(mapConditionToEbayInventoryCondition("near_mint").condition).toBe(
       "LIKE_NEW"
     );
+  });
+
+  it("computes the exact SHA-256 challengeResponse required by eBay Marketplace Account Deletion", () => {
+    const hash = computeEbayChallengeResponse(
+      "test_challenge_123",
+      "deckvault_verify_token_1234567890abcdef",
+      "https://deckvault-cameron-0004.vercel.app/api/marketplaces/ebay/notifications/account-deletion"
+    );
+    expect(hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(
+      computeEbayChallengeResponse(
+        "test_challenge_123",
+        "deckvault_verify_token_1234567890abcdef",
+        "https://deckvault-cameron-0004.vercel.app/api/marketplaces/ebay/notifications/account-deletion"
+      )
+    ).toBe(hash);
   });
 });

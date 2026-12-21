@@ -1,9 +1,27 @@
+import { createHash } from "crypto";
 import type {
   ListingDraftInput,
   SellingProfilePricingStrategy,
 } from "@/lib/marketplaces/types";
 
 export const EBAY_MAX_TITLE_LENGTH = 80;
+
+/**
+ * Computes eBay's required SHA-256 challengeResponse for Marketplace Account
+ * Deletion / Closure endpoint verification:
+ * SHA256(challengeCode + verificationToken + endpointUrl)
+ */
+export function computeEbayChallengeResponse(
+  challengeCode: string,
+  verificationToken: string,
+  endpointUrl: string
+): string {
+  return createHash("sha256")
+    .update(challengeCode)
+    .update(verificationToken)
+    .update(endpointUrl)
+    .digest("hex");
+}
 
 export interface EbayMarketplaceInfo {
   regionCode: string;
