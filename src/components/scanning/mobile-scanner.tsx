@@ -58,6 +58,12 @@ type MobileLoadState =
   | "connection_failed"
   | "ready";
 
+interface PendingFinishPrompt {
+  id: string;
+  cardName: string;
+  availableFinishes: string[];
+}
+
 interface RecentUpload {
   id: string;
   fileName: string;
@@ -97,6 +103,10 @@ export function MobileScanner({ token }: { token: string }) {
   const [backFile, setBackFile] = useState<File | null>(null);
   const [recent, setRecent] = useState<RecentUpload[]>([]);
   const [inFlightCount, setInFlightCount] = useState(0);
+  const [pendingFinish, setPendingFinish] = useState<PendingFinishPrompt | null>(null);
+  const [verifyingFinish, setVerifyingFinish] = useState(false);
+  const [showManualFinishPicker, setShowManualFinishPicker] = useState(false);
+  const [finishVerifyMsg, setFinishVerifyMsg] = useState<string | null>(null);
 
   // Continuous live camera viewfinder state
   const [cameraActive, setCameraActive] = useState(false);
@@ -150,6 +160,9 @@ export function MobileScanner({ token }: { token: string }) {
         }
         if (active) {
           setSession(json.session);
+          if (json.pendingFinishItem) {
+            setPendingFinish(json.pendingFinishItem);
+          }
           setLoadState("ready");
         }
       } catch {
@@ -472,6 +485,99 @@ export function MobileScanner({ token }: { token: string }) {
     }
   }
 
+  async function checkPendingFinishConfirmation() {
+    try {
+      const res = await fetch(`/api/scanning/mobile/${token}`);
+      if (!res.ok) return;
+      const json = await res.json().catch(() => ({}));
+      if (json.pendingFinishItem) {
+        setPendingFinish(json.pendingFinishItem);
+        setShowManualFinishPicker(false);
+        setFinishVerifyMsg(null);
+      }
+    } catch {
+      // Non-blocking check
+    }
+  }
+
+  async function runMultiAngleFinishVerification() {
+    if (!pendingFinish || !videoRef.current || !videoReady || verifyingFinish) return;
+    setVerifyingFinish(true);
+    setFinishVerifyMsg("Gently tilt the card...");
+    try {
+      const video = videoRef.current;
+      const canvas = document.createElement("canvas");
+      const scale = Math.min(1, 720 / Math.max(1, video.videoWidth));
+      canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+      canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("Canvas unavailable");
+
+      const blobs: Blob[] = [];
+      for (let i = 0; i < 4; i += 1) {
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        const blob = await new Promise<Blob | null>((resolve) =>
+          canvas.toBlob(resolve, "image/jpeg", 0.85)
+        );
+        if (blob) blobs.push(blob);
+        if (i < 3) await new Promise((r) => setTimeout(r, 300));
+      }
+
+      const fd = new FormData();
+      fd.append("qrToken", token);
+      blobs.forEach((b, idx) => fd.append("frames", b, `tilt-${idx}.jpg`));
+
+      const res = await fetch(
+        `/api/scanning/items/${pendingFinish.id}/verify-finish`,
+        { method: "POST", body: fd }
+      );
+      const json = await res.json().catch(() => ({}));
+      if (res.ok && json.verified && json.finish) {
+        setFinishVerifyMsg(`Verified finish: ${json.finish}`);
+        setPendingFinish(null);
+      } else {
+        setFinishVerifyMsg("Still uncertain — select the finish manually below.");
+        setShowManualFinishPicker(true);
+      }
+    } catch {
+      setFinishVerifyMsg("Could not capture tilt frames — select manually.");
+      setShowManualFinishPicker(true);
+    } finally {
+      setVerifyingFinish(false);
+    }
+  }
+
+  async function selectManualFinishOnMobile(finishValue: string) {
+    if (!pendingFinish) return;
+    setVerifyingFinish(true);
+    try {
+      const fd = new FormData();
+      fd.append("qrToken", token);
+      fd.append("manualFinish", finishValue);
+      const res = await fetch(
+        `/api/scanning/items/${pendingFinish.id}/verify-finish`,
+        { method: "POST", body: fd }
+      );
+      if (res.ok) {
+        setFinishVerifyMsg(`Confirmed finish: ${finishValue}`);
+        setPendingFinish(null);
+        setShowManualFinishPicker(false);
+      }
+    } finally {
+      setVerifyingFinish(false);
+    }
+  }
+
+  useEffect(() => {
+    if (inFlightCount === 0 && recent.some((r) => r.status === "done")) {
+      const timer = setTimeout(() => {
+        checkPendingFinishConfirmation();
+      }, 4500);
+      return () => clearTimeout(timer);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inFlightCount, recent.length]);
+
   function stopLiveCamera() {
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
@@ -781,6 +887,80 @@ export function MobileScanner({ token }: { token: string }) {
 
                 {cameraError && (
                   <p className="text-xs text-destructive">{cameraError}</p>
+                )}
+
+                {pendingFinish && (
+                  <div className="rounded-lg border border-amber-300 bg-amber-50/90 dark:bg-amber-950/30 p-3 space-y-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <p className="text-xs font-semibold">
+                          Finish Needs Confirmation
+                        </p>
+                        <p className="text-[11px] text-muted-foreground">
+                          <span className="font-medium text-foreground">
+                            {pendingFinish.cardName}
+                          </span>{" "}
+                          may be {pendingFinish.availableFinishes.join(" or ")}. Move
+                          your phone slightly to capture the foil pattern.
+                        </p>
+                      </div>
+                    </div>
+                    {finishVerifyMsg && (
+                      <p className="text-[11px] font-medium text-amber-800 dark:text-amber-200">
+                        {finishVerifyMsg}
+                      </p>
+                    )}
+                    {!showManualFinishPicker ? (
+                      <div className="flex items-center gap-2">
+                        {cameraActive && videoReady && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            className="h-8 text-xs flex-1"
+                            disabled={verifyingFinish}
+                            onClick={runMultiAngleFinishVerification}
+                          >
+                            {verifyingFinish ? (
+                              <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                            ) : null}
+                            {verifyingFinish ? "Tilting..." : "Verify Finish"}
+                          </Button>
+                        )}
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-8 text-xs flex-1"
+                          disabled={verifyingFinish}
+                          onClick={() => setShowManualFinishPicker(true)}
+                        >
+                          Select Manually
+                        </Button>
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap gap-1.5">
+                        {pendingFinish.availableFinishes.map((fin) => (
+                          <Button
+                            key={fin}
+                            type="button"
+                            size="sm"
+                            variant="secondary"
+                            className="h-7 text-[11px]"
+                            disabled={verifyingFinish}
+                            onClick={() => selectManualFinishOnMobile(fin)}
+                          >
+                            {fin}
+                          </Button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {!pendingFinish && finishVerifyMsg && (
+                  <p className="text-[11px] text-emerald-700 dark:text-emerald-400 font-medium">
+                    {finishVerifyMsg}
+                  </p>
                 )}
 
                 {cameraActive ? (

@@ -1,3 +1,8 @@
+import type {
+  FoilDetectionResult,
+  VisionRegionalFoilCues,
+} from "@/lib/scanning/foil-detection";
+
 export type CardCondition =
   | "near_mint"
   | "lightly_played"
@@ -106,6 +111,7 @@ export interface VisionExtractionResult {
   isGraded: boolean;
   ocrLines: string[];
   evidence?: VisionEvidence;
+  foilCues?: VisionRegionalFoilCues | null;
   conditionEstimate: ConditionEstimate;
   imageQuality: ImageQualityAssessment;
   raw?: unknown;
@@ -142,6 +148,13 @@ export interface RecognitionDecision {
   imageQualityNotes: string;
   reviewReason: string | null;
   uncertainFields?: string[];
+  foilDetection?: FoilDetectionResult | null;
+  referencePriceRange?: {
+    min: number;
+    max: number;
+    currency: string;
+    source: string | null;
+  } | null;
   extraction: VisionExtractionResult;
   catalogProvider: string;
   processingTimeMs?: number;

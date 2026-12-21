@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import {
   computeImportSummary,
+  isFinishUnconfirmed,
   isItemEligibleForInventory,
   type InventoryLocationOption,
   type ScanItemRecord,
@@ -81,6 +82,13 @@ export function AddToInventoryDialog({
   const summary = useMemo(() => computeImportSummary(items), [items]);
   const eligibleIds = useMemo(
     () => items.filter(isItemEligibleForInventory).map((i) => i.id),
+    [items]
+  );
+  const unconfirmedFinishCount = useMemo(
+    () =>
+      items.filter(
+        (i) => isItemEligibleForInventory(i) && isFinishUnconfirmed(i)
+      ).length,
     [items]
   );
 
@@ -326,6 +334,21 @@ export function AddToInventoryDialog({
                   Verified Only
                 </Badge>
               </div>
+              {unconfirmedFinishCount > 0 && (
+                <div className="col-span-2 flex items-start gap-2 rounded-md border border-amber-400/50 bg-amber-50/70 dark:bg-amber-950/30 p-2.5 text-xs text-amber-800 dark:text-amber-200">
+                  <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                  <p>
+                    <span className="font-semibold">
+                      {unconfirmedFinishCount} card
+                      {unconfirmedFinishCount === 1 ? "" : "s"}
+                    </span>{" "}
+                    still {unconfirmedFinishCount === 1 ? "has" : "have"} an
+                    unconfirmed finish. They will be imported with market price
+                    unassigned and automatic repricing paused until you confirm
+                    their finish.
+                  </p>
+                </div>
+              )}
             </div>
 
             {summary.willBeAdded === 0 && (

@@ -337,6 +337,16 @@ export async function POST(request: Request) {
       .toUpperCase();
     const sku = `${prefix}-${gameCode}-${skuToken}`;
 
+    const foilDet =
+      visionObj.foilDetection && typeof visionObj.foilDetection === "object"
+        ? (visionObj.foilDetection as Record<string, unknown>)
+        : null;
+    const finishUnconfirmed =
+      !item.finish_override &&
+      (foilDet?.verification_status === "needs_review" ||
+        foilDet?.verification_status === "unknown" ||
+        foilDet?.verification_status === "likely");
+
     const { data: invItem, error: invErr } = await supabase
       .from("inventory_items")
       .insert({
@@ -350,14 +360,19 @@ export async function POST(request: Request) {
         printing: card.printing,
         language: item.language_override || card.language || "en",
         rarity: effectiveRarity,
-        finish: item.finish_override || card.finish,
+        finish: item.finish_override || (finishUnconfirmed ? "unknown" : card.finish),
         condition: effectiveCondition,
         quantity: effectiveQuantity,
         reserved_quantity: 0,
-        estimated_market_value: item.market_price_snapshot,
+        estimated_market_value: finishUnconfirmed
+          ? null
+          : item.market_price_snapshot,
         currency: item.currency || tenant.activeBusiness.base_currency || "USD",
         location_id: effectiveLocationId,
         listing_status: "unlisted",
+        notes: finishUnconfirmed
+          ? "Finish needs confirmation — exact variant pricing and automatic repricing paused."
+          : null,
       })
       .select("id")
       .single();

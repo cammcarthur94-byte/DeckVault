@@ -35,6 +35,13 @@ Return ONLY valid JSON matching this schema:
   "raritySymbol": string | null,
   "language": "en" | "ja" | "fr" | "de" | "es" | "it" | "pt" | "ko" | "zh" | null,
   "finishHint": "non-foil" | "foil" | "holo" | "reverse_holo" | "etched" | null,
+  "foilRegions": {
+    "artworkFoil": boolean | null,
+    "bodyOrTextBoxFoil": boolean | null,
+    "fullCardFoil": boolean | null,
+    "texturedSurface": boolean | null,
+    "specialFoilPattern": string | null
+  },
   "editionHint": "1st_edition" | "unlimited" | "shadowless" | "promo" | null,
   "variantHints": string[],
   "copyrightYear": number | null,
@@ -59,8 +66,14 @@ Strict Evidence Rules:
   * Lorcana: report bottom-center icon ("grey circle", "white book", "bronze triangle", "silver diamond", "gold pentagon", "rainbow hexagon").
   * Yu-Gi-Oh!: report visible foil/name-lettering rarity ONLY if unmistakably clear (e.g. gold name + foil art = "Ultra Rare", silver name = "Rare", diagonal holo + silver/secret name = "Secret Rare", 25th watermark = "Quarter Century Secret Rare"). If lighting makes foil tier uncertain, leave raritySymbol null and add "raritySymbol" to uncertainFields!
   * Riftbound: report printed rarity text/icon if visible, else null.
-- Finish & edition hints (BE CONSERVATIVE — leave null if unsure!):
-  * Only set finishHint when clearly visible: "reverse_holo" ONLY when the card body/text box (outside the art box) has a visible metallic/patterned sheen; "holo"/"foil" when artwork/card clearly has holographic foil; "non-foil" when clearly matte/flat. If lighting glare makes finish uncertain, set finishHint to null and add "finishHint" to uncertainFields.
+- Finish, regional foil cues & edition hints (BE CONSERVATIVE — leave null if unsure!):
+  * Inspect foil BY LOCATION in "foilRegions":
+    - artworkFoil: true ONLY if holographic shine/pattern is visibly inside the illustration box.
+    - bodyOrTextBoxFoil: true ONLY if metallic/holo sheen or energy/pattern foil is visibly on the card body or text box OUTSIDE the illustration (typical Pokémon Reverse Holo).
+    - fullCardFoil: true ONLY if foil covers both artwork and borders/body.
+    - texturedSurface: true ONLY if etched/fingerprint/embossed foil ridges are visibly present.
+    - specialFoilPattern: name any clearly visible pattern (e.g. "Poké Ball", "Master Ball", "Cosmos", "Shattered Ice", "Confetti", "Surge", "Etched"), else null.
+  * Do NOT treat flat white lamp glare as foil. If lighting makes any foilRegion or finishHint uncertain, return null and add "finishHint" to uncertainFields.
   * Only set editionHint to "1st_edition" or "shadowless" when that literal stamp/layout is visibly present. For modern/standard cards or promos, leave editionHint as null (put "promo" in variantHints instead).
 - Read cardName (exact printed card title ONLY — never include HP, stage, or attack text; use straight ASCII apostrophe '), cardNumber (exact printed numerator/denominator e.g. "69/100", "062/193", "LOB-EN001", "SWSH039"), and copyrightYear directly from the image.
 - Keep identifierLines to at most 4 short strings (title, collector number, set code, copyright year ONLY — never rules/flavor text).
@@ -77,6 +90,13 @@ interface RawVisionJson {
   raritySymbol?: string | null;
   language?: string | null;
   finishHint?: string | null;
+  foilRegions?: {
+    artworkFoil?: boolean | null;
+    bodyOrTextBoxFoil?: boolean | null;
+    fullCardFoil?: boolean | null;
+    texturedSurface?: boolean | null;
+    specialFoilPattern?: string | null;
+  } | null;
   editionHint?: string | null;
   variantHints?: string[];
   copyrightYear?: number | string | null;
@@ -298,6 +318,26 @@ function parseVisionJson(
       uncertainFields,
       modelUsed: modelUsed ?? null,
       usedEnlargedCrops,
+    },
+    foilCues: {
+      artworkFoil:
+        typeof parsed.foilRegions?.artworkFoil === "boolean"
+          ? parsed.foilRegions.artworkFoil
+          : null,
+      bodyOrTextBoxFoil:
+        typeof parsed.foilRegions?.bodyOrTextBoxFoil === "boolean"
+          ? parsed.foilRegions.bodyOrTextBoxFoil
+          : null,
+      fullCardFoil:
+        typeof parsed.foilRegions?.fullCardFoil === "boolean"
+          ? parsed.foilRegions.fullCardFoil
+          : null,
+      texturedSurface:
+        typeof parsed.foilRegions?.texturedSurface === "boolean"
+          ? parsed.foilRegions.texturedSurface
+          : null,
+      specialFoilPattern: parsed.foilRegions?.specialFoilPattern?.trim() || null,
+      finishHint: parsed.finishHint?.trim() || null,
     },
     conditionEstimate: isAdequate ? cond : "review_required",
     imageQuality: {

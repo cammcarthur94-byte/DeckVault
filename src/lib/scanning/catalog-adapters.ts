@@ -866,7 +866,14 @@ interface TcgdexCardDetail {
     reverse?: boolean;
     holo?: boolean;
     firstEdition?: boolean;
+    wPromo?: boolean;
   };
+  variants_detailed?: Array<{
+    type?: string;
+    subtype?: string;
+    foil?: string;
+    size?: string;
+  }>;
   pricing?: {
     tcgplayer?: {
       unit?: string;
@@ -1317,6 +1324,23 @@ async function searchPokemonTcgdex(
     if (d.variants?.holo) availableFinishes.push("holofoil");
     if (d.variants?.reverse) availableFinishes.push("reverseHolofoil");
     if (d.variants?.firstEdition) availableFinishes.push("1stEdition");
+    if (Array.isArray(d.variants_detailed)) {
+      for (const vd of d.variants_detailed) {
+        const sub = (vd.subtype || vd.foil || "").trim();
+        if (!sub) continue;
+        const normalizedSub = sub.toLowerCase();
+        if (
+          normalizedSub !== "normal" &&
+          normalizedSub !== "holo" &&
+          normalizedSub !== "reverse" &&
+          normalizedSub !== "standard" &&
+          !availableFinishes.some((f) => f.toLowerCase() === normalizedSub)
+        ) {
+          availableFinishes.push(sub);
+        }
+      }
+    }
+    const variantCoverageIncomplete = availableFinishes.length === 0;
     if (availableFinishes.length === 0) availableFinishes.push("normal");
 
     const matchedFinish = matchesFinishFilter(
@@ -1371,6 +1395,8 @@ async function searchPokemonTcgdex(
       priceRetrievedAt: extractedPricing.priceRetrievedAt,
       metadata: {
         availableFinishes,
+        variantCoverageIncomplete,
+        variantsDetailed: d.variants_detailed ?? null,
         finishPrices: extractedPricing.finishPrices,
         artist: d.illustrator ?? null,
       },

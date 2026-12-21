@@ -159,6 +159,65 @@ export async function PATCH(
   }
   if (parsed.data.finishOverride !== undefined) {
     updates.finish_override = parsed.data.finishOverride;
+    if (parsed.data.finishOverride) {
+      const existingVision =
+        (updates.vision_raw as Record<string, unknown> | undefined) ??
+        (existingItem.vision_raw && typeof existingItem.vision_raw === "object"
+          ? (existingItem.vision_raw as Record<string, unknown>)
+          : {});
+      const prevFoil =
+        existingVision.foilDetection &&
+        typeof existingVision.foilDetection === "object"
+          ? (existingVision.foilDetection as Record<string, unknown>)
+          : {};
+      updates.vision_raw = {
+        ...existingVision,
+        foilDetection: {
+          ...prevFoil,
+          catalog_finish_label: parsed.data.finishOverride,
+          finish_confidence: 1,
+          verification_status: "verified",
+          requires_multi_angle_hint: false,
+          finish_evidence: [
+            ...(Array.isArray(prevFoil.finish_evidence)
+              ? (prevFoil.finish_evidence as string[])
+              : []),
+            `Manually confirmed finish: ${parsed.data.finishOverride}`,
+          ].slice(-4),
+        },
+      };
+
+      // Phase 9: Unlock exact variant price for the confirmed finish from catalog metadata
+      if (existingItem.matched_catalog_id) {
+        const { data: catCard } = await supabase
+          .from("card_catalog")
+          .select("metadata")
+          .eq("id", existingItem.matched_catalog_id)
+          .maybeSingle();
+        const meta =
+          catCard?.metadata && typeof catCard.metadata === "object"
+            ? (catCard.metadata as Record<string, unknown>)
+            : null;
+        const finishPrices =
+          meta?.finishPrices && typeof meta.finishPrices === "object"
+            ? (meta.finishPrices as Record<string, number | null>)
+            : null;
+        const exactPrice = finishPrices?.[parsed.data.finishOverride];
+        if (typeof exactPrice === "number" && exactPrice > 0) {
+          updates.market_price_snapshot = exactPrice;
+          const refRange = existingVision.referencePriceRange as
+            | { currency?: string; source?: string | null }
+            | undefined;
+          if (refRange?.currency && !existingItem.currency) {
+            updates.currency = refRange.currency;
+          }
+          if (refRange?.source && !existingItem.price_source) {
+            updates.price_source = refRange.source;
+          }
+          updates.price_retrieved_at = new Date().toISOString();
+        }
+      }
+    }
   }
   if (parsed.data.languageOverride !== undefined) {
     updates.language_override = parsed.data.languageOverride;

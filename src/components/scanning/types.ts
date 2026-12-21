@@ -106,6 +106,22 @@ export interface ScanItemRecord {
       confirmedBy: string | null;
       originalAiConfidence: number | null;
     } | null;
+    foilDetection?: {
+      finish_type: string;
+      catalog_finish_label: string | null;
+      finish_confidence: number;
+      finish_evidence: string[];
+      verification_status: "verified" | "likely" | "needs_review" | "unknown";
+      available_finishes: string[];
+      catalog_coverage_complete: boolean;
+      requires_multi_angle_hint: boolean;
+    } | null;
+    referencePriceRange?: {
+      min: number;
+      max: number;
+      currency: string;
+      source: string | null;
+    } | null;
     manualOverrides?: ManualCardOverrides | null;
   } | null;
   created_at: string;
@@ -129,6 +145,12 @@ export type DisplayRecognitionStatus =
   | "unidentified"
   | "processing_error"
   | "processing";
+
+export function isFinishUnconfirmed(item: ScanItemRecord): boolean {
+  if (item.finish_override) return false;
+  const status = item.vision_raw?.foilDetection?.verification_status;
+  return status === "needs_review" || status === "unknown" || status === "likely";
+}
 
 export function resolveDisplayRecognitionStatus(
   item: ScanItemRecord

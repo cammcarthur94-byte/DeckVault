@@ -30,6 +30,7 @@ import {
   formatFinishLabel,
   formatPriceSourceShort,
   formatRarityLabel,
+  isFinishUnconfirmed,
   resolveDisplayRecognitionStatus,
   resolveEffectiveCardFields,
   type InventoryLocationOption,
@@ -236,6 +237,31 @@ export function ScanResultsTable({
     document.addEventListener("mousedown", handleOutside);
     return () => document.removeEventListener("mousedown", handleOutside);
   }, [showColMenu]);
+
+  const [updatingFinishId, setUpdatingFinishId] = useState<string | null>(null);
+
+  async function handleQuickFinishChange(itemId: string, nextFinish: string) {
+    if (!nextFinish) return;
+    setUpdatingFinishId(itemId);
+    try {
+      const res = await fetch(`/api/scanning/items/${itemId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ finishOverride: nextFinish }),
+      });
+      if (!res.ok) {
+        notify({ variant: "error", title: "Could not update finish." });
+        return;
+      }
+      notify({
+        variant: "success",
+        title: `Finish updated to ${formatFinishLabel(nextFinish)}`,
+      });
+      onRefresh();
+    } finally {
+      setUpdatingFinishId(null);
+    }
+  }
 
   // Derive active selections against current items without mutating state in an effect
   const activeSelectedIds = useMemo(() => {
@@ -1467,10 +1493,55 @@ export function ScanResultsTable({
                             ) : (
                               <span className="text-muted-foreground">—</span>
                             )}
-                            {fields.overriddenFields.finish && (
-                              <span className="block text-[9px] text-amber-500 mt-0.5">
-                                Edited
+                            {isFinishUnconfirmed(item) && (
+                              <span className="block text-[9px] font-medium text-amber-600 dark:text-amber-400 mt-0.5">
+                                Finish needs confirmation
                               </span>
+                            )}
+                            {fields.overriddenFields.finish && (
+                              <span className="block text-[9px] text-emerald-600 dark:text-emerald-400 mt-0.5">
+                                Confirmed
+                              </span>
+                            )}
+                            {item.matched_card && (
+                              <select
+                                aria-label="Change Finish"
+                                disabled={updatingFinishId === item.id}
+                                value=""
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  if (val === "__unlisted__") {
+                                    const custom = window.prompt(
+                                      "Enter unlisted finish (e.g. Poké Ball Foil, Master Ball Foil, Cosmos Holo):"
+                                    );
+                                    if (custom && custom.trim()) {
+                                      handleQuickFinishChange(item.id, custom.trim());
+                                    }
+                                  } else if (val) {
+                                    handleQuickFinishChange(item.id, val);
+                                  }
+                                }}
+                                className="mt-1 block w-full max-w-[115px] rounded border bg-background px-1 py-0.5 text-[10px] text-muted-foreground hover:text-foreground"
+                              >
+                                <option value="">
+                                  {updatingFinishId === item.id
+                                    ? "Saving..."
+                                    : "Change Finish"}
+                                </option>
+                                {(
+                                  (item.vision_raw?.foilDetection?.available_finishes
+                                    ?.length ?? 0) > 0
+                                    ? item.vision_raw!.foilDetection!.available_finishes
+                                    : ["normal", "holofoil", "reverseHolofoil", "etched"]
+                                ).map((fin) => (
+                                  <option key={fin} value={fin}>
+                                    {formatFinishLabel(fin)}
+                                  </option>
+                                ))}
+                                <option value="__unlisted__">
+                                  Other / Unlisted...
+                                </option>
+                              </select>
                             )}
                           </td>
                         )}
@@ -1510,6 +1581,22 @@ export function ScanResultsTable({
                                   <p className="break-words text-[10px] text-muted-foreground">
                                     {shortPriceSource}
                                   </p>
+                                )}
+                              </div>
+                            ) : isFinishUnconfirmed(item) ? (
+                              <div title="Confirm the exact physical finish to unlock variant pricing">
+                                <span className="block text-[10px] font-medium text-amber-600 dark:text-amber-400">
+                                  Price needs confirmation
+                                </span>
+                                {item.vision_raw?.referencePriceRange && (
+                                  <span className="block text-[10px] text-muted-foreground">
+                                    Ref: $
+                                    {item.vision_raw.referencePriceRange.min.toFixed(2)}
+                                    {item.vision_raw.referencePriceRange.max >
+                                    item.vision_raw.referencePriceRange.min
+                                      ? `–$${item.vision_raw.referencePriceRange.max.toFixed(2)}`
+                                      : ""}
+                                  </span>
                                 )}
                               </div>
                             ) : (

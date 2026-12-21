@@ -77,11 +77,50 @@ export async function GET(
     return NextResponse.json({ error: readBlock.message }, { status: readBlock.status });
   }
 
+  // Check if the most recently processed card needs multi-angle finish confirmation
+  const { data: recentItems } = await supabase
+    .from("scan_items")
+    .select("id, finish_override, vision_raw, card_catalog:matched_catalog_id(card_name)")
+    .eq("session_id", session.id)
+    .is("finish_override", null)
+    .order("created_at", { ascending: false })
+    .limit(5);
+
+  let pendingFinishItem: {
+    id: string;
+    cardName: string;
+    availableFinishes: string[];
+  } | null = null;
+  for (const row of recentItems ?? []) {
+    const vr =
+      row.vision_raw && typeof row.vision_raw === "object"
+        ? (row.vision_raw as Record<string, unknown>)
+        : null;
+    const fd =
+      vr?.foilDetection && typeof vr.foilDetection === "object"
+        ? (vr.foilDetection as Record<string, unknown>)
+        : null;
+    if (fd?.requires_multi_angle_hint === true) {
+      const catObj = row.card_catalog as { card_name?: string } | null;
+      pendingFinishItem = {
+        id: row.id,
+        cardName:
+          catObj?.card_name ||
+          (typeof vr?.cardName === "string" ? vr.cardName : "Scanned Card"),
+        availableFinishes: Array.isArray(fd.available_finishes)
+          ? (fd.available_finishes as string[])
+          : ["normal", "holofoil", "reverseHolofoil"],
+      };
+      break;
+    }
+  }
+
   return NextResponse.json({
     session: {
       ...session,
       can_upload: session.status === "active" || session.status === "processing",
     },
+    pendingFinishItem,
   });
 }
 

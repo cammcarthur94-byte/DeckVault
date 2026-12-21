@@ -106,6 +106,14 @@ export async function persistRecognitionResult(
     .filter((r): r is NonNullable<typeof r> => r !== null);
 
   const priceCard = decision.bestMatch ?? decision.candidates[0]?.card ?? null;
+  const finishVerified =
+    !decision.foilDetection ||
+    decision.foilDetection.verification_status === "verified";
+  const allowExactPrice =
+    decision.status === "matched" &&
+    decision.verificationTier !== "possible_match" &&
+    decision.verificationTier !== "unidentified" &&
+    finishVerified;
 
   // Run scan_items update and candidate replacement in parallel
   await Promise.all([
@@ -125,30 +133,14 @@ export async function persistRecognitionResult(
         matched_catalog_id: matchedCatalogId,
         confidence_score: decision.confidenceScore,
         condition_estimate: decision.conditionEstimate,
-        market_price_snapshot:
-          decision.status === "matched" &&
-          decision.verificationTier !== "possible_match" &&
-          decision.verificationTier !== "unidentified"
-            ? priceCard?.marketValue ?? null
-            : null,
-        currency:
-          decision.status === "matched" &&
-          decision.verificationTier !== "possible_match" &&
-          decision.verificationTier !== "unidentified"
-            ? priceCard?.currency ?? null
-            : null,
-        price_source:
-          decision.status === "matched" &&
-          decision.verificationTier !== "possible_match" &&
-          decision.verificationTier !== "unidentified"
-            ? priceCard?.priceSource ?? null
-            : null,
-        price_retrieved_at:
-          decision.status === "matched" &&
-          decision.verificationTier !== "possible_match" &&
-          decision.verificationTier !== "unidentified"
-            ? priceCard?.priceRetrievedAt ?? null
-            : null,
+        market_price_snapshot: allowExactPrice
+          ? priceCard?.marketValue ?? null
+          : null,
+        currency: allowExactPrice ? priceCard?.currency ?? null : null,
+        price_source: allowExactPrice ? priceCard?.priceSource ?? null : null,
+        price_retrieved_at: allowExactPrice
+          ? priceCard?.priceRetrievedAt ?? null
+          : null,
         ocr_raw: decision.extraction.ocrLines,
         vision_raw: {
           provider: decision.extraction.provider,
@@ -161,6 +153,21 @@ export async function persistRecognitionResult(
                 : "unidentified"),
           uncertainFields: decision.uncertainFields ?? [],
           evidence: decision.extraction.evidence ?? null,
+          foilDetection: decision.foilDetection
+            ? {
+                finish_type: decision.foilDetection.finish_type,
+                catalog_finish_label: decision.foilDetection.catalog_finish_label,
+                finish_confidence: decision.foilDetection.finish_confidence,
+                finish_evidence: decision.foilDetection.finish_evidence,
+                verification_status: decision.foilDetection.verification_status,
+                available_finishes: decision.foilDetection.available_finishes,
+                catalog_coverage_complete:
+                  decision.foilDetection.catalog_coverage_complete,
+                requires_multi_angle_hint:
+                  decision.foilDetection.requires_multi_angle_hint,
+              }
+            : null,
+          referencePriceRange: decision.referencePriceRange ?? null,
           gameSlug: decision.extraction.gameSlug,
           cardName: decision.extraction.cardName,
           cardNumber: decision.extraction.cardNumber,

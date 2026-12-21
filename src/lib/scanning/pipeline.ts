@@ -16,6 +16,10 @@ import {
   fetchRemoteImageSignature,
 } from "@/lib/scanning/image-compare";
 import { preprocessCardImageForRecognition } from "@/lib/scanning/image-preprocess";
+import {
+  analyzeCardRegionsForFoil,
+  classifyCardFinish,
+} from "@/lib/scanning/foil-detection";
 import type {
   CatalogCardResult,
   RecognitionDecision,
@@ -334,6 +338,82 @@ export async function runHybridRecognitionPipeline(input: {
     decision.reviewReason = catalogResponse.message;
   }
 
+  // 7: Dedicated Foil & Finish Analysis (decoupled from card identity).
+  // Runs local 5-region CV analysis at zero extra AI cost, combined with Vision regional cues
+  // and catalog-verified available finishes.
+  const targetCardForFoil =
+    decision.bestMatch ?? decision.candidates[0]?.card ?? null;
+  if (targetCardForFoil) {
+    let regionalAnalysis = null;
+    try {
+      regionalAnalysis = await analyzeCardRegionsForFoil(
+        preprocessed ? preprocessed.normalizedBuffer : rawFrontBuffer,
+        gameSlug
+      );
+    } catch {
+      regionalAnalysis = null;
+    }
+
+    const foilDetection = classifyCardFinish({
+      gameSlug,
+      catalogCard: targetCardForFoil,
+      regionalAnalysis,
+      visionCues: extraction.foilCues ?? { finishHint: extraction.finishHint },
+      isSingleImage: true,
+    });
+    decision.foilDetection = foilDetection;
+
+    // Compute separate reference price range across all known finishes for display only
+    const finishPricesMap =
+      targetCardForFoil.metadata?.finishPrices &&
+      typeof targetCardForFoil.metadata.finishPrices === "object"
+        ? (targetCardForFoil.metadata.finishPrices as Record<string, number | null>)
+        : null;
+    const allPrices = finishPricesMap
+      ? Object.values(finishPricesMap).filter(
+          (v): v is number => typeof v === "number" && v > 0
+        )
+      : targetCardForFoil.marketValue && targetCardForFoil.marketValue > 0
+        ? [targetCardForFoil.marketValue]
+        : [];
+    if (allPrices.length > 0 && targetCardForFoil.currency) {
+      decision.referencePriceRange = {
+        min: Math.min(...allPrices),
+        max: Math.max(...allPrices),
+        currency: targetCardForFoil.currency,
+        source: targetCardForFoil.priceSource,
+      };
+    }
+
+    // If finish is verified and maps to a catalog finish label, promote its exact variant price
+    if (
+      decision.bestMatch &&
+      foilDetection.verification_status === "verified" &&
+      foilDetection.catalog_finish_label
+    ) {
+      const exactPrice = finishPricesMap?.[foilDetection.catalog_finish_label];
+      decision.bestMatch = {
+        ...decision.bestMatch,
+        finish: foilDetection.catalog_finish_label,
+        marketValue:
+          typeof exactPrice === "number" && exactPrice > 0
+            ? exactPrice
+            : decision.bestMatch.marketValue,
+      };
+    }
+
+    // Update finishConfidence in breakdown from dedicated analyzer
+    if (decision.confidenceBreakdown) {
+      decision.confidenceBreakdown = {
+        ...decision.confidenceBreakdown,
+        finishConfidence:
+          foilDetection.verification_status === "unknown"
+            ? null
+            : foilDetection.finish_confidence,
+      };
+    }
+  }
+
   decision.processingTimeMs = Date.now() - startMs;
   console.info(
     JSON.stringify({
@@ -345,6 +425,8 @@ export async function runHybridRecognitionPipeline(input: {
       setCode,
       raritySymbol: extraction.raritySymbol ?? null,
       finishHint: extraction.finishHint ?? null,
+      finishType: decision.foilDetection?.finish_type ?? null,
+      finishStatus: decision.foilDetection?.verification_status ?? null,
       confidence: decision.confidenceScore,
       candidateCount: decision.candidates.length,
       catalogProvider: decision.catalogProvider,
