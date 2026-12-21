@@ -59,13 +59,47 @@ describe("Phase 9: Real-Data Business Analytics & Reliability", () => {
       ],
     });
 
+    // Default valuation uses Cost Basis (acquisition_cost: 2 * 90 = 180)
     expect(report.inventoryByGame[0]).toMatchObject({
+      key: "POKEMON",
+      units: 2,
+      value: 180,
+    });
+    expect(
+      report.inventoryByValueTier.some((t) => t.key === "No Cost Basis")
+    ).toBe(true);
+
+    // Optional market valuation mode uses estimated_market_value (2 * 150 = 300)
+    const marketReport = computeBusinessAnalytics({
+      inventory: [
+        {
+          game_slug: "pokemon",
+          rarity: "Rare Holo",
+          quantity: 2,
+          estimated_market_value: 150,
+          acquisition_cost: 90,
+          location_path: "WH1 / Shelf A",
+        },
+        {
+          game_slug: "mtg",
+          rarity: null,
+          quantity: 1,
+          estimated_market_value: null,
+          acquisition_cost: null,
+          location_path: "WH1 / Shelf A",
+        },
+      ],
+      orders: [],
+      scans: [],
+      valuationMode: "market",
+    });
+    expect(marketReport.inventoryByGame[0]).toMatchObject({
       key: "POKEMON",
       units: 2,
       value: 300,
     });
     expect(
-      report.inventoryByValueTier.some((t) => t.key === "Price Unavailable")
+      marketReport.inventoryByValueTier.some((t) => t.key === "Price Unavailable")
     ).toBe(true);
     expect(report.salesTotals).toEqual({
       completedOrders: 2,

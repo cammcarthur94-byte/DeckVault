@@ -185,8 +185,8 @@ async function DashboardContent() {
           value={m ? formatCurrency(m.estimatedInventoryValue, currency) : "—"}
           subtext={
             m && m.estimatedInventoryValue === null
-              ? "No priced stock yet"
-              : `Estimated (${currency})`
+              ? "Add cost basis in Inventory"
+              : `Cost basis (${currency})`
           }
           icon={<DollarSign className="h-4 w-4" />}
           href="/inventory"

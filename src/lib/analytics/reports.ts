@@ -62,8 +62,15 @@ export interface BusinessAnalyticsReport {
   scanningByStatus: Array<{ status: string; count: number }>;
 }
 
-function getValueTier(price: number | null): string {
-  if (price === null || Number.isNaN(price)) return "Price Unavailable";
+export type InventoryValuationMode = "cost_basis" | "market";
+
+function getValueTier(
+  price: number | null,
+  mode: InventoryValuationMode = "cost_basis"
+): string {
+  if (price === null || Number.isNaN(price)) {
+    return mode === "cost_basis" ? "No Cost Basis" : "Price Unavailable";
+  }
   if (price < 1) return "Under $1";
   if (price < 5) return "$1 – $4.99";
   if (price < 25) return "$5 – $24.99";
@@ -90,7 +97,9 @@ export function computeBusinessAnalytics(input: {
   inventory: AnalyticsInventoryRow[];
   orders: AnalyticsOrderRow[];
   scans: AnalyticsScanRow[];
+  valuationMode?: InventoryValuationMode;
 }): BusinessAnalyticsReport {
+  const mode: InventoryValuationMode = input.valuationMode ?? "cost_basis";
   const byGame = new Map<string, BreakdownBucket>();
   const byRarity = new Map<string, BreakdownBucket>();
   const byTier = new Map<string, BreakdownBucket>();
@@ -98,13 +107,12 @@ export function computeBusinessAnalytics(input: {
 
   for (const row of input.inventory) {
     const qty = Number(row.quantity ?? 0);
-    const val =
-      row.estimated_market_value !== null
-        ? Number(row.estimated_market_value)
-        : null;
+    const rawUnitVal =
+      mode === "market" ? row.estimated_market_value : row.acquisition_cost;
+    const val = rawUnitVal !== null && rawUnitVal !== undefined ? Number(rawUnitVal) : null;
     addToBucket(byGame, row.game_slug.toUpperCase(), qty, val);
     addToBucket(byRarity, row.rarity || "Unspecified", qty, val);
-    addToBucket(byTier, getValueTier(val), qty, val);
+    addToBucket(byTier, getValueTier(val, mode), qty, val);
     addToBucket(byLocation, row.location_path || "Unassigned", qty, val);
   }
 

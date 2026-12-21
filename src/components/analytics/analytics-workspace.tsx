@@ -24,6 +24,7 @@ import {
   type AnalyticsInventoryRow,
   type AnalyticsOrderRow,
   type AnalyticsScanRow,
+  type InventoryValuationMode,
 } from "@/lib/analytics/reports";
 import { SUPPORTED_GAMES } from "@/lib/config/games";
 import { MetricCard } from "@/components/shared/metric-card";
@@ -90,6 +91,8 @@ export function AnalyticsWorkspace({
   const [currency, setCurrency] = useState(baseCurrency.toUpperCase());
   const [marketplace, setMarketplace] = useState("all");
   const [game, setGame] = useState("all");
+  const [valuationMode, setValuationMode] =
+    useState<InventoryValuationMode>("cost_basis");
   const [trendChartType, setTrendChartType] = useState<TrendChartType>("area");
   const [trendMetric, setTrendMetric] = useState<"revenue" | "orders">("revenue");
 
@@ -165,19 +168,35 @@ export function AnalyticsWorkspace({
         inventory: filteredInventory,
         orders: filteredOrders,
         scans: filteredScans,
+        valuationMode,
       }),
-    [filteredInventory, filteredOrders, filteredScans]
+    [filteredInventory, filteredOrders, filteredScans, valuationMode]
   );
 
   const totalUnits = useMemo(
     () => filteredInventory.reduce((sum, row) => sum + Number(row.quantity ?? 0), 0),
     [filteredInventory]
   );
-  const unpricedUnits = useMemo(
+  const missingValuationUnits = useMemo(
     () =>
       filteredInventory
-        .filter((row) => row.estimated_market_value === null)
+        .filter((row) =>
+          valuationMode === "market"
+            ? row.estimated_market_value === null
+            : row.acquisition_cost === null
+        )
         .reduce((sum, row) => sum + Number(row.quantity ?? 0), 0),
+    [filteredInventory, valuationMode]
+  );
+  const estimatedMarketTotal = useMemo(
+    () =>
+      filteredInventory.reduce(
+        (sum, row) =>
+          row.estimated_market_value !== null
+            ? sum + Number(row.quantity ?? 0) * Number(row.estimated_market_value)
+            : sum,
+        0
+      ),
     [filteredInventory]
   );
   const inventoryValue = useMemo(
@@ -329,6 +348,29 @@ export function AnalyticsWorkspace({
                   </SelectContent>
                 </Select>
               </div>
+              <div className="min-w-[148px] space-y-1">
+                <label className="text-[11px] font-medium text-muted-foreground" htmlFor="analytics-valuation">
+                  Inventory Valuation
+                </label>
+                <Select
+                  items={{
+                    cost_basis: "Cost Basis (Paid)",
+                    market: "Est. Market Value",
+                  }}
+                  value={valuationMode}
+                  onValueChange={(v) => {
+                    if (v === "cost_basis" || v === "market") setValuationMode(v);
+                  }}
+                >
+                  <SelectTrigger id="analytics-valuation" size="sm" className="h-8 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="cost_basis">Cost Basis (Paid)</SelectItem>
+                    <SelectItem value="market">Est. Market Value</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
             </div>
             {filtersActive && (
               <Button
@@ -388,12 +430,20 @@ export function AnalyticsWorkspace({
       <div className="grid grid-cols-2 gap-2.5 md:grid-cols-3 xl:grid-cols-6">
         <MetricCard
           compact
-          label="Inventory Value"
+          label={
+            valuationMode === "cost_basis"
+              ? "Inventory Value (Cost)"
+              : "Est. Market Value"
+          }
           value={formatChartMoney(inventoryValue, currency)}
           subtext={
-            unpricedUnits > 0
-              ? `${unpricedUnits.toLocaleString()} unit(s) unpriced`
-              : "Estimated market value"
+            valuationMode === "cost_basis"
+              ? missingValuationUnits > 0
+                ? `${missingValuationUnits.toLocaleString()}u missing cost · Mkt ${formatChartMoney(estimatedMarketTotal, currency)}`
+                : `Cost basis · Mkt ${formatChartMoney(estimatedMarketTotal, currency)}`
+              : missingValuationUnits > 0
+                ? `${missingValuationUnits.toLocaleString()} unit(s) unpriced`
+                : "Estimated market value"
           }
           icon={<CircleDollarSign className="h-3.5 w-3.5" />}
           tone="accent"

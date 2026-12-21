@@ -57,7 +57,7 @@ export async function GET(request: Request) {
   let query = supabase
     .from("inventory_items")
     .select(
-      "*, location:inventory_locations(id, name, code, path, is_archived)",
+      "*, location:inventory_locations(id, name, code, path, is_archived), card_catalog:card_catalog(image_url)",
       { count: "exact" }
     )
     .eq("business_id", tenant.activeBusiness.id);
@@ -103,12 +103,14 @@ export async function GET(request: Request) {
   const summaryCurrency = (tenant.activeBusiness.base_currency || "USD").toUpperCase();
   const { data: summaryRows } = await supabase
     .from("inventory_items")
-    .select("quantity, estimated_market_value, currency, location_id, listing_status")
+    .select("quantity, acquisition_cost, estimated_market_value, currency, location_id, listing_status")
     .eq("business_id", tenant.activeBusiness.id);
 
   const rows = summaryRows ?? [];
   let totalUnits = 0;
-  let estimatedValue = 0;
+  let costBasisValue = 0;
+  let missingCostBasisUnits = 0;
+  let estimatedMarketValue = 0;
   let unpricedUnits = 0;
   let unassignedSkus = 0;
   let listedSkus = 0;
@@ -121,8 +123,13 @@ export async function GET(request: Request) {
     }
     const rowCurrency = String(row.currency || "USD").toUpperCase();
     if (rowCurrency === summaryCurrency) {
+      if (row.acquisition_cost !== null && row.acquisition_cost !== undefined) {
+        costBasisValue += qty * Number(row.acquisition_cost);
+      } else {
+        missingCostBasisUnits += qty;
+      }
       if (row.estimated_market_value !== null && row.estimated_market_value !== undefined) {
-        estimatedValue += qty * Number(row.estimated_market_value);
+        estimatedMarketValue += qty * Number(row.estimated_market_value);
       } else {
         unpricedUnits += qty;
       }
@@ -137,7 +144,10 @@ export async function GET(request: Request) {
     summary: {
       totalSkus: rows.length,
       totalUnits,
-      estimatedValue: Number(estimatedValue.toFixed(2)),
+      costBasisValue: Number(costBasisValue.toFixed(2)),
+      missingCostBasisUnits,
+      estimatedValue: Number(costBasisValue.toFixed(2)),
+      estimatedMarketValue: Number(estimatedMarketValue.toFixed(2)),
       unpricedUnits,
       unassignedSkus,
       listedSkus,

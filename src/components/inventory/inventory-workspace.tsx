@@ -37,6 +37,7 @@ import { CsvImportDialog } from "@/components/inventory/csv-import-dialog";
 import { PageHeader } from "@/components/shared/page-header";
 import { MetricCard } from "@/components/shared/metric-card";
 import { TableEmptyRow } from "@/components/shared/table-empty-row";
+import { CardPreview } from "@/components/shared/card-preview";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -89,6 +90,8 @@ interface InventoryRow {
   currency: string;
   location_id: string | null;
   location: { id: string; name: string; code: string; path: string } | null;
+  image_url?: string | null;
+  card_catalog?: { image_url: string | null } | null;
   listing_status: string;
   created_at: string;
 }
@@ -113,7 +116,10 @@ interface InventoryWorkspaceProps {
 interface InventorySummary {
   totalSkus: number;
   totalUnits: number;
+  costBasisValue: number;
+  missingCostBasisUnits: number;
   estimatedValue: number;
+  estimatedMarketValue: number;
   unpricedUnits: number;
   unassignedSkus: number;
   listedSkus: number;
@@ -223,10 +229,16 @@ export function InventoryWorkspace({
   const [quickEditId, setQuickEditId] = useState<string | null>(null);
   const [quickForm, setQuickForm] = useState({
     quantity: "0",
+    acquisition_cost: "",
     listing_price: "",
     location_id: "none",
   });
   const [quickSaving, setQuickSaving] = useState(false);
+
+  // Direct inline Cost Basis cell edit
+  const [costEditId, setCostEditId] = useState<string | null>(null);
+  const [costDraft, setCostDraft] = useState("");
+  const [costSavingId, setCostSavingId] = useState<string | null>(null);
 
   // Dialogs
   const [importOpen, setImportOpen] = useState(false);
@@ -603,13 +615,57 @@ export function InventoryWorkspace({
   }
 
   function startQuickEdit(row: InventoryRow) {
+    setCostEditId(null);
     setQuickEditId(row.id);
     setQuickForm({
       quantity: String(row.quantity),
+      acquisition_cost:
+        row.acquisition_cost !== null ? String(row.acquisition_cost) : "",
       listing_price:
         row.listing_price !== null ? String(row.listing_price) : "",
       location_id: row.location_id || "none",
     });
+  }
+
+  async function saveCostBasisInline(row: InventoryRow) {
+    const trimmed = costDraft.trim();
+    const parsed = trimmed === "" ? null : Number(trimmed);
+    if (parsed !== null && (Number.isNaN(parsed) || parsed < 0)) {
+      setError("Cost basis must be a valid non-negative number.");
+      return;
+    }
+    const existing =
+      row.acquisition_cost !== null ? Number(row.acquisition_cost) : null;
+    if (parsed === existing) {
+      setCostEditId(null);
+      return;
+    }
+    setCostSavingId(row.id);
+    setError(null);
+    try {
+      const res = await fetch(`/api/inventory/${row.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          acquisition_cost: parsed,
+          notes: "Updated cost basis",
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        setError(json.error || "Could not save cost basis.");
+        return;
+      }
+      setCostEditId(null);
+      setInfo(
+        parsed !== null
+          ? `Updated cost basis for ${row.sku} to ${formatSummaryMoney(parsed, row.currency)}.`
+          : `Cleared cost basis for ${row.sku}.`
+      );
+      await fetchInventory();
+    } finally {
+      setCostSavingId(null);
+    }
   }
 
   async function saveQuickEdit(row: InventoryRow) {
@@ -628,6 +684,10 @@ export function InventoryWorkspace({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           quantity,
+          acquisition_cost:
+            quickForm.acquisition_cost.trim() === ""
+              ? null
+              : Number(quickForm.acquisition_cost),
           listing_price:
             quickForm.listing_price.trim() === ""
               ? null
@@ -738,12 +798,15 @@ export function InventoryWorkspace({
           />
           <MetricCard
             compact
-            label="Estimated Value"
-            value={formatSummaryMoney(summary.estimatedValue, summary.valueCurrency)}
+            label="Inventory Value (Cost Basis)"
+            value={formatSummaryMoney(
+              summary.costBasisValue ?? summary.estimatedValue,
+              summary.valueCurrency
+            )}
             subtext={
-              summary.unpricedUnits > 0
-                ? `${summary.unpricedUnits.toLocaleString()} unit(s) unpriced`
-                : `Estimated in ${summary.valueCurrency}`
+              summary.missingCostBasisUnits > 0
+                ? `${summary.missingCostBasisUnits.toLocaleString()} unit(s) missing cost · Est. mkt ${formatSummaryMoney(summary.estimatedMarketValue ?? 0, summary.valueCurrency)}`
+                : `Total paid in ${summary.valueCurrency} · Est. mkt ${formatSummaryMoney(summary.estimatedMarketValue ?? 0, summary.valueCurrency)}`
             }
             icon={<CircleDollarSign className="h-3.5 w-3.5" />}
             tone="success"
@@ -1059,6 +1122,9 @@ export function InventoryWorkspace({
                     Qty (Res)
                   </th>
                   <th className="px-3 py-2 text-right font-medium">
+                    Cost Basis
+                  </th>
+                  <th className="px-3 py-2 text-right font-medium">
                     Market / List
                   </th>
                   <th className="px-3 py-2 text-left font-medium">Location</th>
@@ -1069,13 +1135,13 @@ export function InventoryWorkspace({
               <tbody className="divide-y">
                 {loading && items.length === 0 ? (
                   <tr>
-                    <td colSpan={9} className="py-10 text-center">
+                    <td colSpan={10} className="py-10 text-center">
                       <Loader2 className="h-5 w-5 animate-spin mx-auto text-muted-foreground" />
                     </td>
                   </tr>
                 ) : items.length === 0 ? (
                   <TableEmptyRow
-                    colSpan={9}
+                    colSpan={10}
                     icon={<Search className="h-4 w-4" />}
                     title="No inventory records match this view"
                     description="Adjust your search or filters to see more stock."
@@ -1112,13 +1178,21 @@ export function InventoryWorkspace({
                         {row.sku}
                       </td>
                       <td className="px-3 py-2.5 text-xs">
-                        <p className="font-medium">{row.card_name}</p>
-                        <p className="text-[11px] text-muted-foreground">
-                          <span className="uppercase">{row.game_slug}</span>
-                          {row.set_name ? ` · ${row.set_name}` : ""}
-                          {row.card_number ? ` · #${row.card_number}` : ""}
-                          {row.finish ? ` · ${row.finish}` : ""}
-                        </p>
+                        <CardPreview
+                          imageUrl={row.image_url || row.card_catalog?.image_url}
+                          primaryLabel="Card Image"
+                          title={row.card_name}
+                          subtitle={[
+                            row.game_slug.toUpperCase(),
+                            row.set_name || null,
+                            row.card_number ? `#${row.card_number}` : null,
+                            row.finish || null,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
+                          wrapTitle
+                          hidePlaceholder
+                        />
                       </td>
                       <td className="px-3 py-2.5 text-xs">
                         {formatConditionLabel(row.condition)}
@@ -1145,6 +1219,86 @@ export function InventoryWorkspace({
                               </span>
                             )}
                           </>
+                        )}
+                      </td>
+                      <td className="px-3 py-2.5 text-right text-xs tabular-nums">
+                        {isQuickEditing ? (
+                          <Input
+                            type="number"
+                            step="0.01"
+                            min={0}
+                            placeholder="Cost paid"
+                            aria-label={`Cost basis for ${row.sku}`}
+                            className="ml-auto h-7 w-24 text-right text-xs"
+                            value={quickForm.acquisition_cost}
+                            onChange={(e) =>
+                              setQuickForm({
+                                ...quickForm,
+                                acquisition_cost: e.target.value,
+                              })
+                            }
+                          />
+                        ) : costEditId === row.id ? (
+                          <div className="flex items-center justify-end gap-1">
+                            <Input
+                              type="number"
+                              step="0.01"
+                              min={0}
+                              placeholder="0.00"
+                              aria-label={`Cost basis for ${row.sku}`}
+                              className="h-7 w-24 text-right text-xs"
+                              value={costDraft}
+                              autoFocus
+                              disabled={costSavingId === row.id}
+                              onChange={(e) => setCostDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  void saveCostBasisInline(row);
+                                } else if (e.key === "Escape") {
+                                  setCostEditId(null);
+                                }
+                              }}
+                              onBlur={() => void saveCostBasisInline(row)}
+                            />
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setQuickEditId(null);
+                              setCostEditId(row.id);
+                              setCostDraft(
+                                row.acquisition_cost !== null
+                                  ? String(row.acquisition_cost)
+                                  : ""
+                              );
+                            }}
+                            title="Click to enter acquisition cost / cost basis"
+                            className="group/cost inline-flex flex-col items-end rounded px-1.5 py-0.5 -mr-1.5 hover:bg-muted transition-colors text-right"
+                          >
+                            {row.acquisition_cost !== null ? (
+                              <>
+                                <span className="font-medium text-foreground">
+                                  {row.currency} $
+                                  {Number(row.acquisition_cost).toFixed(2)}
+                                </span>
+                                {row.quantity > 1 && (
+                                  <span className="text-[10px] text-muted-foreground">
+                                    Total: $
+                                    {(
+                                      Number(row.acquisition_cost) * row.quantity
+                                    ).toFixed(2)}
+                                  </span>
+                                )}
+                              </>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 rounded border border-dashed px-1.5 py-0.5 text-[11px] text-muted-foreground group-hover/cost:border-primary/50 group-hover/cost:text-foreground">
+                                <Pencil className="h-2.5 w-2.5" />
+                                Add cost
+                              </span>
+                            )}
+                          </button>
                         )}
                       </td>
                       <td className="px-3 py-2.5 text-right text-xs tabular-nums">

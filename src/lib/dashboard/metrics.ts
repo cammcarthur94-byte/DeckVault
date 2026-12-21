@@ -39,7 +39,7 @@ export async function getDashboardMetrics(
     ] = await Promise.all([
       supabase
         .from("inventory_items")
-        .select("quantity, estimated_market_value, currency")
+        .select("quantity, acquisition_cost, estimated_market_value, currency")
         .eq("business_id", businessId),
       supabase
         .from("marketplace_listings")
@@ -76,8 +76,8 @@ export async function getDashboardMetrics(
     ]);
 
     let totalQty = 0;
-    let totalEstValue = 0;
-    let hasAnyPricedInventory = false;
+    let totalCostBasis = 0;
+    let hasAnyCostBasis = false;
 
     const baseCurrency = currency.toUpperCase();
     for (const item of inventoryRes.data ?? []) {
@@ -85,9 +85,9 @@ export async function getDashboardMetrics(
       totalQty += qty;
       const rowCurrency = String(item.currency || currency).toUpperCase();
       if (rowCurrency !== baseCurrency) continue;
-      if (item.estimated_market_value !== null && item.estimated_market_value !== undefined) {
-        hasAnyPricedInventory = true;
-        totalEstValue += qty * Number(item.estimated_market_value);
+      if (item.acquisition_cost !== null && item.acquisition_cost !== undefined) {
+        hasAnyCostBasis = true;
+        totalCostBasis += qty * Number(item.acquisition_cost);
       }
     }
 
@@ -117,7 +117,7 @@ export async function getDashboardMetrics(
     return {
       metrics: {
         totalInventoryQuantity: totalQty,
-        estimatedInventoryValue: hasAnyPricedInventory ? totalEstValue : null,
+        estimatedInventoryValue: hasAnyCostBasis ? Number(totalCostBasis.toFixed(2)) : null,
         activeListings: activeListingsRes.count ?? 0,
         openOrders,
         ordersAwaitingFulfillment,
