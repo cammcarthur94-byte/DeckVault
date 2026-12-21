@@ -6,6 +6,7 @@ import {
   verifyShopifyOAuthHmac,
   verifyShopifyWebhookHmac,
 } from "@/lib/marketplaces/shopify";
+import { renderMarketplaceListingTemplate } from "@/lib/marketplaces/listing-templates";
 
 describe("Shopify Marketplace Integration", () => {
   it("normalizes and strictly validates *.myshopify.com domains", () => {
@@ -58,7 +59,7 @@ describe("Shopify Marketplace Integration", () => {
     expect(verifyShopifyWebhookHmac(rawBody + " ", validSig, secret)).toBe(false);
   });
 
-  it("maps DeckLedger TCG card metadata to a Shopify product payload preserving printing identity", () => {
+  it("maps DeckLedger TCG card metadata using clean marketplace templates, SEO, and Cost per item", () => {
     const payload = buildShopifyCardProductPayload({
       id: "inv-1",
       sku: "DL-PKM-057",
@@ -66,27 +67,52 @@ describe("Shopify Marketplace Integration", () => {
       game_slug: "pokemon",
       set_name: "Surging Sparks",
       card_number: "057/191",
-      rarity: "Double Rare",
-      finish: "Holofoil",
+      rarity: "Double rare",
+      finish: "holofoil",
       language: "en",
       condition: "near_mint",
       quantity: 4,
       reserved_quantity: 1,
+      acquisition_cost: 3.25,
       listing_price: 5.99,
       estimated_market_value: 5.35,
       currency: "USD",
-      image_url: "https://assets.tcgdex.net/en/sv/sv08/057/low.png",
+      image_url: "https://assets.tcgdex.net/en/sv/sv08/057/high.png",
     });
 
-    expect(payload.title).toContain("Pikachu ex #057/191 (Surging Sparks)");
-    expect(payload.title).toContain("Holofoil");
-    expect(payload.title).toContain("[Near Mint]");
+    expect(payload.title).toBe(
+      "Pikachu ex 057/191 - Surging Sparks (Holo) - Near Mint"
+    );
     expect(payload.sku).toBe("DL-PKM-057");
     expect(payload.price).toBe("5.99");
+    expect(payload.costPerItem).toBe("3.25");
     expect(payload.availableQuantity).toBe(3);
     expect(payload.productType).toBe("Pokémon TCG Singles");
     expect(payload.tags).toContain("Surging Sparks");
     expect(payload.tags).toContain("Double Rare");
+    expect(payload.tags).toContain("Holofoil");
+    expect(payload.tags).toContain("English");
+    expect(payload.tags).not.toContain("DeckLedger");
+    expect(payload.seoTitle).toContain("Pikachu ex");
+    expect(payload.seoDescription).toContain("Surging Sparks");
     expect(payload.descriptionHtml).toContain("DL-PKM-057");
+
+    // eBay template enforces 80-char SEO cap
+    const ebayRendered = renderMarketplaceListingTemplate(
+      {
+        sku: "DL-PKM-057",
+        card_name: "Pikachu ex",
+        game_slug: "pokemon",
+        set_name: "Surging Sparks",
+        card_number: "057/191",
+        rarity: "Double rare",
+        finish: "holofoil",
+        language: "en",
+        condition: "near_mint",
+      },
+      "ebay"
+    );
+    expect(ebayRendered.title.length).toBeLessThanOrEqual(80);
+    expect(ebayRendered.title).toContain("Pokemon Surging Sparks Pikachu ex");
   });
 });

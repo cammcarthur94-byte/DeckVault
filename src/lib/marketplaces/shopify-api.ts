@@ -473,12 +473,15 @@ export async function createShopifyCardProduct(
   input: {
     title: string;
     descriptionHtml: string;
+    seoTitle?: string;
+    seoDescription?: string;
     productType: string;
     vendor: string;
     tags: string[];
     status: "ACTIVE" | "DRAFT";
     sku: string;
     price: string;
+    costPerItem?: string | null;
     availableQuantity: number;
     locationId?: string | null;
     imageUrl?: string | null;
@@ -533,6 +536,14 @@ export async function createShopifyCardProduct(
         vendor: input.vendor,
         tags: input.tags,
         status: input.status,
+        ...(input.seoTitle || input.seoDescription
+          ? {
+              seo: {
+                title: input.seoTitle || input.title.slice(0, 70),
+                description: input.seoDescription || input.title,
+              },
+            }
+          : {}),
       },
       media,
     },
@@ -594,7 +605,11 @@ export async function createShopifyCardProduct(
           {
             id: variantId,
             price: input.price,
-            inventoryItem: { sku: input.sku, tracked: true },
+            inventoryItem: {
+              sku: input.sku,
+              tracked: true,
+              ...(input.costPerItem ? { cost: input.costPerItem } : {}),
+            },
           },
         ],
       },
@@ -642,12 +657,15 @@ export async function updateShopifyCardProduct(
     locationId?: string | null;
     title: string;
     descriptionHtml: string;
+    seoTitle?: string;
+    seoDescription?: string;
     productType: string;
     vendor: string;
     tags: string[];
     status: "ACTIVE" | "DRAFT";
     sku: string;
     price: string;
+    costPerItem?: string | null;
     availableQuantity: number;
     imageUrl?: string | null;
   },
@@ -761,6 +779,14 @@ export async function updateShopifyCardProduct(
         vendor: input.vendor,
         tags: input.tags,
         status: input.status,
+        ...(input.seoTitle || input.seoDescription
+          ? {
+              seo: {
+                title: input.seoTitle || input.title.slice(0, 70),
+                description: input.seoDescription || input.title,
+              },
+            }
+          : {}),
       },
       media,
     },
@@ -799,7 +825,11 @@ export async function updateShopifyCardProduct(
           {
             id: resolvedVariantId,
             price: input.price,
-            inventoryItem: { sku: input.sku, tracked: true },
+            inventoryItem: {
+              sku: input.sku,
+              tracked: true,
+              ...(input.costPerItem ? { cost: input.costPerItem } : {}),
+            },
           },
         ],
       },

@@ -18,8 +18,15 @@ import {
 } from "lucide-react";
 import type { MarketplaceConnectionRecord } from "@/lib/marketplaces/types";
 import type { ShopifyLocation } from "@/lib/marketplaces/shopify-api";
+import {
+  LISTING_TEMPLATES,
+  renderMarketplaceListingTemplate,
+  type CustomListingTemplateOverrides,
+  type ListingTemplateId,
+} from "@/lib/marketplaces/listing-templates";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { Input } from "@/components/ui/input";
 import {
   Card,
   CardContent,
@@ -132,6 +139,43 @@ export function ShopifySettingsPanel({
   const defaultProductStatus =
     settings.defaultProductStatus === "DRAFT" ? "DRAFT" : "ACTIVE";
   const autoSyncInventory = settings.autoSyncInventory !== false;
+  const savedTemplate =
+    (settings.listingTemplate as CustomListingTemplateOverrides | undefined) ??
+    {};
+
+  const [templateId, setTemplateId] = useState<ListingTemplateId>(
+    savedTemplate.templateId ?? "shopify_tcg_standard"
+  );
+  const [customTitlePattern, setCustomTitlePattern] = useState(
+    savedTemplate.customTitlePattern ?? ""
+  );
+  const [shippingNote, setShippingNote] = useState(
+    savedTemplate.shippingNote ?? ""
+  );
+  const [useStructuredTags, setUseStructuredTags] = useState(
+    Boolean(savedTemplate.useStructuredTags)
+  );
+
+  const samplePreview = renderMarketplaceListingTemplate(
+    {
+      sku: "DL-POK-8308DF",
+      card_name: "Pikachu",
+      game_slug: "pokemon",
+      set_name: "Sword & Shield",
+      card_number: "65/202",
+      rarity: "Common",
+      finish: "normal",
+      language: "en",
+      condition: "near_mint",
+    },
+    "shopify",
+    {
+      templateId,
+      customTitlePattern: customTitlePattern.trim() || null,
+      shippingNote: shippingNote.trim() || null,
+      useStructuredTags,
+    }
+  );
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -196,6 +240,7 @@ export function ShopifySettingsPanel({
     defaultLocationId?: string | null;
     defaultProductStatus?: "ACTIVE" | "DRAFT";
     autoSyncInventory?: boolean;
+    listingTemplate?: CustomListingTemplateOverrides;
   }) {
     setBusyAction("settings");
     setError(null);
@@ -951,61 +996,197 @@ export function ShopifySettingsPanel({
 
           {/* TAB 5: SETTINGS */}
           {tab === "settings" && (
-            <Card>
-              <CardHeader className="pb-2">
-                <CardTitle className="text-sm">
-                  Shopify Publishing &amp; Sync Preferences
-                </CardTitle>
-              </CardHeader>
-              <CardContent className="space-y-4 text-xs">
-                <div className="flex items-center justify-between gap-4 rounded-md border p-3">
-                  <div>
-                    <p className="font-medium">Default Product Status</p>
-                    <p className="text-[11px] text-muted-foreground">
-                      Choose whether newly published DeckLedger cards start as
-                      Active or Draft on Shopify.
-                    </p>
+            <div className="space-y-4">
+              <Card>
+                <CardHeader className="pb-2">
+                  <CardTitle className="text-sm">
+                    Shopify Publishing &amp; Sync Preferences
+                  </CardTitle>
+                </CardHeader>
+                <CardContent className="space-y-4 text-xs">
+                  <div className="flex items-center justify-between gap-4 rounded-md border p-3">
+                    <div>
+                      <p className="font-medium">Default Product Status</p>
+                      <p className="text-[11px] text-muted-foreground">
+                        Choose whether newly published DeckLedger cards start as
+                        Active or Draft on Shopify.
+                      </p>
+                    </div>
+                    <select
+                      value={defaultProductStatus}
+                      disabled={busyAction !== null}
+                      onChange={(e) =>
+                        saveShopifySettings({
+                          defaultProductStatus:
+                            e.target.value === "DRAFT" ? "DRAFT" : "ACTIVE",
+                        })
+                      }
+                      className="h-8 rounded-md border bg-background px-2 text-xs"
+                    >
+                      <option value="ACTIVE">Active (Live)</option>
+                      <option value="DRAFT">Draft</option>
+                    </select>
                   </div>
-                  <select
-                    value={defaultProductStatus}
-                    disabled={busyAction !== null}
-                    onChange={(e) =>
-                      saveShopifySettings({
-                        defaultProductStatus:
-                          e.target.value === "DRAFT" ? "DRAFT" : "ACTIVE",
-                      })
-                    }
-                    className="h-8 rounded-md border bg-background px-2 text-xs"
-                  >
-                    <option value="ACTIVE">Active (Live)</option>
-                    <option value="DRAFT">Draft</option>
-                  </select>
-                </div>
 
-                <div className="flex items-center justify-between gap-4 rounded-md border p-3">
-                  <div>
-                    <p className="font-medium">
-                      Centralized Stock Synchronization
+                  <div className="flex items-center justify-between gap-4 rounded-md border p-3">
+                    <div>
+                      <p className="font-medium">
+                        Centralized Stock Synchronization
+                      </p>
+                      <p className="text-[11px] text-muted-foreground">
+                        Keep Shopify quantities aligned with DeckLedger
+                        available stock during sync jobs.
+                      </p>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={autoSyncInventory}
+                      disabled={busyAction !== null}
+                      onChange={(e) =>
+                        saveShopifySettings({
+                          autoSyncInventory: e.target.checked,
+                        })
+                      }
+                      className="h-4 w-4"
+                    />
+                  </div>
+                </CardContent>
+              </Card>
+
+              <Card>
+                <CardHeader className="pb-2">
+                  <CardTitle className="text-sm">
+                    Marketplace Product Listing Template
+                  </CardTitle>
+                  <CardDescription className="text-xs">
+                    Choose a marketplace-tailored template for titles,
+                    structured HTML card specs, SEO metadata, Cost per item, and
+                    automated collection tags.
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-4 text-xs">
+                  <div className="grid gap-3 md:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <label className="font-medium">Template Preset</label>
+                      <select
+                        value={templateId}
+                        onChange={(e) =>
+                          setTemplateId(e.target.value as ListingTemplateId)
+                        }
+                        className="h-9 w-full rounded-md border bg-background px-2.5 text-xs"
+                      >
+                        {LISTING_TEMPLATES.map((t) => (
+                          <option key={t.id} value={t.id}>
+                            {t.name}
+                          </option>
+                        ))}
+                      </select>
+                      <p className="text-[11px] text-muted-foreground">
+                        {
+                          LISTING_TEMPLATES.find((t) => t.id === templateId)
+                            ?.description
+                        }
+                      </p>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="font-medium">
+                        Custom Title Pattern (optional)
+                      </label>
+                      <Input
+                        value={customTitlePattern}
+                        onChange={(e) => setCustomTitlePattern(e.target.value)}
+                        placeholder="{cardName} {cardNumber} - {setName} ({finishShort}) - {condition}"
+                        className="h-9 text-xs font-mono"
+                      />
+                      <p className="text-[10px] text-muted-foreground">
+                        Tokens: <code>{"{cardName}"}</code>,{" "}
+                        <code>{"{cardNumber}"}</code>,{" "}
+                        <code>{"{setName}"}</code>, <code>{"{rarity}"}</code>,{" "}
+                        <code>{"{finishShort}"}</code>,{" "}
+                        <code>{"{condition}"}</code>, <code>{"{gameShort}"}</code>
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="font-medium">
+                      Packaging &amp; Shipping Note (optional override)
+                    </label>
+                    <Input
+                      value={shippingNote}
+                      onChange={(e) => setShippingNote(e.target.value)}
+                      placeholder="Ships securely in a protective penny sleeve and rigid top loader..."
+                      className="h-9 text-xs"
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-4 rounded-md border p-3">
+                    <div>
+                      <p className="font-medium">
+                        Structured Collection Tags (<code>set:</code>,{" "}
+                        <code>rarity:</code>, <code>condition:</code>)
+                      </p>
+                      <p className="text-[11px] text-muted-foreground">
+                        Adds prefix tags for Shopify Automated Collections and
+                        storefront filtering.
+                      </p>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={useStructuredTags}
+                      onChange={(e) => setUseStructuredTags(e.target.checked)}
+                      className="h-4 w-4"
+                    />
+                  </div>
+
+                  {/* Live template preview */}
+                  <div className="rounded-md border bg-muted/25 p-3 space-y-2">
+                    <p className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wide">
+                      Live Listing Preview
+                    </p>
+                    <p className="text-sm font-semibold">
+                      {samplePreview.title}
                     </p>
                     <p className="text-[11px] text-muted-foreground">
-                      Keep Shopify quantities aligned with DeckLedger available
-                      stock during sync jobs.
+                      <span className="font-medium text-foreground">SEO:</span>{" "}
+                      {samplePreview.seoTitle} — {samplePreview.seoDescription}
                     </p>
+                    <div className="flex flex-wrap gap-1 pt-0.5">
+                      {samplePreview.tags.map((tag) => (
+                        <Badge
+                          key={tag}
+                          variant="secondary"
+                          className="text-[10px]"
+                        >
+                          {tag}
+                        </Badge>
+                      ))}
+                    </div>
                   </div>
-                  <input
-                    type="checkbox"
-                    checked={autoSyncInventory}
+
+                  <Button
+                    size="sm"
                     disabled={busyAction !== null}
-                    onChange={(e) =>
+                    onClick={() =>
                       saveShopifySettings({
-                        autoSyncInventory: e.target.checked,
+                        listingTemplate: {
+                          templateId,
+                          customTitlePattern: customTitlePattern.trim() || null,
+                          shippingNote: shippingNote.trim() || null,
+                          useStructuredTags,
+                        },
                       })
                     }
-                    className="h-4 w-4"
-                  />
-                </div>
-              </CardContent>
-            </Card>
+                  >
+                    {busyAction === "settings" && (
+                      <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                    )}
+                    Save Listing Template
+                  </Button>
+                </CardContent>
+              </Card>
+            </div>
           )}
         </>
       )}

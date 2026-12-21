@@ -1,4 +1,8 @@
 import { createHmac, timingSafeEqual } from "crypto";
+import {
+  renderMarketplaceListingTemplate,
+  type CustomListingTemplateOverrides,
+} from "@/lib/marketplaces/listing-templates";
 
 export const SHOPIFY_API_VERSION = "2026-04";
 
@@ -139,102 +143,41 @@ export interface DeckLedgerCardForShopify {
   condition: string;
   quantity: number;
   reserved_quantity: number;
+  acquisition_cost?: number | null;
   listing_price: number | null;
   estimated_market_value: number | null;
   currency: string;
   image_url?: string | null;
 }
 
-const CONDITION_LABELS: Record<string, string> = {
-  near_mint: "Near Mint",
-  lightly_played: "Lightly Played",
-  moderately_played: "Moderately Played",
-  heavily_played: "Heavily Played",
-  damaged: "Damaged",
-};
-
-const GAME_LABELS: Record<string, string> = {
-  pokemon: "Pokémon TCG",
-  mtg: "Magic: The Gathering",
-  yugioh: "Yu-Gi-Oh!",
-  lorcana: "Disney Lorcana",
-  "one-piece": "One Piece Card Game",
-  digimon: "Digimon Card Game",
-  "star-wars-unlimited": "Star Wars: Unlimited",
-  "flesh-and-blood": "Flesh and Blood",
-};
-
 export interface ShopifyCardProductPayload {
   title: string;
   descriptionHtml: string;
+  seoTitle: string;
+  seoDescription: string;
   productType: string;
   vendor: string;
   tags: string[];
   sku: string;
   price: string;
+  costPerItem: string | null;
   availableQuantity: number;
   imageUrl: string | null;
 }
 
 /**
- * Maps a DeckLedger inventory record to a structured Shopify product payload,
- * preserving exact card printing identity (set, collector #, finish, rarity, condition).
+ * Maps a DeckLedger inventory record to a structured Shopify product payload
+ * using the shared marketplace listing template engine.
  */
 export function buildShopifyCardProductPayload(
   item: DeckLedgerCardForShopify,
-  overridePrice?: number | null
+  overridePrice?: number | null,
+  templateOverrides?: CustomListingTemplateOverrides | null
 ): ShopifyCardProductPayload {
-  const gameName =
-    GAME_LABELS[item.game_slug.toLowerCase()] ?? item.game_slug.toUpperCase();
-  const conditionLabel =
-    CONDITION_LABELS[item.condition] ?? item.condition.replace(/_/g, " ");
-
-  const titleParts = [
-    item.card_name,
-    item.card_number ? `#${item.card_number}` : null,
-    item.set_name ? `(${item.set_name})` : null,
-    item.finish && item.finish.toLowerCase() !== "normal" && item.finish.toLowerCase() !== "non-foil"
-      ? `- ${item.finish}`
-      : null,
-    `[${conditionLabel}]`,
-  ].filter(Boolean);
-
-  const title = titleParts.join(" ").slice(0, 255);
-
-  const detailRows: Array<[string, string | null | undefined]> = [
-    ["Game", gameName],
-    ["Set", item.set_name],
-    ["Card Number", item.card_number],
-    ["Rarity", item.rarity],
-    ["Finish", item.finish || "Standard"],
-    ["Edition", item.edition],
-    ["Language", item.language?.toUpperCase() || "EN"],
-    ["Condition", conditionLabel],
-    ["SKU", item.sku],
-  ];
-
-  const listItems = detailRows
-    .filter(([, val]) => Boolean(val))
-    .map(([label, val]) => `<li><strong>${label}:</strong> ${val}</li>`)
-    .join("");
-
-  const descriptionHtml = `<p>${title}</p><ul>${listItems}</ul>`;
-
-  const tags = Array.from(
-    new Set(
-      [
-        gameName,
-        item.set_name,
-        item.rarity,
-        item.finish,
-        conditionLabel,
-        item.language?.toUpperCase(),
-        "Trading Card",
-        "DeckLedger",
-      ]
-        .filter((t): t is string => Boolean(t && t.trim()))
-        .map((t) => t.trim())
-    )
+  const rendered = renderMarketplaceListingTemplate(
+    item,
+    "shopify",
+    templateOverrides
   );
 
   const resolvedPrice =
@@ -251,14 +194,24 @@ export function buildShopifyCardProductPayload(
     Number(item.quantity ?? 0) - Number(item.reserved_quantity ?? 0)
   );
 
+  const costPerItem =
+    item.acquisition_cost !== null &&
+    item.acquisition_cost !== undefined &&
+    !Number.isNaN(Number(item.acquisition_cost))
+      ? Math.max(0, Number(item.acquisition_cost)).toFixed(2)
+      : null;
+
   return {
-    title,
-    descriptionHtml,
-    productType: `${gameName} Singles`,
-    vendor: gameName,
-    tags,
+    title: rendered.title,
+    descriptionHtml: rendered.descriptionHtml,
+    seoTitle: rendered.seoTitle,
+    seoDescription: rendered.seoDescription,
+    productType: rendered.productType,
+    vendor: rendered.vendor,
+    tags: rendered.tags,
     sku: item.sku,
     price: Math.max(0, resolvedPrice).toFixed(2),
+    costPerItem,
     availableQuantity,
     imageUrl: item.image_url ?? null,
   };

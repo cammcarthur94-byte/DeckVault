@@ -24,6 +24,22 @@ const syncActionSchema = z.object({
       defaultLocationId: z.string().nullable().optional(),
       defaultProductStatus: z.enum(["ACTIVE", "DRAFT"]).optional(),
       autoSyncInventory: z.boolean().optional(),
+      listingTemplate: z
+        .object({
+          templateId: z
+            .enum([
+              "shopify_tcg_standard",
+              "shopify_tcg_collector",
+              "ebay_tcg_seo",
+              "minimal_catalog",
+            ])
+            .optional(),
+          customTitlePattern: z.string().max(240).nullable().optional(),
+          shippingNote: z.string().max(400).nullable().optional(),
+          vendorOverride: z.string().max(120).nullable().optional(),
+          useStructuredTags: z.boolean().optional(),
+        })
+        .optional(),
     })
     .optional(),
 });

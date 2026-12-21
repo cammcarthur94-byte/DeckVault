@@ -5,6 +5,7 @@ import {
   buildShopifyCardProductPayload,
   type DeckLedgerCardForShopify,
 } from "@/lib/marketplaces/shopify";
+import type { CustomListingTemplateOverrides } from "@/lib/marketplaces/listing-templates";
 import {
   createShopifyCardProduct,
   fetchShopifyLocations,
@@ -249,7 +250,7 @@ export async function publishInventoryItemToShopify(
   const { data: item } = await supabase
     .from("inventory_items")
     .select(
-      "id, sku, card_name, game_slug, set_name, set_code, card_number, rarity, finish, printing, edition, language, condition, quantity, reserved_quantity, listing_price, estimated_market_value, currency, image_url, marketplace_listing_id, card_catalog:card_catalog(image_url)"
+      "id, sku, card_name, game_slug, set_name, set_code, card_number, rarity, finish, printing, edition, language, condition, quantity, reserved_quantity, acquisition_cost, listing_price, estimated_market_value, currency, image_url, marketplace_listing_id, card_catalog:card_catalog(image_url)"
     )
     .eq("id", inventoryItemId)
     .eq("business_id", businessId)
@@ -283,12 +284,17 @@ export async function publishInventoryItemToShopify(
     options.status ??
     (settings.defaultProductStatus === "DRAFT" ? "DRAFT" : "ACTIVE");
 
+  const templateOverrides =
+    (settings.listingTemplate as CustomListingTemplateOverrides | undefined) ??
+    null;
+
   const payload = buildShopifyCardProductPayload(
     {
       ...(item as DeckLedgerCardForShopify),
       image_url: resolvedImageUrl,
     },
-    options.overridePrice
+    options.overridePrice,
+    templateOverrides
   );
 
   // Deduplication check: check marketplace_listings OR existing Shopify GID on inventory_items
@@ -335,12 +341,15 @@ export async function publishInventoryItemToShopify(
         locationId,
         title: payload.title,
         descriptionHtml: payload.descriptionHtml,
+        seoTitle: payload.seoTitle,
+        seoDescription: payload.seoDescription,
         productType: payload.productType,
         vendor: payload.vendor,
         tags: payload.tags,
         status: desiredStatus,
         sku: payload.sku,
         price: payload.price,
+        costPerItem: payload.costPerItem,
         availableQuantity: payload.availableQuantity,
         imageUrl: payload.imageUrl,
       },
@@ -432,12 +441,15 @@ export async function publishInventoryItemToShopify(
     {
       title: payload.title,
       descriptionHtml: payload.descriptionHtml,
+      seoTitle: payload.seoTitle,
+      seoDescription: payload.seoDescription,
       productType: payload.productType,
       vendor: payload.vendor,
       tags: payload.tags,
       status: desiredStatus,
       sku: payload.sku,
       price: payload.price,
+      costPerItem: payload.costPerItem,
       availableQuantity: payload.availableQuantity,
       locationId,
       imageUrl: payload.imageUrl,
