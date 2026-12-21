@@ -517,3 +517,63 @@ export async function getValidWixCredentials(
 
   return { ok: true, apiKey: refreshed.data.access_token, siteId: null };
 }
+
+/**
+ * Retrieves decrypted WooCommerce REST API v3 credentials (storeUrl, consumerKey, consumerSecret).
+ */
+export async function getValidWooCommerceCredentials(
+  supabase: SupabaseClient,
+  businessId: string,
+  connectionId: string,
+  shopDomain?: string | null,
+  settings?: Record<string, unknown> | null
+): Promise<{
+  ok: boolean;
+  storeUrl?: string;
+  consumerKey?: string;
+  consumerSecret?: string;
+  error?: string;
+  needsReconnect?: boolean;
+}> {
+  const { data: cred, error: fetchErr } = await supabase
+    .from("marketplace_credentials")
+    .select("encrypted_access_token, encrypted_refresh_token")
+    .eq("connection_id", connectionId)
+    .eq("business_id", businessId)
+    .maybeSingle();
+
+  if (fetchErr || !cred || !cred.encrypted_refresh_token) {
+    return {
+      ok: false,
+      needsReconnect: true,
+      error:
+        "No WooCommerce REST API credentials stored for this connection. Reconnect your WooCommerce store in Marketplaces.",
+    };
+  }
+
+  const storeUrl =
+    (typeof settings?.storeUrl === "string" && settings.storeUrl.trim()) ||
+    shopDomain?.trim() ||
+    null;
+
+  if (!storeUrl) {
+    return {
+      ok: false,
+      needsReconnect: true,
+      error: "WooCommerce store URL is missing. Reconnect your WooCommerce store.",
+    };
+  }
+
+  try {
+    const consumerKey = decryptMarketplaceToken(cred.encrypted_access_token);
+    const consumerSecret = decryptMarketplaceToken(cred.encrypted_refresh_token);
+    return { ok: true, storeUrl, consumerKey, consumerSecret };
+  } catch {
+    return {
+      ok: false,
+      needsReconnect: true,
+      error:
+        "Stored WooCommerce keys could not be decrypted. Please reconnect your WooCommerce store.",
+    };
+  }
+}

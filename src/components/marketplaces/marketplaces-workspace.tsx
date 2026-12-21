@@ -35,6 +35,7 @@ import { ShopifySettingsPanel } from "@/components/marketplaces/shopify-settings
 import { SquareSettingsPanel } from "@/components/marketplaces/square-settings-panel";
 import { WhatnotSettingsPanel } from "@/components/marketplaces/whatnot-settings-panel";
 import { WixSettingsPanel } from "@/components/marketplaces/wix-settings-panel";
+import { WooCommerceSettingsPanel } from "@/components/marketplaces/woocommerce-settings-panel";
 import { MarketplaceIcon } from "@/components/marketplaces/marketplace-icon";
 import { MarketplaceIntegrationPanel } from "@/components/marketplaces/marketplace-integration-panel";
 import {
@@ -97,8 +98,9 @@ const DIRECT_OAUTH_PROVIDERS: MarketplaceProvider[] = [
   "shopify",
   "square",
   "wix",
+  "woocommerce",
 ];
-const STORE_PLATFORM_PROVIDERS: MarketplaceProvider[] = ["woocommerce"];
+const STORE_PLATFORM_PROVIDERS: MarketplaceProvider[] = [];
 
 const AUTH_LABELS: Record<string, string> = {
   oauth: "OAuth 2.0",
@@ -144,6 +146,9 @@ function getReconnectHref(
   if (conn.provider === "wix" && wixOAuthReady) {
     return `/api/marketplaces/wix/oauth/start?connectionId=${conn.id}`;
   }
+  if (conn.provider === "woocommerce" && conn.shop_domain) {
+    return `/api/marketplaces/woocommerce/oauth/start?storeUrl=${encodeURIComponent(conn.shop_domain)}&connectionId=${conn.id}`;
+  }
   return null;
 }
 
@@ -187,7 +192,8 @@ function ConnectionTileCard({
       connection.provider === "shopify" ||
       connection.provider === "square" ||
       connection.provider === "whatnot" ||
-      connection.provider === "wix") &&
+      connection.provider === "wix" ||
+      connection.provider === "woocommerce") &&
     connection.status === "connected";
   const csvHref = `/api/listings/export?provider=${connection.provider}`;
 
@@ -542,8 +548,14 @@ export function MarketplacesWorkspace({
   const [wixCurrencyInput, setWixCurrencyInput] = useState("CAD");
   const [wixConnecting, setWixConnecting] = useState(false);
   const [wixModalError, setWixModalError] = useState<string | null>(null);
+  const [wooStoreUrlInput, setWooStoreUrlInput] = useState("");
+  const [wooCkInput, setWooCkInput] = useState("");
+  const [wooCsInput, setWooCsInput] = useState("");
+  const [wooCurrencyInput, setWooCurrencyInput] = useState("CAD");
+  const [wooConnecting, setWooConnecting] = useState(false);
+  const [wooModalError, setWooModalError] = useState<string | null>(null);
   const [connectModal, setConnectModal] = useState<
-    "ebay" | "shopify" | "square" | "whatnot" | "wix" | null
+    "ebay" | "shopify" | "square" | "whatnot" | "wix" | "woocommerce" | null
   >(null);
   const [managingConnectionId, setManagingConnectionId] = useState<
     string | null
@@ -614,6 +626,13 @@ export function MarketplacesWorkspace({
         if (cancelled) return;
         setInfo(
           "Wix store connected via OAuth 2.0 and tokens encrypted."
+        );
+        if (connId) setManagingConnectionId(connId);
+      } else if (connected === "woocommerce") {
+        await refreshConnections();
+        if (cancelled) return;
+        setInfo(
+          "WooCommerce store connected and REST API keys encrypted."
         );
         if (connId) setManagingConnectionId(connId);
       } else if (oauthErr) {
@@ -688,6 +707,18 @@ export function MarketplacesWorkspace({
           setError(json.error || "Wix connection check failed.");
         } else {
           setInfo("Wix Stores API connection verified and healthy.");
+        }
+      } else if (conn.provider === "woocommerce") {
+        const res = await fetch("/api/marketplaces/woocommerce/sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ connectionId: conn.id, syncType: "health" }),
+        });
+        const json = await res.json();
+        if (!res.ok || !json.ok) {
+          setError(json.error || "WooCommerce connection check failed.");
+        } else {
+          setInfo("WooCommerce REST API v3 connection verified and healthy.");
         }
       } else {
         const res = await fetch(`/api/marketplaces/${conn.id}`, {
@@ -856,6 +887,16 @@ export function MarketplacesWorkspace({
     );
   }
 
+  if (managingConnection && managingConnection.provider === "woocommerce") {
+    return (
+      <WooCommerceSettingsPanel
+        connection={managingConnection}
+        onBack={() => setManagingConnectionId(null)}
+        onConnectionChanged={refreshConnections}
+      />
+    );
+  }
+
   if (managingConnection) {
     return (
       <MarketplaceIntegrationPanel
@@ -980,6 +1021,10 @@ export function MarketplacesWorkspace({
                 <DropdownMenuItem onClick={() => setConnectModal("wix")}>
                   <MarketplaceIcon provider="wix" size="sm" className="h-5 w-5 rounded" />
                   Connect Wix Store
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => setConnectModal("woocommerce")}>
+                  <MarketplaceIcon provider="woocommerce" size="sm" className="h-5 w-5 rounded" />
+                  Connect WooCommerce Store
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
@@ -1161,6 +1206,8 @@ export function MarketplacesWorkspace({
                     setConnectModal("whatnot");
                   } else if (def.provider === "wix") {
                     setConnectModal("wix");
+                  } else if (def.provider === "woocommerce") {
+                    setConnectModal("woocommerce");
                   } else {
                     void handleEnableAdapter(def);
                   }
@@ -1918,6 +1965,220 @@ export function MarketplacesWorkspace({
                 setWixSiteIdInput("");
                 setWixLabelInput("");
                 setWixModalError(null);
+              }}
+            >
+              Close
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Connect WooCommerce Dialog */}
+      <Dialog
+        open={connectModal === "woocommerce"}
+        onOpenChange={(open) => {
+          if (!open) {
+            setConnectModal(null);
+            setWooStoreUrlInput("");
+            setWooCkInput("");
+            setWooCsInput("");
+            setWooModalError(null);
+          }
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <div className="flex items-center gap-3">
+              <MarketplaceIcon provider="woocommerce" size="md" />
+              <div>
+                <DialogTitle className="text-base">
+                  Connect WooCommerce Store
+                </DialogTitle>
+                <DialogDescription className="text-xs">
+                  Authorize DeckLedger in 1 click via WooCommerce, or connect
+                  with manual REST API keys.
+                </DialogDescription>
+              </div>
+            </div>
+          </DialogHeader>
+
+          {wooModalError && (
+            <Alert variant="destructive">
+              <AlertTriangle className="h-4 w-4" />
+              <AlertDescription className="text-xs break-words">
+                {wooModalError}
+              </AlertDescription>
+            </Alert>
+          )}
+
+          <div className="space-y-3 py-1">
+            {/* Primary: 1-Click WooCommerce Approve Flow */}
+            <form
+              action="/api/marketplaces/woocommerce/oauth/start"
+              method="GET"
+              className="space-y-2.5 rounded-lg border bg-muted/20 p-3.5"
+              onSubmit={(e) => {
+                if (!wooStoreUrlInput.trim()) {
+                  e.preventDefault();
+                  setWooModalError(
+                    "Enter your WooCommerce store URL (e.g. https://yourstore.com)."
+                  );
+                }
+              }}
+            >
+              <Label htmlFor="woo-modal-url" className="text-xs font-medium">
+                WooCommerce Store URL
+              </Label>
+              <Input
+                id="woo-modal-url"
+                name="storeUrl"
+                value={wooStoreUrlInput}
+                onChange={(e) => setWooStoreUrlInput(e.target.value)}
+                placeholder="https://yourstore.com"
+                className="h-9 text-xs"
+                autoFocus
+              />
+              <Button
+                type="submit"
+                size="sm"
+                className="w-full"
+                disabled={!wooStoreUrlInput.trim()}
+              >
+                <ExternalLink className="mr-1.5 h-3.5 w-3.5" />
+                Continue to WooCommerce
+              </Button>
+              <p className="text-[11px] text-muted-foreground">
+                Redirects to your WordPress admin to approve Read/Write access —
+                no manual key copying needed.
+              </p>
+            </form>
+
+            {/* Secondary: Manual REST API Keys */}
+            <details className="rounded-lg border p-3 text-xs">
+              <summary className="cursor-pointer select-none font-medium text-muted-foreground hover:text-foreground">
+                Advanced: Connect with Consumer Key &amp; Secret
+              </summary>
+              <form
+                className="mt-2.5 space-y-2"
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (
+                    !wooStoreUrlInput.trim() ||
+                    !wooCkInput.trim() ||
+                    !wooCsInput.trim()
+                  ) {
+                    setWooModalError(
+                      "Enter your Store URL above plus Consumer Key and Consumer Secret."
+                    );
+                    return;
+                  }
+                  setWooConnecting(true);
+                  setWooModalError(null);
+                  setError(null);
+                  setInfo(null);
+                  try {
+                    const res = await fetch(
+                      "/api/marketplaces/woocommerce/connect",
+                      {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                          storeUrl: wooStoreUrlInput.trim(),
+                          consumerKey: wooCkInput.trim(),
+                          consumerSecret: wooCsInput.trim(),
+                          currency:
+                            wooCurrencyInput.trim().toUpperCase() || "USD",
+                        }),
+                      }
+                    );
+                    const json = await res.json().catch(() => ({}));
+                    if (!res.ok) {
+                      setWooModalError(
+                        json.error ||
+                          `Could not connect WooCommerce (HTTP ${res.status}).`
+                      );
+                      return;
+                    }
+                    setConnectModal(null);
+                    setWooStoreUrlInput("");
+                    setWooCkInput("");
+                    setWooCsInput("");
+                    setWooModalError(null);
+                    setInfo(
+                      `Connected ${json.storeLabel || "WooCommerce Store"}.`
+                    );
+                    await refreshConnections();
+                    if (json.connectionId) {
+                      setManagingConnectionId(json.connectionId);
+                    }
+                  } catch {
+                    setWooModalError(
+                      "Network error while connecting WooCommerce."
+                    );
+                  } finally {
+                    setWooConnecting(false);
+                  }
+                }}
+              >
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <Input
+                    type="password"
+                    value={wooCkInput}
+                    onChange={(e) => setWooCkInput(e.target.value)}
+                    placeholder="Consumer Key (ck_...)"
+                    className="h-8 font-mono text-xs"
+                  />
+                  <Input
+                    type="password"
+                    value={wooCsInput}
+                    onChange={(e) => setWooCsInput(e.target.value)}
+                    placeholder="Consumer Secret (cs_...)"
+                    className="h-8 font-mono text-xs"
+                  />
+                </div>
+                <div className="flex gap-2">
+                  <Input
+                    maxLength={3}
+                    value={wooCurrencyInput}
+                    onChange={(e) =>
+                      setWooCurrencyInput(e.target.value.toUpperCase())
+                    }
+                    placeholder="CAD"
+                    className="h-8 w-20 font-mono text-xs uppercase"
+                  />
+                  <Button
+                    type="submit"
+                    size="sm"
+                    variant="outline"
+                    className="h-8 flex-1"
+                    disabled={
+                      wooConnecting ||
+                      !wooStoreUrlInput.trim() ||
+                      !wooCkInput.trim() ||
+                      !wooCsInput.trim()
+                    }
+                  >
+                    {wooConnecting && (
+                      <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                    )}
+                    Verify &amp; Connect Keys
+                  </Button>
+                </div>
+              </form>
+            </details>
+          </div>
+
+          <DialogFooter>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                setConnectModal(null);
+                setWooStoreUrlInput("");
+                setWooCkInput("");
+                setWooCsInput("");
+                setWooModalError(null);
               }}
             >
               Close
