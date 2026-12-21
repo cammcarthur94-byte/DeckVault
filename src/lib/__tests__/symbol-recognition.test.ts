@@ -248,4 +248,153 @@ describe("Set Symbol, Printed Code Alias, and Rarity Symbol Recognition", () => 
       true
     );
   });
+
+  it("auto-matches Sword & Shield (SWSH vs SWSH1) and Ascended Heroes (ASC vs ME025) printed set codes", () => {
+    expect(areSetCodesEquivalent("pokemon", "SWSH", "SWSH1")).toBe(true);
+    expect(areSetCodesEquivalent("pokemon", "ASC", "ME025")).toBe(true);
+    expect(areSetCodesEquivalent("pokemon", "XY", "XY1")).toBe(true);
+
+    const ascExtraction = makeExtraction({
+      cardName: "Pikachu ex",
+      cardNumber: "276/217",
+      setCode: "ASC",
+      setName: "Ascended Heroes",
+      setSymbolDescription: null,
+      raritySymbol: "two solid gold stars",
+      finishHint: "holo",
+      variantHints: ["alt_art"],
+      copyrightYear: 2026,
+      ocrLines: ["Pikachu ex", "ASC 276/217"],
+    });
+    const ascCard = makeCard({
+      externalId: "me02.5-276",
+      cardName: "Pikachu ex",
+      setName: "Ascended Heroes",
+      setCode: "ME025",
+      cardNumber: "276/217",
+      rarity: "Special illustration rare",
+      printing: "alt_art",
+      finish: "holofoil",
+      releaseYear: 2026,
+    });
+
+    const decision = evaluateRecognitionDecision(ascExtraction, [ascCard], "tcgdex");
+    expect(decision.status).toBe("matched");
+    expect(decision.bestMatch?.externalId).toBe("me02.5-276");
+  });
+
+  it("matches reverse holo against multi-finish catalog card and promotes finish + price", () => {
+    const extraction = makeExtraction({
+      cardName: "Pikachu",
+      cardNumber: "065/202",
+      setCode: "SWSH",
+      setName: "Sword & Shield",
+      setSymbolDescription: null,
+      raritySymbol: "●",
+      finishHint: "reverse_holo",
+      copyrightYear: 2020,
+      ocrLines: ["Pikachu", "065/202"],
+    });
+    const swshPikachu = makeCard({
+      externalId: "swsh1-065",
+      cardName: "Pikachu",
+      setName: "Sword & Shield",
+      setCode: "SWSH1",
+      cardNumber: "65/202",
+      rarity: "Common",
+      finish: "normal",
+      releaseYear: 2020,
+      marketValue: 0.15,
+      metadata: {
+        availableFinishes: ["normal", "reverseHolofoil"],
+        finishPrices: { normal: 0.15, reverseHolofoil: 1.25 },
+      },
+    });
+
+    const decision = evaluateRecognitionDecision(extraction, [swshPikachu], "tcgdex");
+    expect(decision.status).toBe("matched");
+    expect(decision.bestMatch?.finish).toBe("reverseHolofoil");
+    expect(decision.bestMatch?.marketValue).toBe(1.25);
+  });
+
+  it("auto-matches Flying Pikachu V (RR vs Holo Rare V) and Tera Pikachu ex 057/191", () => {
+    const flyingExtraction = makeExtraction({
+      cardName: "Flying Pikachu V",
+      cardNumber: "006/025",
+      setCode: "CEL",
+      setName: "Celebrations",
+      setSymbolDescription: "pikachu 25",
+      raritySymbol: "RR",
+      finishHint: "holo",
+      copyrightYear: 2021,
+    });
+    const flyingCard = makeCard({
+      externalId: "cel25-006",
+      cardName: "Flying Pikachu V",
+      setName: "Celebrations",
+      setCode: "CEL25",
+      cardNumber: "6/25",
+      rarity: "Holo Rare V",
+      finish: "holofoil",
+      releaseYear: 2021,
+    });
+    const flyingDecision = evaluateRecognitionDecision(flyingExtraction, [flyingCard], "tcgdex");
+    expect(flyingDecision.status).toBe("matched");
+
+    const teraExtraction = makeExtraction({
+      cardName: "Pikachu ex",
+      cardNumber: "057/191",
+      setCode: "SSP",
+      setName: "Surging Sparks",
+      setSymbolDescription: null,
+      raritySymbol: "two silver stars",
+      finishHint: "holo",
+      variantHints: ["full_art"],
+      copyrightYear: 2024,
+    });
+    const teraCard = makeCard({
+      externalId: "sv08-057",
+      cardName: "Pikachu ex",
+      setName: "Surging Sparks",
+      setCode: "SV8",
+      cardNumber: "57/191",
+      rarity: "Double rare",
+      printing: "standard",
+      finish: "holofoil",
+      releaseYear: 2024,
+    });
+    const teraDecision = evaluateRecognitionDecision(teraExtraction, [teraCard], "tcgdex");
+    expect(teraDecision.status).toBe("matched");
+    expect(teraDecision.bestMatch?.externalId).toBe("sv08-057");
+  });
+
+  it("auto-matches Base Set unlimited cards without false 1st Edition conflict", () => {
+    const extraction = makeExtraction({
+      cardName: "Pikachu",
+      cardNumber: "58/102",
+      setCode: "BASE1",
+      setName: "Base Set",
+      setSymbolDescription: null,
+      raritySymbol: "●",
+      finishHint: "non-foil",
+      editionHint: "unlimited",
+      copyrightYear: 1999,
+    });
+    const basePikachu = makeCard({
+      externalId: "base1-58",
+      cardName: "Pikachu",
+      setName: "Base Set",
+      setCode: "BASE1",
+      cardNumber: "58/102",
+      rarity: "Common",
+      finish: "normal",
+      edition: null,
+      releaseYear: 1999,
+      metadata: { availableFinishes: ["normal", "1stEdition"] },
+    });
+
+    const decision = evaluateRecognitionDecision(extraction, [basePikachu], "tcgdex");
+    expect(decision.status).toBe("matched");
+    expect(decision.bestMatch?.externalId).toBe("base1-58");
+  });
 });

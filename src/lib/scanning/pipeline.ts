@@ -36,19 +36,28 @@ async function searchCatalogInPriorityOrder(
   };
 
   const attempts: CatalogSearchParams[] = [];
-  // 1. Game + Collector Number + Set
+  // 1. Game + Card Name + Collector Number + Set (most precise)
+  if (extraction.cardName && extraction.cardNumber && (setCode || setName)) {
+    attempts.push({ ...base, query: extraction.cardName });
+  }
+  // 2. Game + Card Name + Collector Number (recovers if Vision misread the set)
+  if (extraction.cardName && extraction.cardNumber) {
+    attempts.push({
+      ...base,
+      query: extraction.cardName,
+      setCode: null,
+      setName: null,
+    });
+  }
+  // 3. Game + Collector Number + Set (recovers if Vision misread a stylized/non-EN card name)
   if (extraction.cardNumber && (setCode || setName)) {
     attempts.push({ ...base, query: "" });
   }
-  // 2. Game + Collector Number
-  if (extraction.cardNumber) {
-    attempts.push({ ...base, query: "", setCode: null, setName: null });
-  }
-  // 3. Game + Set + Card Name
+  // 4. Game + Card Name + Set (recovers if Vision misread the collector number)
   if (extraction.cardName && (setCode || setName)) {
-    attempts.push({ ...base, query: extraction.cardName });
+    attempts.push({ ...base, query: extraction.cardName, cardNumber: null });
   }
-  // 4. Game + Normalized Card Name
+  // 5. Game + Normalized Card Name
   if (extraction.cardName) {
     attempts.push({
       ...base,
@@ -58,7 +67,7 @@ async function searchCatalogInPriorityOrder(
       setName: null,
     });
   }
-  // 5. Fuzzy Name Search
+  // 6. Fuzzy Name Search
   if (extraction.cardName) {
     attempts.push({
       ...base,
@@ -68,6 +77,10 @@ async function searchCatalogInPriorityOrder(
       setName: null,
       fuzzy: true,
     });
+  }
+  // 7. Bare Collector Number only when no card name was extracted at all
+  if (!extraction.cardName && extraction.cardNumber) {
+    attempts.push({ ...base, query: "", setCode: null, setName: null });
   }
 
   let lastResponse: Awaited<ReturnType<typeof searchCatalogByGame>> | null = null;

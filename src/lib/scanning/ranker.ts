@@ -142,11 +142,13 @@ export function scoreCandidate(
   );
 
   let nameStrong = false;
+  let nameExact = false;
   if (extName && (catName || engAlias)) {
     if (extName === catName || (engAlias && extName === engAlias)) {
       score += 0.34;
       matchedSignals.push("Exact card name");
       nameStrong = true;
+      nameExact = true;
     } else {
       const overlap = Math.max(
         tokenOverlapScore(extName, catName),
@@ -171,6 +173,7 @@ export function scoreCandidate(
   // 2. Collector Number (max 0.28, conflict -0.30)
   const catNum = normalizeCollectorNumber(card.cardNumber);
   let numberMatched = false;
+  let exactFullNumber = false;
   if (extNum && catNum) {
     if (extNum === catNum) {
       score += 0.28;
@@ -180,6 +183,7 @@ export function scoreCandidate(
           : `Independent OCR collector #${card.cardNumber}`
       );
       numberMatched = true;
+      exactFullNumber = extNum.includes("/") && catNum.includes("/");
     } else if (numberBase(extNum) && numberBase(extNum) === numberBase(catNum)) {
       score += 0.2;
       matchedSignals.push(`Base #${numberBase(catNum)}`);
@@ -226,6 +230,16 @@ export function scoreCandidate(
           ? `Set code ${card.setCode}`
           : `Independent OCR set code ${card.setCode}`
       );
+    } else if (
+      extSetName &&
+      catSetName &&
+      tokenOverlapScore(extSetName, catSetName) >= 0.75
+    ) {
+      // Printed set code may not yet be aliased (e.g. SWSH vs SWSH1 or ASC vs ME025),
+      // but the full set name strongly agrees.
+      setPoints += 0.16;
+      setMatched = true;
+      matchedSignals.push(`Set "${card.setName}"`);
     } else {
       score -= 0.2;
       setConflict = true;
@@ -326,6 +340,10 @@ export function scoreCandidate(
     }
   }
 
+  // Exact card identity: exact name + exact full collector number (num/total) + matching set.
+  // In TCG sets, this triple uniquely identifies a single catalog card entry.
+  const hasExactCardIdentity = nameExact && exactFullNumber && setMatched;
+
   // 5. Rarity Symbol (shape, count, fill vs outline, color, JP codes) vs Verified Catalog Rarity (max 0.07, conflict -0.16)
   const extRarity = normalizeRarityBucket(
     extraction.raritySymbol || visionSignals.raritySymbols[0],
@@ -338,6 +356,15 @@ export function scoreCandidate(
   if (extRarity && catRarity) {
     if (areRaritiesCompatible(extRarity, catRarity)) {
       score += 0.07;
+      matchedSignals.push(`Rarity ${card.rarity}`);
+    } else if (
+      hasExactCardIdentity &&
+      ((extRarity === "ultra_rare" && catRarity === "double_rare") ||
+        (extRarity === "double_rare" && catRarity === "ultra_rare"))
+    ) {
+      // Modern Tera ex / sparkling double-rare cards can visually look like silver-star
+      // ultra rares under camera glare; exact name + full collector number + set is authoritative.
+      score += 0.04;
       matchedSignals.push(`Rarity ${card.rarity}`);
     } else {
       score -= 0.16;
@@ -356,14 +383,44 @@ export function scoreCandidate(
   }
 
   // 6. Variant, Printing, Alt-Art, Foil / Reverse Holo & Edition (max 0.08, conflict -0.20)
+  let resolvedCard = card;
   let variantScore = 0;
   const extFinish = normalizeFinish(extraction.finishHint);
   const catFinish = normalizeFinish(card.finish);
+  const availableFinishes = Array.isArray(card.metadata?.availableFinishes)
+    ? (card.metadata.availableFinishes as unknown[]).filter(
+        (f): f is string => typeof f === "string"
+      )
+    : [];
+  const matchedAvailableFinish =
+    extFinish && extFinish !== catFinish
+      ? availableFinishes.find((f) => normalizeFinish(f) === extFinish) ?? null
+      : null;
 
+  let finishMatched = false;
   if (extFinish && catFinish) {
     if (extFinish === catFinish) {
       variantScore += 0.05;
+      finishMatched = true;
       matchedSignals.push(`Finish ${card.finish}`);
+    } else if (matchedAvailableFinish) {
+      variantScore += 0.05;
+      finishMatched = true;
+      matchedSignals.push(`Finish ${matchedAvailableFinish}`);
+      const finishPrices =
+        card.metadata?.finishPrices &&
+        typeof card.metadata.finishPrices === "object"
+          ? (card.metadata.finishPrices as Record<string, number | null>)
+          : null;
+      const promotedPrice = finishPrices?.[matchedAvailableFinish];
+      resolvedCard = {
+        ...resolvedCard,
+        finish: matchedAvailableFinish,
+        marketValue:
+          typeof promotedPrice === "number"
+            ? promotedPrice
+            : resolvedCard.marketValue,
+      };
     } else {
       score -= 0.2;
       conflicts.push(
@@ -393,6 +450,9 @@ export function scoreCandidate(
     ) {
       variantScore += 0.03;
       matchedSignals.push(`Variant ${card.printing}`);
+    } else if (hasExactCardIdentity) {
+      // Standard-numbered modern ex/V/GX cards often have full-bleed art that Vision tags as
+      // full_art; do not penalize when exact name + full collector number + set already match.
     } else if (!catPrinting) {
       uncertainties.push(
         "Catalog has no artwork-variant metadata for the detected full/alt art"
@@ -425,18 +485,40 @@ export function scoreCandidate(
       extraction.editionHint ||
         (extVariants.has("first_edition") ? "1st_edition" : "")
     );
+    const isUnlimitedHint = extEd === "unlimited" || extEd === "standard";
+    const isFirstEdHint =
+      extEd.includes("1st") || extEd.includes("first");
+    const supportsFirstEd = availableFinishes.some((f) =>
+      f.toLowerCase().includes("1stedition")
+    );
+    const supportsNonFoil = availableFinishes.some(
+      (f) => normalizeFinish(f) === "non_foil"
+    );
+
     if (catEdition && extEd) {
       if (catEdition.includes(extEd) || extEd.includes(catEdition)) {
         variantScore += 0.03;
         matchedSignals.push(`Edition ${card.edition}`);
+      } else if (isUnlimitedHint && supportsNonFoil) {
+        // Multi-edition catalog record includes both unlimited/normal and 1st Edition.
+        variantScore += 0.02;
+        resolvedCard = { ...resolvedCard, edition: null };
       } else {
         score -= 0.16;
         conflicts.push(`Edition conflict (${extEd} vs ${card.edition})`);
       }
     } else if (extEd && !catEdition) {
-      uncertainties.push(
-        `Catalog edition is missing; detected ${extraction.editionHint || "first edition"}`
-      );
+      if (isUnlimitedHint) {
+        // Standard unlimited printings are represented with edition = null in catalogs.
+      } else if (isFirstEdHint && supportsFirstEd) {
+        variantScore += 0.03;
+        matchedSignals.push("Edition 1st Edition");
+        resolvedCard = { ...resolvedCard, edition: "1st Edition" };
+      } else {
+        uncertainties.push(
+          `Catalog edition is missing; detected ${extraction.editionHint || "first edition"}`
+        );
+      }
     }
   }
   score += Math.min(0.08, variantScore);
@@ -516,7 +598,7 @@ export function scoreCandidate(
   }
 
   const finishConfidence =
-    extFinish && catFinish ? (extFinish === catFinish ? 0.95 : 0.05) : null;
+    extFinish && catFinish ? (finishMatched ? 0.95 : 0.05) : null;
 
   const conditionConfidence = extraction.imageQuality.isAdequateForCondition
     ? extraction.imageQuality.hasBackImage
@@ -533,13 +615,13 @@ export function scoreCandidate(
   };
 
   const distinguishingParts = [
-    card.setName,
-    card.cardNumber ? `#${card.cardNumber}` : null,
-    card.rarity,
-    card.printing && card.printing !== "standard" ? card.printing : null,
-    card.finish,
-    card.edition,
-    card.language ? card.language.toUpperCase() : null,
+    resolvedCard.setName,
+    resolvedCard.cardNumber ? `#${resolvedCard.cardNumber}` : null,
+    resolvedCard.rarity,
+    resolvedCard.printing && resolvedCard.printing !== "standard" ? resolvedCard.printing : null,
+    resolvedCard.finish,
+    resolvedCard.edition,
+    resolvedCard.language ? resolvedCard.language.toUpperCase() : null,
   ].filter(Boolean);
 
   // Retained for callers that still read the old boolean-like match flags.
@@ -547,7 +629,7 @@ export function scoreCandidate(
   void numberMatched;
 
   return {
-    card,
+    card: resolvedCard,
     confidenceScore: clamped,
     confidenceBreakdown: breakdown,
     matchedSignals,
@@ -616,13 +698,19 @@ export function evaluateRecognitionDecision(
     .map((card) => scoreCandidate(extraction, card))
     .sort((a, b) => b.confidenceScore - a.confidenceScore);
 
-  // Reject candidates with confirmed contradictions. Missing evidence is
-  // allowed (and reflected as null confidence categories), conflicts are not.
-  // Finish conflicts block auto-approval, but the candidate stays visible as
-  // a suggestion because finish cues can be uncertain on photos/foil scans.
+  // Reject candidates with hard identity contradictions (wrong card name,
+  // wrong collector number, wrong language, or wrong set). Soft attribute
+  // conflicts (Finish, Rarity, Edition, Artwork variant) still block
+  // auto-approval, but keep the candidate visible as a one-click suggestion.
+  const isSoftConflict = (conflict: string) =>
+    conflict.startsWith("Finish conflict") ||
+    conflict.startsWith("Rarity conflict") ||
+    conflict.startsWith("Edition conflict") ||
+    conflict.startsWith("Artwork variant conflict");
+
   const legitimate = allRanked.filter(
     (c) =>
-      !c.conflicts.some((conflict) => !conflict.startsWith("Finish conflict")) &&
+      !c.conflicts.some((conflict) => !isSoftConflict(conflict)) &&
       (c.confidenceScore >= MIN_SUGGESTION_CONFIDENCE ||
         (c.confidenceBreakdown?.cardIdentityConfidence ?? 0) >= 0.5)
   );

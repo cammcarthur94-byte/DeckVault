@@ -233,6 +233,19 @@ const POKEMON_SET_CATALOG: readonly SetSymbolEntry[] = [
 
   // Notable XY / Sun & Moon / Special Sets
   {
+    apiCode: "XY1",
+    printedCodes: ["XY", "XY1"],
+    setName: "XY",
+    aliases: ["XY Base Set"],
+    symbolKeywords: ["xy", "xy base"],
+  },
+  {
+    apiCode: "G1",
+    printedCodes: ["GEN", "G1"],
+    setName: "Generations",
+    symbolKeywords: ["generations", "20th anniversary"],
+  },
+  {
     apiCode: "XY12",
     printedCodes: ["EVO"],
     setName: "Evolutions",
@@ -264,7 +277,7 @@ const POKEMON_SET_CATALOG: readonly SetSymbolEntry[] = [
   },
 
   // Sword & Shield Era (printed 3-letter codes -> API swsh* codes)
-  { apiCode: "SWSH1", printedCodes: ["SSH"], setName: "Sword & Shield", symbolKeywords: ["shield", "sword and shield"] },
+  { apiCode: "SWSH1", printedCodes: ["SSH", "SWSH", "SWSH1"], setName: "Sword & Shield", symbolKeywords: ["shield", "sword and shield"] },
   { apiCode: "SWSH2", printedCodes: ["RCL"], setName: "Rebel Clash", symbolKeywords: ["rebel clash", "spiky"] },
   { apiCode: "SWSH3", printedCodes: ["DAA"], setName: "Darkness Ablaze", symbolKeywords: ["darkness ablaze", "eternatus"] },
   { apiCode: "SWSH35", printedCodes: ["CPA"], setName: "Champion's Path", symbolKeywords: ["champions path"] },
@@ -279,7 +292,7 @@ const POKEMON_SET_CATALOG: readonly SetSymbolEntry[] = [
   { apiCode: "PGO", printedCodes: ["PGO"], setName: "Pokémon GO", symbolKeywords: ["pokemon go", "pokestop"] },
   { apiCode: "SWSH11", printedCodes: ["LOR"], setName: "Lost Origin", symbolKeywords: ["lost origin", "giratina"] },
   { apiCode: "SWSH12", printedCodes: ["SIT"], setName: "Silver Tempest", symbolKeywords: ["silver tempest", "lugia"] },
-  { apiCode: "SWSH12PT5", printedCodes: ["CRZ"], setName: "Crown Zenith", symbolKeywords: ["crown zenith", "crown"] },
+  { apiCode: "SWSH12PT5", printedCodes: ["CRZ", "SWSH125", "SWSH12.5"], setName: "Crown Zenith", symbolKeywords: ["crown zenith", "crown"] },
   { apiCode: "SWSHP", printedCodes: ["SWSHP", "PR-SW"], setName: "SWSH Black Star Promos", symbolKeywords: ["black star promo", "swsh promo"] },
 
   // Scarlet & Violet Era (printed 3-letter codes -> API sv* codes)
@@ -298,6 +311,11 @@ const POKEMON_SET_CATALOG: readonly SetSymbolEntry[] = [
   { apiCode: "SV9", printedCodes: ["JTG", "SV9"], setName: "Journey Together", symbolKeywords: ["jtg", "journey together"] },
   { apiCode: "SV10", printedCodes: ["DRI", "SV10"], setName: "Destined Rivals", symbolKeywords: ["dri", "destined rivals"] },
   { apiCode: "SVP", printedCodes: ["SVP", "PR-SV"], setName: "Scarlet & Violet Black Star Promos", symbolKeywords: ["svp", "black star promo"] },
+
+  // Mega Evolution Era (2025-2026)
+  { apiCode: "ME01", printedCodes: ["MEG", "ME01", "ME1"], setName: "Mega Evolution", symbolKeywords: ["meg", "mega evolution"] },
+  { apiCode: "ME02", printedCodes: ["PFL", "ME02", "ME2"], setName: "Phantasmal Flames", symbolKeywords: ["pfl", "phantasmal flames"] },
+  { apiCode: "ME025", printedCodes: ["ASC", "ME025", "ME02.5", "ME2PT5"], setName: "Ascended Heroes", symbolKeywords: ["asc", "ascended heroes"] },
 ];
 
 function cleanCode(value: string | null | undefined): string {
@@ -744,6 +762,14 @@ export function areRaritiesCompatible(
   if (
     (extBucket === "super_rare" && catBucket === "ultra_rare") ||
     (extBucket === "ultra_rare" && catBucket === "super_rare")
+  ) {
+    return true;
+  }
+
+  // Double Rare (RR / two black stars) <-> pre-SV Holo Rare V / Rare Holo EX / GX (normalized to "rare")
+  if (
+    (extBucket === "double_rare" && catBucket === "rare") ||
+    (extBucket === "rare" && catBucket === "double_rare")
   ) {
     return true;
   }

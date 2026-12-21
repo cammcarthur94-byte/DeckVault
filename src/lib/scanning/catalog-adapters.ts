@@ -1076,10 +1076,9 @@ async function searchPokemonTcgdex(
     }
   }
   if (queryName && setSummary) {
-    const nameMatches = candidates.filter((c) =>
+    candidates = candidates.filter((c) =>
       c.name.toLowerCase().includes(queryName)
     );
-    if (nameMatches.length > 0) candidates = nameMatches;
   }
   if (numOnly) {
     candidates.sort((a, b) => {
@@ -1151,6 +1150,16 @@ async function searchPokemonTcgdex(
       continue;
     }
 
+    const isExclusiveFirstEdition =
+      Boolean(d.variants?.firstEdition) &&
+      !d.variants?.normal &&
+      !d.variants?.holo &&
+      !d.variants?.reverse;
+    const edition =
+      normalizeToken(params.finish) === "1stedition" || isExclusiveFirstEdition
+        ? "1st Edition"
+        : null;
+
     const imageBase = d.image || c.image;
     cards.push({
       gameSlug: "pokemon",
@@ -1166,7 +1175,7 @@ async function searchPokemonTcgdex(
       language: lang,
       printing: inferTcgdexPrinting(d.rarity),
       finish,
-      edition: d.variants?.firstEdition ? "1st Edition" : null,
+      edition,
       imageUrl: imageBase ? `${imageBase}/low.png` : null,
       releaseYear,
       marketValue: null,
