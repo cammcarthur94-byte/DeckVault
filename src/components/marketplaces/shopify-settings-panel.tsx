@@ -35,13 +35,13 @@ interface ShopifyListingRow {
   external_listing_id: string | null;
   sku: string;
   title: string;
-  price: number;
+  listing_price: number | null;
   currency: string;
-  quantity_listed: number;
+  quantity: number;
   status: string;
   last_synced_at: string | null;
   last_error: string | null;
-  sync_payload?: Record<string, unknown> | null;
+  metadata?: Record<string, unknown> | null;
 }
 
 interface ShopifySyncJobRow {
@@ -721,10 +721,12 @@ export function ShopifySettingsPanel({
                                 {l.sku}
                               </td>
                               <td className="px-2.5 py-2 text-right tabular-nums">
-                                {l.currency} ${Number(l.price).toFixed(2)}
+                                {l.listing_price !== null
+                                  ? `${l.currency} $${Number(l.listing_price).toFixed(2)}`
+                                  : "—"}
                               </td>
                               <td className="px-2.5 py-2 text-right tabular-nums">
-                                {l.quantity_listed}
+                                {l.quantity}
                               </td>
                               <td className="px-2.5 py-2">
                                 <Badge

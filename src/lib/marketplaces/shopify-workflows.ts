@@ -249,7 +249,7 @@ export async function publishInventoryItemToShopify(
   const { data: item } = await supabase
     .from("inventory_items")
     .select(
-      "id, sku, card_name, game_slug, set_name, set_code, card_number, rarity, finish, printing, edition, language, condition, quantity, reserved_quantity, listing_price, estimated_market_value, currency, image_url"
+      "id, sku, card_name, game_slug, set_name, set_code, card_number, rarity, finish, printing, edition, language, condition, quantity, reserved_quantity, listing_price, estimated_market_value, currency, image_url, marketplace_listing_id, card_catalog:card_catalog(image_url)"
     )
     .eq("id", inventoryItemId)
     .eq("business_id", businessId)
@@ -258,6 +258,19 @@ export async function publishInventoryItemToShopify(
   if (!item) {
     return { ok: false, error: "Inventory item not found." };
   }
+
+  const catalogRec = Array.isArray(item.card_catalog)
+    ? item.card_catalog[0]
+    : item.card_catalog;
+  const rawImageUrl =
+    (item.image_url as string | null) ||
+    (catalogRec?.image_url as string | null) ||
+    null;
+  // Upgrade TCGdex low.png thumbnails to crisp high.png images for Shopify storefront
+  const resolvedImageUrl =
+    rawImageUrl && rawImageUrl.includes("assets.tcgdex.net") && rawImageUrl.endsWith("/low.png")
+      ? rawImageUrl.replace(/\/low\.png$/, "/high.png")
+      : rawImageUrl;
 
   const settings =
     (ctx.connection.settings as Record<string, unknown> | null) ?? {};
@@ -271,29 +284,42 @@ export async function publishInventoryItemToShopify(
     (settings.defaultProductStatus === "DRAFT" ? "DRAFT" : "ACTIVE");
 
   const payload = buildShopifyCardProductPayload(
-    item as DeckLedgerCardForShopify,
+    {
+      ...(item as DeckLedgerCardForShopify),
+      image_url: resolvedImageUrl,
+    },
     options.overridePrice
   );
 
-  // Deduplication check: if already linked to Shopify for this connection, update instead of duplicating!
+  // Deduplication check: check marketplace_listings OR existing Shopify GID on inventory_items
   const { data: existingListing } = await supabase
     .from("marketplace_listings")
-    .select("id, external_listing_id, sync_payload")
+    .select(
+      "id, external_listing_id, external_product_id, external_variant_id, metadata"
+    )
     .eq("business_id", businessId)
     .eq("inventory_item_id", inventoryItemId)
-    .eq("marketplace", "shopify")
     .eq("connection_id", connectionId)
     .maybeSingle();
 
+  const existingShopifyProductId =
+    existingListing?.external_product_id ||
+    existingListing?.external_listing_id ||
+    (typeof item.marketplace_listing_id === "string" &&
+    item.marketplace_listing_id.startsWith("gid://shopify/Product/")
+      ? item.marketplace_listing_id
+      : null);
+
   const nowIso = new Date().toISOString();
 
-  if (existingListing?.external_listing_id) {
+  if (existingShopifyProductId) {
     const syncMeta =
-      (existingListing.sync_payload as Record<string, unknown> | null) ?? {};
+      (existingListing?.metadata as Record<string, unknown> | null) ?? {};
     const existingVariantId =
-      typeof syncMeta.shopifyVariantId === "string"
+      existingListing?.external_variant_id ||
+      (typeof syncMeta.shopifyVariantId === "string"
         ? syncMeta.shopifyVariantId
-        : null;
+        : null);
     const existingInvItemId =
       typeof syncMeta.shopifyInventoryItemId === "string"
         ? syncMeta.shopifyInventoryItemId
@@ -303,7 +329,7 @@ export async function publishInventoryItemToShopify(
       ctx.shopDomain,
       ctx.accessToken,
       {
-        productId: existingListing.external_listing_id,
+        productId: existingShopifyProductId,
         variantId: existingVariantId,
         inventoryItemId: existingInvItemId,
         locationId,
@@ -316,50 +342,86 @@ export async function publishInventoryItemToShopify(
         sku: payload.sku,
         price: payload.price,
         availableQuantity: payload.availableQuantity,
+        imageUrl: payload.imageUrl,
       },
       fetchImpl
     );
 
     if (!upd.ok || !upd.data) {
-      await supabase
-        .from("marketplace_listings")
-        .update({
-          status: "error",
-          last_error: upd.error?.message || "Failed to update Shopify product",
-        })
-        .eq("id", existingListing.id);
+      if (existingListing?.id) {
+        await supabase
+          .from("marketplace_listings")
+          .update({
+            status: "error",
+            last_error: upd.error?.message || "Failed to update Shopify product",
+          })
+          .eq("id", existingListing.id);
+      }
       return { ok: false, error: upd.error?.message || "Update failed." };
     }
 
-    await supabase
-      .from("marketplace_listings")
-      .update({
-        title: payload.title,
-        price: Number(payload.price),
-        quantity_listed: payload.availableQuantity,
-        status: desiredStatus === "ACTIVE" ? "active" : "draft",
-        last_synced_at: nowIso,
-        last_error: null,
-        sync_payload: {
-          ...syncMeta,
-          shopifyProductId: upd.data.productId,
-          shopifyVariantId: existingVariantId,
-          shopifyInventoryItemId: existingInvItemId,
-          shopifyHandle: upd.data.handle,
-          shopifyStatus: upd.data.status,
-          shopifyLocationId: locationId,
-          shopDomain: ctx.shopDomain,
-        },
-      })
-      .eq("id", existingListing.id);
+    const updatedMeta = {
+      ...syncMeta,
+      shopifyProductId: upd.data.productId,
+      shopifyVariantId: upd.data.variantId,
+      shopifyInventoryItemId: upd.data.inventoryItemId,
+      shopifyHandle: upd.data.handle,
+      shopifyStatus: upd.data.status,
+      shopifyLocationId: locationId,
+      shopDomain: ctx.shopDomain,
+      imageUrl: payload.imageUrl,
+    };
+
+    let listingRowId = existingListing?.id;
+    if (existingListing?.id) {
+      await supabase
+        .from("marketplace_listings")
+        .update({
+          external_listing_id: upd.data.productId,
+          external_product_id: upd.data.productId,
+          external_variant_id: upd.data.variantId,
+          title: payload.title,
+          listing_price: Number(payload.price),
+          quantity: payload.availableQuantity,
+          status: desiredStatus === "ACTIVE" ? "active" : "draft",
+          last_synced_at: nowIso,
+          last_error: null,
+          metadata: updatedMeta,
+        })
+        .eq("id", existingListing.id);
+    } else {
+      const { data: insertedBackfill } = await supabase
+        .from("marketplace_listings")
+        .insert({
+          business_id: businessId,
+          inventory_item_id: inventoryItemId,
+          connection_id: connectionId,
+          marketplace_id: "SHOPIFY",
+          external_listing_id: upd.data.productId,
+          external_product_id: upd.data.productId,
+          external_variant_id: upd.data.variantId,
+          sku: payload.sku,
+          title: payload.title,
+          listing_price: Number(payload.price),
+          currency:
+            (ctx.connection.currency as string | null) || item.currency || "USD",
+          quantity: payload.availableQuantity,
+          status: desiredStatus === "ACTIVE" ? "active" : "draft",
+          last_synced_at: nowIso,
+          metadata: updatedMeta,
+        })
+        .select("id")
+        .single();
+      listingRowId = insertedBackfill?.id;
+    }
 
     return {
       ok: true,
       action: "updated",
-      listingId: existingListing.id,
+      listingId: listingRowId,
       shopifyProductId: upd.data.productId,
-      shopifyVariantId: existingVariantId,
-      shopifyInventoryItemId: existingInvItemId,
+      shopifyVariantId: upd.data.variantId,
+      shopifyInventoryItemId: upd.data.inventoryItemId,
     };
   }
 
@@ -396,17 +458,19 @@ export async function publishInventoryItemToShopify(
       business_id: businessId,
       inventory_item_id: inventoryItemId,
       connection_id: connectionId,
-      marketplace: "shopify",
+      marketplace_id: "SHOPIFY",
       external_listing_id: created.data.productId,
+      external_product_id: created.data.productId,
+      external_variant_id: created.data.variantId,
       sku: payload.sku,
       title: payload.title,
-      price: Number(payload.price),
+      listing_price: Number(payload.price),
       currency:
         (ctx.connection.currency as string | null) || item.currency || "USD",
-      quantity_listed: payload.availableQuantity,
+      quantity: payload.availableQuantity,
       status: desiredStatus === "ACTIVE" ? "active" : "draft",
       last_synced_at: nowIso,
-      sync_payload: {
+      metadata: {
         shopifyProductId: created.data.productId,
         shopifyVariantId: created.data.variantId,
         shopifyInventoryItemId: created.data.inventoryItemId,
@@ -414,6 +478,7 @@ export async function publishInventoryItemToShopify(
         shopifyStatus: created.data.status,
         shopifyLocationId: locationId,
         shopDomain: ctx.shopDomain,
+        imageUrl: payload.imageUrl,
       },
     })
     .select("id")
@@ -468,11 +533,10 @@ export async function syncShopifyInventoryLevels(
   const { data: listings } = await supabase
     .from("marketplace_listings")
     .select(
-      "id, inventory_item_id, sku, sync_payload, inventory:inventory_items(quantity, reserved_quantity)"
+      "id, inventory_item_id, sku, metadata, inventory:inventory_items(quantity, reserved_quantity)"
     )
     .eq("business_id", businessId)
     .eq("connection_id", connectionId)
-    .eq("marketplace", "shopify")
     .in("status", ["active", "draft", "error"]);
 
   let synced = 0;
@@ -481,7 +545,7 @@ export async function syncShopifyInventoryLevels(
   const nowIso = new Date().toISOString();
 
   for (const row of listings ?? []) {
-    const meta = (row.sync_payload as Record<string, unknown> | null) ?? {};
+    const meta = (row.metadata as Record<string, unknown> | null) ?? {};
     const invItemId =
       typeof meta.shopifyInventoryItemId === "string"
         ? meta.shopifyInventoryItemId
@@ -515,7 +579,7 @@ export async function syncShopifyInventoryLevels(
       await supabase
         .from("marketplace_listings")
         .update({
-          quantity_listed: available,
+          quantity: available,
           last_synced_at: nowIso,
           last_error: null,
         })

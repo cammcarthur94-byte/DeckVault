@@ -63,11 +63,10 @@ export async function GET(request: Request) {
       supabase
         .from("marketplace_listings")
         .select(
-          "id, inventory_item_id, external_listing_id, sku, title, price, currency, quantity_listed, status, last_synced_at, last_error, sync_payload"
+          "id, inventory_item_id, external_listing_id, external_product_id, external_variant_id, sku, title, listing_price, currency, quantity, status, last_synced_at, last_error, metadata"
         )
         .eq("business_id", tenant.activeBusiness.id)
         .eq("connection_id", connectionId)
-        .eq("marketplace", "shopify")
         .order("updated_at", { ascending: false })
         .limit(100),
       supabase

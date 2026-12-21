@@ -649,9 +649,90 @@ export async function updateShopifyCardProduct(
     sku: string;
     price: string;
     availableQuantity: number;
+    imageUrl?: string | null;
   },
   fetchImpl?: FetchLike
-): Promise<ShopifyApiResult<{ productId: string; handle: string; status: string }>> {
+): Promise<
+  ShopifyApiResult<{
+    productId: string;
+    variantId: string | null;
+    inventoryItemId: string | null;
+    handle: string;
+    status: string;
+  }>
+> {
+  let resolvedVariantId = input.variantId ?? null;
+  let resolvedInventoryItemId = input.inventoryItemId ?? null;
+  let existingMediaCount = 0;
+
+  // Fetch current product state to resolve missing variant/inventoryItem IDs
+  // and check whether card media needs to be attached.
+  const inspectRes = await shopifyGraphql<{
+    product: {
+      id: string;
+      handle: string;
+      status: string;
+      media?: { nodes?: Array<{ id: string }> };
+      variants?: {
+        nodes?: Array<{
+          id: string;
+          sku: string | null;
+          price: string;
+          inventoryItem?: { id: string; tracked: boolean } | null;
+        }>;
+      };
+    } | null;
+  }>(
+    shopDomain,
+    accessToken,
+    `query GetProductWithVariant($id: ID!) {
+      product(id: $id) {
+        id
+        handle
+        status
+        media(first: 5) {
+          nodes { id }
+        }
+        variants(first: 5) {
+          nodes {
+            id
+            sku
+            price
+            inventoryItem {
+              id
+              tracked
+            }
+          }
+        }
+      }
+    }`,
+    { id: input.productId },
+    fetchImpl
+  );
+
+  if (inspectRes.ok && inspectRes.data?.product) {
+    const prod = inspectRes.data.product;
+    existingMediaCount = prod.media?.nodes?.length ?? 0;
+    const firstVar = prod.variants?.nodes?.[0] ?? null;
+    if (!resolvedVariantId && firstVar?.id) resolvedVariantId = firstVar.id;
+    if (!resolvedInventoryItemId && firstVar?.inventoryItem?.id) {
+      resolvedInventoryItemId = firstVar.inventoryItem.id;
+    }
+  }
+
+  const shouldAttachMedia =
+    existingMediaCount === 0 &&
+    Boolean(input.imageUrl && /^https?:\/\//i.test(input.imageUrl));
+  const media = shouldAttachMedia
+    ? [
+        {
+          originalSource: input.imageUrl!,
+          mediaContentType: "IMAGE",
+          alt: input.title,
+        },
+      ]
+    : undefined;
+
   const updRes = await shopifyGraphql<{
     productUpdate: {
       product: { id: string; title: string; handle: string; status: string } | null;
@@ -660,8 +741,8 @@ export async function updateShopifyCardProduct(
   }>(
     shopDomain,
     accessToken,
-    `mutation UpdateCardProduct($product: ProductUpdateInput!) {
-      productUpdate(product: $product) {
+    `mutation UpdateCardProductWithMedia($product: ProductUpdateInput!, $media: [CreateMediaInput!]) {
+      productUpdate(product: $product, media: $media) {
         product {
           id
           title
@@ -681,6 +762,7 @@ export async function updateShopifyCardProduct(
         tags: input.tags,
         status: input.status,
       },
+      media,
     },
     fetchImpl
   );
@@ -701,7 +783,7 @@ export async function updateShopifyCardProduct(
     };
   }
 
-  if (input.variantId) {
+  if (resolvedVariantId) {
     await shopifyGraphql(
       shopDomain,
       accessToken,
@@ -715,7 +797,7 @@ export async function updateShopifyCardProduct(
         productId: input.productId,
         variants: [
           {
-            id: input.variantId,
+            id: resolvedVariantId,
             price: input.price,
             inventoryItem: { sku: input.sku, tracked: true },
           },
@@ -725,11 +807,11 @@ export async function updateShopifyCardProduct(
     );
   }
 
-  if (input.inventoryItemId && input.locationId) {
+  if (resolvedInventoryItemId && input.locationId) {
     await setShopifyInventoryQuantity(
       shopDomain,
       accessToken,
-      input.inventoryItemId,
+      resolvedInventoryItemId,
       input.locationId,
       input.availableQuantity,
       fetchImpl
@@ -740,6 +822,8 @@ export async function updateShopifyCardProduct(
     ok: true,
     data: {
       productId: updRes.data.productUpdate.product.id,
+      variantId: resolvedVariantId,
+      inventoryItemId: resolvedInventoryItemId,
       handle: updRes.data.productUpdate.product.handle,
       status: updRes.data.productUpdate.product.status,
     },
@@ -756,7 +840,21 @@ export async function setShopifyInventoryQuantity(
 ): Promise<ShopifyApiResult<{ updated: boolean }>> {
   const safeQty = Math.max(0, Math.floor(quantity));
 
-  // Ensure item is stocked/activated at the location first (idempotent in Shopify)
+  // 1. Explicitly ensure inventory tracking is enabled on the Shopify InventoryItem
+  await shopifyGraphql(
+    shopDomain,
+    accessToken,
+    `mutation EnableInventoryTracking($id: ID!, $input: InventoryItemInput!) {
+      inventoryItemUpdate(id: $id, input: $input) {
+        inventoryItem { id tracked }
+        userErrors { field message }
+      }
+    }`,
+    { id: inventoryItemId, input: { tracked: true } },
+    fetchImpl
+  );
+
+  // 2. Ensure item is stocked/activated at the location (idempotent in Shopify)
   await shopifyGraphql(
     shopDomain,
     accessToken,
@@ -770,6 +868,7 @@ export async function setShopifyInventoryQuantity(
     fetchImpl
   );
 
+  // 3. Set exact available quantity from DeckLedger
   const setRes = await shopifyGraphql<{
     inventorySetQuantities: {
       inventoryAdjustmentGroup: { createdAt: string; reason: string } | null;
