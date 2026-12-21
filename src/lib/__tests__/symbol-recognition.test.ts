@@ -1,0 +1,251 @@
+import { describe, expect, it } from "vitest";
+import {
+  areRaritiesCompatible,
+  areSetCodesEquivalent,
+  isSecretRareNumber,
+  matchesSetSymbolDescription,
+  normalizeRaritySymbol,
+  resolveSetFromSymbols,
+} from "@/lib/scanning/symbol-catalog";
+import {
+  evaluateRecognitionDecision,
+  scoreCandidate,
+} from "@/lib/scanning/ranker";
+import type {
+  CatalogCardResult,
+  VisionExtractionResult,
+} from "@/lib/scanning/types";
+
+function makeCard(
+  overrides: Partial<CatalogCardResult> = {}
+): CatalogCardResult {
+  return {
+    gameSlug: "pokemon",
+    externalProvider: "pokemontcg",
+    externalId: "ex2-69",
+    cardName: "Numel",
+    setName: "Sandstorm",
+    setCode: "EX2",
+    setSymbolUrl: null,
+    cardNumber: "69/100",
+    rarity: "Common",
+    raritySymbol: null,
+    language: "en",
+    printing: "standard",
+    finish: "normal",
+    edition: null,
+    imageUrl: null,
+    releaseYear: 2003,
+    marketValue: 0.25,
+    currency: "USD",
+    priceSource: "Pokémon TCG API (TCGplayer)",
+    priceRetrievedAt: "2026-12-20T00:00:00Z",
+    metadata: {},
+    ...overrides,
+  };
+}
+
+function makeExtraction(
+  overrides: Partial<VisionExtractionResult> = {}
+): VisionExtractionResult {
+  return {
+    provider: "gemini",
+    gameSlug: "pokemon",
+    cardName: "Numel",
+    cardNumber: "69/100",
+    setName: null,
+    setCode: null,
+    setSymbolDescription: "three curved claw marks",
+    raritySymbol: "●",
+    language: "en",
+    finishHint: "non-foil",
+    editionHint: null,
+    variantHints: [],
+    copyrightYear: 2003,
+    isGraded: false,
+    ocrLines: ["Numel", "69/100 ●", "©2003 Pokémon"],
+    conditionEstimate: "near_mint",
+    imageQuality: {
+      isAdequateForCondition: true,
+      hasBackImage: true,
+      notes: [],
+    },
+    ...overrides,
+  };
+}
+
+describe("Set Symbol, Printed Code Alias, and Rarity Symbol Recognition", () => {
+  it("resolves printed Scarlet & Violet / SWSH codes to API set codes without conflict", () => {
+    expect(areSetCodesEquivalent("pokemon", "PAL", "SV2")).toBe(true);
+    expect(areSetCodesEquivalent("pokemon", "SSP", "SV8")).toBe(true);
+    expect(areSetCodesEquivalent("pokemon", "MEW", "SV3PT5")).toBe(true);
+    expect(areSetCodesEquivalent("pokemon", "EVS", "SWSH7")).toBe(true);
+    expect(areSetCodesEquivalent("pokemon", "PAL", "SV8")).toBe(false);
+
+    const resolved = resolveSetFromSymbols({
+      gameSlug: "pokemon",
+      setCode: "PAL",
+    });
+    expect(resolved.canonicalSetCode).toBe("SV2");
+    expect(resolved.canonicalSetName).toBe("Paldea Evolved");
+    expect(resolved.matchedBy).toBe("printed_code");
+  });
+
+  it("matches vintage set symbol descriptions to the right expansion and rejects conflicting symbols", () => {
+    expect(
+      matchesSetSymbolDescription(
+        "pokemon",
+        "three curved claw marks",
+        "Sandstorm",
+        "EX2"
+      )
+    ).toBe(true);
+    expect(
+      matchesSetSymbolDescription(
+        "pokemon",
+        "three curved claw marks",
+        "Team Magma vs Team Aqua",
+        "EX4"
+      )
+    ).toBe(false);
+
+    const extraction = makeExtraction();
+    const sandstormNumel = makeCard();
+    const magmaNumel = makeCard({
+      externalId: "ex4-64",
+      cardName: "Team Magma's Numel",
+      setName: "Team Magma vs Team Aqua",
+      setCode: "EX4",
+      cardNumber: "64/95",
+      releaseYear: 2004,
+    });
+
+    const decision = evaluateRecognitionDecision(
+      extraction,
+      [magmaNumel, sandstormNumel],
+      "pokemontcg"
+    );
+    expect(decision.status).toBe("matched");
+    expect(decision.bestMatch?.externalId).toBe("ex2-69");
+  });
+
+  it("scores printed SV set codes (PAL) against API set codes (SV2) as a full match", () => {
+    const extraction = makeExtraction({
+      cardName: "Pikachu",
+      cardNumber: "062/193",
+      setCode: "PAL",
+      setName: "Paldea Evolved",
+      setSymbolDescription: "PAL box",
+      raritySymbol: "●",
+      copyrightYear: 2023,
+      ocrLines: ["Pikachu", "PAL 062/193 ●"],
+    });
+    const paldeaCard = makeCard({
+      externalId: "sv2-62",
+      cardName: "Pikachu",
+      setName: "Paldea Evolved",
+      setCode: "SV2",
+      cardNumber: "62/193",
+      rarity: "Common",
+      releaseYear: 2023,
+    });
+
+    const scored = scoreCandidate(extraction, paldeaCard);
+    expect(scored.conflicts).toHaveLength(0);
+    expect(scored.confidenceScore).toBeGreaterThanOrEqual(0.85);
+  });
+
+  it("normalizes visual rarity symbols across Pokémon colored stars, MTG symbol colors, and Lorcana icons", () => {
+    expect(normalizeRaritySymbol("●")).toBe("common");
+    expect(normalizeRaritySymbol("◆")).toBe("uncommon");
+    expect(normalizeRaritySymbol("★")).toBe("rare");
+    expect(normalizeRaritySymbol("two black stars")).toBe("double_rare");
+    expect(normalizeRaritySymbol("two silver stars")).toBe("ultra_rare");
+    expect(normalizeRaritySymbol("one gold star")).toBe("illustration_rare");
+    expect(normalizeRaritySymbol("two gold stars")).toBe(
+      "special_illustration_rare"
+    );
+    expect(normalizeRaritySymbol("three gold stars")).toBe("hyper_rare");
+    expect(normalizeRaritySymbol("orange-red symbol")).toBe("mythic");
+    expect(normalizeRaritySymbol("gold symbol")).toBe("rare");
+    expect(normalizeRaritySymbol("rainbow hexagon")).toBe("enchanted");
+    expect(areRaritiesCompatible("hyper_rare", "secret_rare")).toBe(true);
+    expect(areRaritiesCompatible("common", "double_rare")).toBe(false);
+  });
+
+  it("maps every English visual symbol and Japanese code from the Pokémon TCG Rarity Guide", () => {
+    // Common / Uncommon / Rare / Double Rare
+    expect(normalizeRaritySymbol("●")).toBe("common");
+    expect(normalizeRaritySymbol("C", "ja")).toBe("common");
+    expect(normalizeRaritySymbol("◆")).toBe("uncommon");
+    expect(normalizeRaritySymbol("U", "ja")).toBe("uncommon");
+    expect(normalizeRaritySymbol("★")).toBe("rare");
+    expect(normalizeRaritySymbol("R", "ja")).toBe("rare");
+    expect(normalizeRaritySymbol("★★")).toBe("double_rare");
+    expect(normalizeRaritySymbol("RR", "ja")).toBe("double_rare");
+
+    // Ace Spec Rare (1 pink/magenta star / ACE)
+    expect(normalizeRaritySymbol("pink star")).toBe("ace_spec_rare");
+    expect(normalizeRaritySymbol("ACE", "ja")).toBe("ace_spec_rare");
+
+    // Illustration Rare (1 solid gold star / AR) vs Shiny Rare (1 hollow gold star / S)
+    expect(normalizeRaritySymbol("one solid gold star")).toBe("illustration_rare");
+    expect(normalizeRaritySymbol("AR", "ja")).toBe("illustration_rare");
+    expect(normalizeRaritySymbol("one hollow gold star")).toBe("shiny_rare");
+    expect(normalizeRaritySymbol("S", "ja")).toBe("shiny_rare");
+
+    // Ultra Rare (2 silver/white stars / JP SR)
+    expect(normalizeRaritySymbol("two silver stars")).toBe("ultra_rare");
+    expect(normalizeRaritySymbol("two white stars")).toBe("ultra_rare");
+    expect(normalizeRaritySymbol("SR", "ja")).toBe("ultra_rare");
+
+    // Special Illustration Rare (2 solid gold stars / SAR) vs Shiny Ultra Rare (2 hollow gold stars / SSR)
+    expect(normalizeRaritySymbol("two solid gold stars")).toBe(
+      "special_illustration_rare"
+    );
+    expect(normalizeRaritySymbol("SAR", "ja")).toBe("special_illustration_rare");
+    expect(normalizeRaritySymbol("two hollow gold stars")).toBe("shiny_ultra_rare");
+    expect(normalizeRaritySymbol("SSR", "ja")).toBe("shiny_ultra_rare");
+
+    // Hyper Rare (3 solid gold stars / JP UR)
+    expect(normalizeRaritySymbol("three solid gold stars")).toBe("hyper_rare");
+    expect(normalizeRaritySymbol("UR", "ja")).toBe("hyper_rare");
+
+    // Black Star Promo
+    expect(normalizeRaritySymbol("black star promo")).toBe("promo");
+    expect(normalizeRaritySymbol("PROMO", "ja")).toBe("promo");
+
+    // Secret Rare collector number rule (numerator > set denominator)
+    expect(isSecretRareNumber("152/151")).toBe(true);
+    expect(isSecretRareNumber("276/217")).toBe(true);
+    expect(isSecretRareNumber("151/151")).toBe(false);
+    expect(isSecretRareNumber("062/193")).toBe(false);
+  });
+
+  it("flags rarity symbol conflict when scanned symbol contradicts catalog rarity", () => {
+    const extraction = makeExtraction({
+      cardName: "Pikachu ex",
+      cardNumber: "057/191",
+      setCode: "SSP",
+      setName: "Surging Sparks",
+      raritySymbol: "two black stars",
+      finishHint: "holo",
+      copyrightYear: 2024,
+    });
+    const wrongRarity = makeCard({
+      externalId: "sv8-57-common",
+      cardName: "Pikachu ex",
+      setName: "Surging Sparks",
+      setCode: "SV8",
+      cardNumber: "57/191",
+      rarity: "Common",
+      finish: "holo",
+      releaseYear: 2024,
+    });
+
+    const scored = scoreCandidate(extraction, wrongRarity);
+    expect(scored.conflicts.some((c) => c.includes("Rarity conflict"))).toBe(
+      true
+    );
+  });
+});

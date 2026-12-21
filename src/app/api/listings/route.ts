@@ -1,0 +1,165 @@
+import { NextResponse } from "next/server";
+import { z } from "zod";
+import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { getTenantContext } from "@/lib/tenant/context";
+import { canMutateOperationalData } from "@/lib/tenant/permissions";
+import { generateEbayListingTitle } from "@/lib/marketplaces/ebay";
+
+const createListingsSchema = z.object({
+  connectionId: z.string().uuid("Select a marketplace connection"),
+  inventoryItemIds: z
+    .array(z.string().uuid())
+    .min(1, "Select at least one inventory item")
+    .max(100),
+});
+
+export async function GET(request: Request) {
+  const tenant = await getTenantContext();
+  if (tenant.status !== "ready" || !tenant.activeBusiness) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  const supabase = await createSupabaseServerClient();
+  if (!supabase) {
+    return NextResponse.json({ error: "Supabase not configured." }, { status: 503 });
+  }
+
+  const { searchParams } = new URL(request.url);
+  const status = (searchParams.get("status") || "all").trim();
+
+  let query = supabase
+    .from("marketplace_listings")
+    .select(
+      `
+      *,
+      connection:marketplace_connections(id, provider, region, status),
+      inventory_item:inventory_items(id, card_name, game_slug, set_name, card_number, condition, quantity, reserved_quantity)
+    `
+    )
+    .eq("business_id", tenant.activeBusiness.id)
+    .order("created_at", { ascending: false })
+    .limit(200);
+
+  if (status !== "all") {
+    query = query.eq("status", status);
+  }
+
+  const { data, error } = await query;
+  if (error) {
+    return NextResponse.json({ error: error.message }, { status: 500 });
+  }
+
+  return NextResponse.json({ listings: data ?? [] });
+}
+
+export async function POST(request: Request) {
+  const tenant = await getTenantContext();
+  if (tenant.status !== "ready" || !tenant.activeBusiness) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+  if (!canMutateOperationalData(tenant.activeRole)) {
+    return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+  }
+
+  const body = await request.json().catch(() => null);
+  const parsed = createListingsSchema.safeParse(body);
+  if (!parsed.success) {
+    return NextResponse.json(
+      { error: "Validation failed", issues: parsed.error.flatten() },
+      { status: 400 }
+    );
+  }
+
+  const supabase = await createSupabaseServerClient();
+  if (!supabase) {
+    return NextResponse.json({ error: "Supabase not configured." }, { status: 503 });
+  }
+
+  const [{ data: connection }, { data: invItems }] = await Promise.all([
+    supabase
+      .from("marketplace_connections")
+      .select("id, provider, region, status")
+      .eq("id", parsed.data.connectionId)
+      .eq("business_id", tenant.activeBusiness.id)
+      .maybeSingle(),
+    supabase
+      .from("inventory_items")
+      .select("*")
+      .eq("business_id", tenant.activeBusiness.id)
+      .in("id", parsed.data.inventoryItemIds),
+  ]);
+
+  if (!connection) {
+    return NextResponse.json(
+      { error: "Marketplace connection not found." },
+      { status: 404 }
+    );
+  }
+
+  const createdIds: string[] = [];
+  const skipped: string[] = [];
+
+  for (const item of invItems ?? []) {
+    const available = Math.max(0, item.quantity - item.reserved_quantity);
+    if (available <= 0) {
+      skipped.push(`${item.sku} (no available stock)`);
+      continue;
+    }
+
+    const price =
+      item.listing_price !== null
+        ? Number(item.listing_price)
+        : item.estimated_market_value !== null
+          ? Number(item.estimated_market_value)
+          : 0;
+
+    const title = generateEbayListingTitle({
+      sku: item.sku,
+      cardName: item.card_name,
+      gameSlug: item.game_slug,
+      setName: item.set_name,
+      cardNumber: item.card_number,
+      rarity: item.rarity,
+      finish: item.finish,
+      condition: item.condition,
+      language: item.language,
+      quantity: available,
+      listingPrice: price,
+      currency: item.currency || tenant.activeBusiness.base_currency || "USD",
+    });
+
+    const { data: listing, error: insErr } = await supabase
+      .from("marketplace_listings")
+      .insert({
+        business_id: tenant.activeBusiness.id,
+        connection_id: connection.id,
+        inventory_item_id: item.id,
+        sku: item.sku,
+        title,
+        listing_price: price,
+        currency: item.currency || tenant.activeBusiness.base_currency || "USD",
+        quantity: available,
+        status: "draft",
+      })
+      .select("id")
+      .single();
+
+    if (!insErr && listing) {
+      createdIds.push(listing.id);
+      if (item.listing_status === "unlisted") {
+        await supabase
+          .from("inventory_items")
+          .update({ listing_status: "draft" })
+          .eq("id", item.id);
+      }
+    }
+  }
+
+  return NextResponse.json(
+    {
+      createdCount: createdIds.length,
+      skipped,
+    },
+    { status: 201 }
+  );
+}

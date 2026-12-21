@@ -1,0 +1,307 @@
+import { createHash, randomUUID } from "crypto";
+import { NextResponse, after } from "next/server";
+import { createSupabaseServerClient } from "@/lib/supabase/server";
+import {
+  enqueueScanRecognitionJob,
+  processQueuedScanJobs,
+} from "@/lib/scanning/job-queue";
+import { recomputeSessionCounters } from "@/lib/scanning/persist";
+import {
+  ALLOWED_SCAN_UPLOAD_MIME,
+  getSessionReadBlock,
+  getSessionUploadBlock,
+  MAX_SCAN_UPLOAD_BYTES,
+  scanUploadFileExtension,
+  shouldReprocessUpload,
+} from "@/lib/scanning/session-policy";
+import { SUPPORTED_GAME_SLUGS } from "@/lib/config/games";
+import { getPreferencesForBusiness } from "@/lib/settings/preferences";
+
+export async function GET(
+  _request: Request,
+  context: { params: Promise<{ token: string }> }
+) {
+  const { token } = await context.params;
+  const supabase = await createSupabaseServerClient();
+  if (!supabase) {
+    return NextResponse.json({ error: "Supabase not configured." }, { status: 503 });
+  }
+
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) {
+    return NextResponse.json(
+      { error: "Sign in on your mobile device to pair with this scanning session." },
+      { status: 401 }
+    );
+  }
+
+  const { data: session, error } = await supabase
+    .from("scan_sessions")
+    .select(
+      "id, business_id, name, status, total_items, processed_items, needs_review_items, created_at, updated_at"
+    )
+    .eq("qr_token", token)
+    .maybeSingle();
+
+  if (error || !session) {
+    return NextResponse.json(
+      { error: "Scanning session not found or you do not have access." },
+      { status: 404 }
+    );
+  }
+
+  const readBlock = getSessionReadBlock(session);
+  if (readBlock) {
+    return NextResponse.json({ error: readBlock.message }, { status: readBlock.status });
+  }
+
+  return NextResponse.json({
+    session: {
+      ...session,
+      can_upload: session.status === "active" || session.status === "processing",
+    },
+  });
+}
+
+export async function POST(
+  request: Request,
+  context: { params: Promise<{ token: string }> }
+) {
+  const { token } = await context.params;
+  const supabase = await createSupabaseServerClient();
+  if (!supabase) {
+    return NextResponse.json({ error: "Supabase not configured." }, { status: 503 });
+  }
+
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) {
+    return NextResponse.json({ error: "Authentication required." }, { status: 401 });
+  }
+
+  const { data: session } = await supabase
+    .from("scan_sessions")
+    .select("id, business_id, status, created_at, updated_at")
+    .eq("qr_token", token)
+    .maybeSingle();
+
+  if (!session) {
+    return NextResponse.json({ error: "Invalid or unauthorized QR session." }, { status: 404 });
+  }
+
+  const sessionBlock = getSessionUploadBlock(session);
+  if (sessionBlock) {
+    return NextResponse.json(
+      { error: sessionBlock.message },
+      { status: sessionBlock.status }
+    );
+  }
+
+  const formData = await request.formData();
+  const frontFile = formData.get("front");
+  const backFile = formData.get("back");
+  const gameHintRaw = formData.get("gameHint")
+    ? String(formData.get("gameHint")).trim().toLowerCase()
+    : null;
+
+  if (!(frontFile instanceof File) || frontFile.size === 0) {
+    return NextResponse.json({ error: "Card photo is required." }, { status: 400 });
+  }
+  if (frontFile.size > MAX_SCAN_UPLOAD_BYTES) {
+    return NextResponse.json({ error: "Image exceeds 15 MB limit." }, { status: 400 });
+  }
+
+  const frontMime = frontFile.type || "image/jpeg";
+  if (!ALLOWED_SCAN_UPLOAD_MIME.has(frontMime)) {
+    return NextResponse.json(
+      { error: `Unsupported image type: ${frontMime}` },
+      { status: 400 }
+    );
+  }
+
+  const frontBuffer = Buffer.from(await frontFile.arrayBuffer());
+  const contentHash = createHash("sha256")
+    .update(session.id)
+    .update(frontBuffer)
+    .digest("hex");
+
+  const { data: existing } = await supabase
+    .from("scan_items")
+    .select("id, status, created_at, front_image_path, back_image_path")
+    .eq("business_id", session.business_id)
+    .eq("idempotency_key", contentHash)
+    .maybeSingle();
+
+  const shouldReprocess = shouldReprocessUpload(existing);
+
+  if (existing && !shouldReprocess) {
+    return NextResponse.json({
+      duplicate: true,
+      scanItemId: existing.id,
+      status: existing.status,
+      message:
+        existing.status === "processing" || existing.status === "queued"
+          ? "This image is already being processed."
+          : "Duplicate image already processed in this session.",
+    });
+  }
+
+  const itemId = existing?.id ?? randomUUID();
+  const retryTag = existing ? `${Date.now()}-${randomUUID().slice(0, 8)}` : null;
+  const frontExt = scanUploadFileExtension(frontMime);
+  const frontPath = `${session.business_id}/${session.id}/${itemId}${
+    retryTag ? `-${retryTag}` : ""
+  }-front.${frontExt}`;
+
+  const { error: uploadErr } = await supabase.storage
+    .from("card-scans")
+    .upload(frontPath, frontBuffer, { contentType: frontMime, upsert: false });
+
+  if (uploadErr) {
+    return NextResponse.json(
+      { error: `Storage upload failed: ${uploadErr.message}` },
+      { status: 500 }
+    );
+  }
+
+  let backPath: string | null = existing?.back_image_path ?? null;
+  let backBuffer: Buffer | null = null;
+  let backMime: string | null = null;
+
+  if (backFile instanceof File && backFile.size > 0) {
+    if (backFile.size > MAX_SCAN_UPLOAD_BYTES) {
+      return NextResponse.json({ error: "Back image exceeds 15 MB limit." }, { status: 400 });
+    }
+    backMime = backFile.type || "image/jpeg";
+    if (!ALLOWED_SCAN_UPLOAD_MIME.has(backMime)) {
+      return NextResponse.json(
+        { error: `Unsupported back image type: ${backMime}` },
+        { status: 400 }
+      );
+    }
+    backBuffer = Buffer.from(await backFile.arrayBuffer());
+    const backExt = scanUploadFileExtension(backMime);
+    backPath = `${session.business_id}/${session.id}/${itemId}${
+      retryTag ? `-${retryTag}` : ""
+    }-back.${backExt}`;
+    const { error: backUploadErr } = await supabase.storage
+      .from("card-scans")
+      .upload(backPath, backBuffer, { contentType: backMime, upsert: false });
+    if (backUploadErr) {
+      return NextResponse.json(
+        { error: `Back image upload failed: ${backUploadErr.message}` },
+        { status: 500 }
+      );
+    }
+  }
+
+  const gameHint =
+    gameHintRaw && SUPPORTED_GAME_SLUGS.has(gameHintRaw) ? gameHintRaw : null;
+
+  if (existing) {
+    const { error: updateErr } = await supabase
+      .from("scan_items")
+      .update({
+        source_type: "mobile_qr",
+        front_image_path: frontPath,
+        back_image_path: backPath,
+        status: "queued",
+        game_hint: gameHint,
+        error_message: null,
+        review_reason: null,
+        confidence_score: null,
+      })
+      .eq("id", itemId)
+      .eq("business_id", session.business_id);
+
+    if (updateErr) {
+      return NextResponse.json({ error: updateErr.message }, { status: 500 });
+    }
+  } else {
+    const { error: insertErr } = await supabase.from("scan_items").insert({
+      id: itemId,
+      business_id: session.business_id,
+      session_id: session.id,
+      source_type: "mobile_qr",
+      front_image_path: frontPath,
+      back_image_path: backPath,
+      status: "queued",
+      game_hint: gameHint,
+      idempotency_key: contentHash,
+    });
+
+    if (insertErr) {
+      return NextResponse.json({ error: insertErr.message }, { status: 500 });
+    }
+  }
+
+  const preferences = getPreferencesForBusiness(
+    user.user_metadata,
+    session.business_id
+  );
+
+  const job = await enqueueScanRecognitionJob(supabase, {
+    businessId: session.business_id,
+    payload: {
+      scanItemId: itemId,
+      sessionId: session.id,
+      frontImagePath: frontPath,
+      backImagePath: backPath,
+      gameHint,
+      languageHint:
+        preferences.defaultLanguage === "auto"
+          ? null
+          : preferences.defaultLanguage,
+      conditionMode: preferences.conditionMode,
+    },
+    idempotencyKey: contentHash,
+  });
+
+  if (!job) {
+    await supabase
+      .from("scan_items")
+      .update({
+        status: "failed",
+        error_message: "Could not queue recognition job.",
+        review_reason: "Could not queue recognition job.",
+      })
+      .eq("id", itemId)
+      .eq("business_id", session.business_id);
+    return NextResponse.json(
+      { error: "Could not queue recognition job. Please retry.", scanItemId: itemId },
+      { status: 500 }
+    );
+  }
+
+  await recomputeSessionCounters(supabase, session.id);
+
+  // Respond immediately with the upload acknowledgment, then process the queue
+  // after the response has been sent.
+  after(async () => {
+    try {
+      await processQueuedScanJobs(supabase, {
+        businessId: session.business_id,
+        limit: 4,
+        concurrency: 2,
+      });
+    } catch (err) {
+      console.error(
+        "mobile scan queue processing failed",
+        err instanceof Error ? err.message : err
+      );
+    }
+  });
+
+  return NextResponse.json(
+    {
+      scanItemId: itemId,
+      status: "queued",
+      queued: true,
+      reprocessed: Boolean(existing),
+    },
+    { status: 202 }
+  );
+}

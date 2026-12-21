@@ -1,0 +1,402 @@
+import { NextResponse } from "next/server";
+import { z } from "zod";
+import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { getTenantContext } from "@/lib/tenant/context";
+import { canMutateOperationalData } from "@/lib/tenant/permissions";
+import {
+  persistRecognitionResult,
+  recomputeSessionCounters,
+  upsertCatalogCard,
+} from "@/lib/scanning/persist";
+import { runHybridRecognitionPipeline } from "@/lib/scanning/pipeline";
+import type { CatalogCardResult } from "@/lib/scanning/types";
+
+const catalogCardSchema = z.object({
+  gameSlug: z.string().min(1),
+  externalProvider: z.string().min(1),
+  externalId: z.string().min(1),
+  cardName: z.string().min(1),
+  setName: z.string().min(1),
+  setCode: z.string().nullable().optional(),
+  setSymbolUrl: z.string().nullable().optional(),
+  cardNumber: z.string().nullable().optional(),
+  rarity: z.string().nullable().optional(),
+  raritySymbol: z.string().nullable().optional(),
+  language: z.string().default("en"),
+  printing: z.string().nullable().optional(),
+  finish: z.string().nullable().optional(),
+  edition: z.string().nullable().optional(),
+  imageUrl: z.string().nullable().optional(),
+  marketValue: z.number().nullable().optional(),
+  currency: z.string().nullable().optional(),
+  priceSource: z.string().nullable().optional(),
+  priceRetrievedAt: z.string().nullable().optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
+});
+
+const manualOverridesSchema = z
+  .object({
+    cardName: z.string().trim().max(180).nullable().optional(),
+    gameSlug: z.string().trim().max(64).nullable().optional(),
+    setName: z.string().trim().max(180).nullable().optional(),
+    cardNumber: z.string().trim().max(64).nullable().optional(),
+    rarity: z.string().trim().max(80).nullable().optional(),
+    quantity: z.number().int().min(1).max(9999).nullable().optional(),
+  })
+  .nullable();
+
+const patchItemSchema = z.object({
+  action: z.enum(["update", "retry"]).default("update"),
+  matchedCatalogId: z.string().uuid().optional(),
+  selectedCatalogCard: catalogCardSchema.optional(),
+  conditionOverride: z
+    .enum([
+      "near_mint",
+      "lightly_played",
+      "moderately_played",
+      "heavily_played",
+      "damaged",
+    ])
+    .nullable()
+    .optional(),
+  finishOverride: z.string().max(64).nullable().optional(),
+  languageOverride: z.string().max(16).nullable().optional(),
+  gameHint: z.string().max(64).nullable().optional(),
+  targetLocationId: z.string().uuid().nullable().optional(),
+  manualOverrides: manualOverridesSchema.optional(),
+  correctionReason: z.string().trim().max(240).optional(),
+});
+
+export async function PATCH(
+  request: Request,
+  context: { params: Promise<{ itemId: string }> }
+) {
+  const { itemId } = await context.params;
+  const tenant = await getTenantContext();
+  if (tenant.status !== "ready" || !tenant.activeBusiness) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+  if (!canMutateOperationalData(tenant.activeRole)) {
+    return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+  }
+
+  const supabase = await createSupabaseServerClient();
+  if (!supabase) {
+    return NextResponse.json(
+      { error: "Supabase not configured." },
+      { status: 503 }
+    );
+  }
+
+  const { data: existingItem, error: fetchErr } = await supabase
+    .from("scan_items")
+    .select("*")
+    .eq("id", itemId)
+    .eq("business_id", tenant.activeBusiness.id)
+    .maybeSingle();
+
+  if (fetchErr || !existingItem) {
+    return NextResponse.json({ error: "Scan item not found." }, { status: 404 });
+  }
+
+  const body = await request.json().catch(() => null);
+  const parsed = patchItemSchema.safeParse(body);
+  if (!parsed.success) {
+    return NextResponse.json(
+      { error: "Invalid update payload", issues: parsed.error.flatten() },
+      { status: 400 }
+    );
+  }
+
+  if (parsed.data.action === "retry") {
+    const { data: frontBlob, error: dlErr } = await supabase.storage
+      .from("card-scans")
+      .download(existingItem.front_image_path);
+
+    if (dlErr || !frontBlob) {
+      return NextResponse.json(
+        { error: "Could not download stored card image for retry." },
+        { status: 500 }
+      );
+    }
+
+    const frontBuffer = Buffer.from(await frontBlob.arrayBuffer());
+    let backBuffer: Buffer | null = null;
+    let backMime: string | null = null;
+    if (existingItem.back_image_path) {
+      const { data: backBlob } = await supabase.storage
+        .from("card-scans")
+        .download(existingItem.back_image_path);
+      if (backBlob) {
+        backBuffer = Buffer.from(await backBlob.arrayBuffer());
+        backMime = backBlob.type || "image/jpeg";
+      }
+    }
+
+    const decision = await runHybridRecognitionPipeline({
+      frontImageBase64: frontBuffer.toString("base64"),
+      frontMimeType: frontBlob.type || "image/jpeg",
+      backImageBase64: backBuffer ? backBuffer.toString("base64") : null,
+      backMimeType: backMime,
+      gameHint: parsed.data.gameHint ?? existingItem.game_hint,
+      supabase,
+    });
+
+    await persistRecognitionResult(supabase, {
+      businessId: tenant.activeBusiness.id,
+      sessionId: existingItem.session_id,
+      scanItemId: itemId,
+      decision,
+    });
+
+    return NextResponse.json({ retried: true, status: decision.status });
+  }
+
+  const updates: Record<string, unknown> = {};
+
+  if (parsed.data.conditionOverride !== undefined) {
+    updates.condition_override = parsed.data.conditionOverride;
+  }
+  if (parsed.data.finishOverride !== undefined) {
+    updates.finish_override = parsed.data.finishOverride;
+  }
+  if (parsed.data.languageOverride !== undefined) {
+    updates.language_override = parsed.data.languageOverride;
+  }
+  if (parsed.data.targetLocationId !== undefined) {
+    updates.target_location_id = parsed.data.targetLocationId;
+  }
+  if (parsed.data.manualOverrides !== undefined) {
+    const existingVision =
+      existingItem.vision_raw && typeof existingItem.vision_raw === "object"
+        ? (existingItem.vision_raw as Record<string, unknown>)
+        : {};
+    if (parsed.data.manualOverrides === null) {
+      const nextVision = { ...existingVision };
+      delete nextVision.manualOverrides;
+      updates.vision_raw = nextVision;
+    } else {
+      const existingManual =
+        existingVision.manualOverrides &&
+        typeof existingVision.manualOverrides === "object"
+          ? (existingVision.manualOverrides as Record<string, unknown>)
+          : {};
+      const mergedManual: Record<string, unknown> = { ...existingManual };
+      for (const [k, v] of Object.entries(parsed.data.manualOverrides)) {
+        if (v === undefined) continue;
+        if (v === null || v === "") {
+          delete mergedManual[k];
+        } else {
+          mergedManual[k] = v;
+        }
+      }
+      updates.vision_raw = {
+        ...existingVision,
+        manualOverrides: mergedManual,
+      };
+    }
+  }
+
+  if (parsed.data.selectedCatalogCard) {
+    const c = parsed.data.selectedCatalogCard;
+    const card: CatalogCardResult = {
+      gameSlug: c.gameSlug,
+      externalProvider: c.externalProvider,
+      externalId: c.externalId,
+      cardName: c.cardName,
+      setName: c.setName,
+      setCode: c.setCode ?? null,
+      setSymbolUrl: c.setSymbolUrl ?? null,
+      cardNumber: c.cardNumber ?? null,
+      rarity: c.rarity ?? null,
+      raritySymbol: c.raritySymbol ?? null,
+      language: c.language || "en",
+      printing: c.printing ?? null,
+      finish: c.finish ?? null,
+      edition: c.edition ?? null,
+      imageUrl: c.imageUrl ?? null,
+      marketValue: c.marketValue ?? null,
+      currency: c.currency ?? null,
+      priceSource: c.priceSource ?? null,
+      priceRetrievedAt: c.priceRetrievedAt ?? null,
+      metadata: c.metadata ?? {},
+    };
+    const catalogId = await upsertCatalogCard(supabase, card);
+    if (!catalogId) {
+      return NextResponse.json(
+        { error: "Failed to save catalog match." },
+        { status: 500 }
+      );
+    }
+    updates.matched_catalog_id = catalogId;
+    updates.status = "matched";
+    // Keep the original AI confidence separate from user confirmation.
+    updates.review_reason = null;
+    updates.market_price_snapshot = card.marketValue;
+    updates.currency = card.currency;
+    updates.price_source = card.priceSource;
+    updates.price_retrieved_at = card.priceRetrievedAt;
+
+    // Record structured user correction (never trains on customer images)
+    const existingVision =
+      (updates.vision_raw as Record<string, unknown> | undefined) ??
+      (existingItem.vision_raw && typeof existingItem.vision_raw === "object"
+        ? (existingItem.vision_raw as Record<string, unknown>)
+        : {});
+    const prevCorrections = Array.isArray(existingVision.corrections)
+      ? existingVision.corrections
+      : [];
+    const confirmedAt = new Date().toISOString();
+    updates.vision_raw = {
+      ...existingVision,
+      userConfirmed: {
+        catalogId,
+        confirmedAt,
+        confirmedBy: tenant.user?.id ?? null,
+        originalAiConfidence: existingItem.confidence_score ?? null,
+      },
+      corrections: [
+        ...prevCorrections,
+        {
+          originalPrediction:
+            typeof existingVision.cardName === "string"
+              ? existingVision.cardName
+              : null,
+          originalCatalogId: existingItem.matched_catalog_id ?? null,
+          originalConfidence: existingItem.confidence_score ?? null,
+          correctCardName: card.cardName,
+          correctCatalogId: catalogId,
+          correctionReason:
+            parsed.data.correctionReason || "Manual catalog selection",
+          correctedAt: confirmedAt,
+          correctedBy: tenant.user?.id ?? null,
+        },
+      ],
+    };
+  } else if (parsed.data.matchedCatalogId) {
+    updates.matched_catalog_id = parsed.data.matchedCatalogId;
+    updates.status = "matched";
+    // Do not overwrite AI confidence with 100% after manual confirmation.
+    updates.review_reason = null;
+
+    const { data: correctedCard } = await supabase
+      .from("card_catalog")
+      .select("card_name")
+      .eq("id", parsed.data.matchedCatalogId)
+      .maybeSingle();
+
+    const existingVision =
+      (updates.vision_raw as Record<string, unknown> | undefined) ??
+      (existingItem.vision_raw && typeof existingItem.vision_raw === "object"
+        ? (existingItem.vision_raw as Record<string, unknown>)
+        : {});
+    const prevCorrections = Array.isArray(existingVision.corrections)
+      ? existingVision.corrections
+      : [];
+    const confirmedAt = new Date().toISOString();
+    updates.vision_raw = {
+      ...existingVision,
+      userConfirmed: {
+        catalogId: parsed.data.matchedCatalogId,
+        confirmedAt,
+        confirmedBy: tenant.user?.id ?? null,
+        originalAiConfidence: existingItem.confidence_score ?? null,
+      },
+      corrections: [
+        ...prevCorrections,
+        {
+          originalPrediction:
+            typeof existingVision.cardName === "string"
+              ? existingVision.cardName
+              : null,
+          originalCatalogId: existingItem.matched_catalog_id ?? null,
+          originalConfidence: existingItem.confidence_score ?? null,
+          correctCardName: correctedCard?.card_name ?? null,
+          correctCatalogId: parsed.data.matchedCatalogId,
+          correctionReason:
+            parsed.data.correctionReason || "Confirmed candidate match",
+          correctedAt: confirmedAt,
+          correctedBy: tenant.user?.id ?? null,
+        },
+      ],
+    };
+
+    // Fetch latest price snapshot if available
+    const { data: latestPrice } = await supabase
+      .from("market_prices")
+      .select("market_value, currency, price_source, retrieved_at")
+      .eq("card_catalog_id", parsed.data.matchedCatalogId)
+      .order("retrieved_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (latestPrice) {
+      updates.market_price_snapshot = latestPrice.market_value;
+      updates.currency = latestPrice.currency;
+      updates.price_source = latestPrice.price_source;
+      updates.price_retrieved_at = latestPrice.retrieved_at;
+    }
+  }
+
+  const { data: updated, error: updateErr } = await supabase
+    .from("scan_items")
+    .update(updates)
+    .eq("id", itemId)
+    .eq("business_id", tenant.activeBusiness.id)
+    .select("*")
+    .single();
+
+  if (updateErr) {
+    return NextResponse.json({ error: updateErr.message }, { status: 500 });
+  }
+
+  await recomputeSessionCounters(supabase, existingItem.session_id);
+
+  return NextResponse.json({ item: updated });
+}
+
+export async function DELETE(
+  _request: Request,
+  context: { params: Promise<{ itemId: string }> }
+) {
+  const { itemId } = await context.params;
+  const tenant = await getTenantContext();
+  if (tenant.status !== "ready" || !tenant.activeBusiness) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+  if (!canMutateOperationalData(tenant.activeRole)) {
+    return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+  }
+
+  const supabase = await createSupabaseServerClient();
+  if (!supabase) {
+    return NextResponse.json(
+      { error: "Supabase not configured." },
+      { status: 503 }
+    );
+  }
+
+  const { data: existing } = await supabase
+    .from("scan_items")
+    .select("session_id")
+    .eq("id", itemId)
+    .eq("business_id", tenant.activeBusiness.id)
+    .maybeSingle();
+
+  if (!existing) {
+    return NextResponse.json({ error: "Scan item not found." }, { status: 404 });
+  }
+
+  const { error } = await supabase
+    .from("scan_items")
+    .delete()
+    .eq("id", itemId)
+    .eq("business_id", tenant.activeBusiness.id);
+
+  if (error) {
+    return NextResponse.json({ error: error.message }, { status: 500 });
+  }
+
+  await recomputeSessionCounters(supabase, existing.session_id);
+  return NextResponse.json({ deleted: true });
+}

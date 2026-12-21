@@ -1,0 +1,113 @@
+export type CardCondition =
+  | "near_mint"
+  | "lightly_played"
+  | "moderately_played"
+  | "heavily_played"
+  | "damaged";
+
+export type ConditionEstimate = CardCondition | "review_required";
+
+export interface CatalogCardResult {
+  gameSlug: string;
+  externalProvider: string;
+  externalId: string;
+  cardName: string;
+  setName: string;
+  setCode: string | null;
+  setSymbolUrl: string | null;
+  cardNumber: string | null;
+  rarity: string | null;
+  raritySymbol: string | null;
+  language: string;
+  printing: string | null;
+  finish: string | null;
+  edition: string | null;
+  imageUrl: string | null;
+  imageSignature?: string | null;
+  releaseYear?: number | null;
+  marketValue: number | null;
+  currency: string | null;
+  priceSource: string | null;
+  priceRetrievedAt: string | null;
+  metadata: Record<string, unknown>;
+}
+
+export interface CatalogSearchResponse {
+  gameSlug: string;
+  provider: string;
+  providerStatus: "ok" | "not_connected" | "rate_limited" | "error";
+  cards: CatalogCardResult[];
+  totalCount?: number;
+  page?: number;
+  pageSize?: number;
+  hasMore?: boolean;
+  cached?: boolean;
+  message?: string;
+}
+
+export interface ImageQualityAssessment {
+  isAdequateForCondition: boolean;
+  hasBackImage: boolean;
+  notes: string[];
+}
+
+export interface VisionExtractionResult {
+  provider: "gemini" | "openai" | "import" | "none";
+  gameSlug: string | null;
+  cardName: string | null;
+  cardNumber: string | null;
+  setName: string | null;
+  setCode: string | null;
+  setSymbolDescription?: string | null;
+  raritySymbol?: string | null;
+  language: string | null;
+  finishHint: string | null;
+  editionHint: string | null;
+  variantHints?: string[];
+  copyrightYear?: number | null;
+  imageSignature?: string | null;
+  independentOcrLines?: string[];
+  ocrConfidence?: number | null;
+  ocrNameCandidate?: string | null;
+  ocrCollectorNumbers?: string[];
+  ocrSetCodes?: string[];
+  ocrAvailable?: boolean;
+  isGraded: boolean;
+  ocrLines: string[];
+  conditionEstimate: ConditionEstimate;
+  imageQuality: ImageQualityAssessment;
+  raw?: unknown;
+  error?: string;
+}
+
+export interface ConfidenceBreakdown {
+  cardIdentityConfidence: number | null;
+  setConfidence: number | null;
+  exactVariantConfidence: number | null;
+  finishConfidence: number | null;
+  conditionConfidence: number | null;
+}
+
+export interface RankedCandidate {
+  card: CatalogCardResult;
+  confidenceScore: number;
+  confidenceBreakdown?: ConfidenceBreakdown;
+  matchedSignals: string[];
+  conflicts: string[];
+  uncertainties?: string[];
+  distinguishingNotes: string;
+}
+
+export interface RecognitionDecision {
+  status: "matched" | "needs_review" | "failed";
+  confidenceScore: number | null;
+  confidenceBreakdown?: ConfidenceBreakdown;
+  bestMatch: CatalogCardResult | null;
+  candidates: RankedCandidate[];
+  conditionEstimate: ConditionEstimate;
+  imageQualityNotes: string;
+  reviewReason: string | null;
+  extraction: VisionExtractionResult;
+  catalogProvider: string;
+  processingTimeMs?: number;
+}

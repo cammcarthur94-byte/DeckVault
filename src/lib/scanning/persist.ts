@@ -1,0 +1,193 @@
+import type { SupabaseClient } from "@supabase/supabase-js";
+import type {
+  CatalogCardResult,
+  RecognitionDecision,
+} from "@/lib/scanning/types";
+
+export async function upsertCatalogCard(
+  supabase: SupabaseClient,
+  card: CatalogCardResult
+): Promise<string | null> {
+  const { data, error } = await supabase
+    .from("card_catalog")
+    .upsert(
+      {
+        game_slug: card.gameSlug,
+        external_provider: card.externalProvider,
+        external_id: card.externalId,
+        card_name: card.cardName,
+        set_name: card.setName,
+        set_code: card.setCode,
+        set_symbol_url: card.setSymbolUrl,
+        card_number: card.cardNumber,
+        rarity: card.rarity,
+        rarity_symbol: card.raritySymbol,
+        language: card.language || "en",
+        printing: card.printing,
+        finish: card.finish,
+        edition: card.edition,
+        image_url: card.imageUrl,
+        metadata: card.metadata ?? {},
+      },
+      { onConflict: "game_slug,external_provider,external_id" }
+    )
+    .select("id")
+    .single();
+
+  if (error || !data) {
+    return null;
+  }
+
+  if (card.marketValue !== null && card.currency && card.priceSource) {
+    await supabase.from("market_prices").insert({
+      card_catalog_id: data.id,
+      printing: card.printing || "standard",
+      finish: card.finish || "non-foil",
+      condition: "near_mint",
+      language: card.language || "en",
+      currency: card.currency,
+      price_source: card.priceSource,
+      market_value: card.marketValue,
+      retrieved_at: card.priceRetrievedAt || new Date().toISOString(),
+    });
+  }
+
+  return data.id;
+}
+
+export async function persistRecognitionResult(
+  supabase: SupabaseClient,
+  params: {
+    businessId: string;
+    sessionId: string;
+    scanItemId: string;
+    decision: RecognitionDecision;
+  }
+) {
+  const { businessId, sessionId, scanItemId, decision } = params;
+
+  // Deduplicate catalog upserts across bestMatch & candidates (eliminates redundant DB writes)
+  const uniqueCards = new Map<string, CatalogCardResult>();
+  const cardKey = (c: CatalogCardResult) =>
+    `${c.gameSlug}:${c.externalProvider}:${c.externalId}`;
+
+  if (decision.bestMatch) {
+    uniqueCards.set(cardKey(decision.bestMatch), decision.bestMatch);
+  }
+  for (const cand of decision.candidates) {
+    uniqueCards.set(cardKey(cand.card), cand.card);
+  }
+
+  const resolvedIds = new Map<string, string>();
+  await Promise.all(
+    Array.from(uniqueCards.entries()).map(async ([k, c]) => {
+      const id = await upsertCatalogCard(supabase, c);
+      if (id) resolvedIds.set(k, id);
+    })
+  );
+
+  const matchedCatalogId = decision.bestMatch
+    ? resolvedIds.get(cardKey(decision.bestMatch)) ?? null
+    : null;
+
+  const candidateRows = decision.candidates
+    .map((candidate, idx) => {
+      const catalogId = resolvedIds.get(cardKey(candidate.card));
+      if (!catalogId) return null;
+      return {
+        business_id: businessId,
+        scan_item_id: scanItemId,
+        card_catalog_id: catalogId,
+        rank: idx + 1,
+        confidence_score: candidate.confidenceScore,
+        distinguishing_notes: candidate.distinguishingNotes,
+      };
+    })
+    .filter((r): r is NonNullable<typeof r> => r !== null);
+
+  const priceCard = decision.bestMatch ?? decision.candidates[0]?.card ?? null;
+
+  // Run scan_items update and candidate replacement in parallel
+  await Promise.all([
+    supabase
+      .from("scan_candidates")
+      .delete()
+      .eq("scan_item_id", scanItemId)
+      .then(async () => {
+        if (candidateRows.length > 0) {
+          await supabase.from("scan_candidates").insert(candidateRows);
+        }
+      }),
+    supabase
+      .from("scan_items")
+      .update({
+        status: decision.status,
+        matched_catalog_id: matchedCatalogId,
+        confidence_score: decision.confidenceScore,
+        condition_estimate: decision.conditionEstimate,
+        market_price_snapshot:
+          decision.status === "matched" ? priceCard?.marketValue ?? null : null,
+        currency:
+          decision.status === "matched" ? priceCard?.currency ?? null : null,
+        price_source:
+          decision.status === "matched" ? priceCard?.priceSource ?? null : null,
+        price_retrieved_at:
+          decision.status === "matched"
+            ? priceCard?.priceRetrievedAt ?? null
+            : null,
+        ocr_raw: decision.extraction.ocrLines,
+        vision_raw: {
+          provider: decision.extraction.provider,
+          gameSlug: decision.extraction.gameSlug,
+          cardName: decision.extraction.cardName,
+          cardNumber: decision.extraction.cardNumber,
+          setName: decision.extraction.setName,
+          setCode: decision.extraction.setCode,
+          setSymbolDescription: decision.extraction.setSymbolDescription ?? null,
+          raritySymbol: decision.extraction.raritySymbol ?? null,
+          language: decision.extraction.language,
+          finishHint: decision.extraction.finishHint,
+          editionHint: decision.extraction.editionHint ?? null,
+          variantHints: decision.extraction.variantHints ?? [],
+          copyrightYear: decision.extraction.copyrightYear ?? null,
+          confidenceBreakdown: decision.confidenceBreakdown ?? null,
+          catalogProvider: decision.catalogProvider,
+          error: decision.extraction.error ?? null,
+          processingTimeMs: decision.processingTimeMs ?? null,
+        },
+        image_quality_notes: decision.imageQualityNotes || null,
+        review_reason: decision.reviewReason,
+        error_message:
+          decision.status === "failed" ? decision.reviewReason : null,
+      })
+      .eq("id", scanItemId),
+  ]);
+
+  await recomputeSessionCounters(supabase, sessionId);
+}
+
+export async function recomputeSessionCounters(
+  supabase: SupabaseClient,
+  sessionId: string
+) {
+  const { data: items } = await supabase
+    .from("scan_items")
+    .select("status")
+    .eq("session_id", sessionId);
+
+  const list = items ?? [];
+  const total = list.length;
+  const processed = list.filter(
+    (i) => i.status !== "queued" && i.status !== "processing"
+  ).length;
+  const needsReview = list.filter((i) => i.status === "needs_review").length;
+
+  await supabase
+    .from("scan_sessions")
+    .update({
+      total_items: total,
+      processed_items: processed,
+      needs_review_items: needsReview,
+    })
+    .eq("id", sessionId);
+}

@@ -1,0 +1,130 @@
+import { Suspense } from "react";
+import Link from "next/link";
+import { AlertTriangle } from "lucide-react";
+import { getTenantContext } from "@/lib/tenant/context";
+import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { canManageBusinessSettings } from "@/lib/tenant/permissions";
+import { DEFAULT_USER_PREFERENCES } from "@/lib/settings/preferences";
+import { SettingsWorkspace } from "@/components/settings/settings-workspace";
+import { PageLoadingSkeleton } from "@/components/shared/loading-skeleton";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+
+export const metadata = {
+  title: "Settings",
+};
+
+const AUTH_PROVIDER_NAMES = new Set(["email", "google", "apple"]);
+
+async function SettingsContent() {
+  const tenant = await getTenantContext();
+
+  if (
+    tenant.status !== "ready" ||
+    !tenant.activeBusiness ||
+    !tenant.user
+  ) {
+    return (
+      <Alert>
+        <AlertTriangle className="h-4 w-4" />
+        <AlertTitle className="text-xs font-semibold">
+          Business workspace required
+        </AlertTitle>
+        <AlertDescription className="text-xs">
+          Sign in and select a business workspace on the{" "}
+          <Link href="/dashboard" className="font-medium underline">
+            Dashboard
+          </Link>{" "}
+          to manage settings.
+        </AlertDescription>
+      </Alert>
+    );
+  }
+
+  const supabase = await createSupabaseServerClient();
+  const businessId = tenant.activeBusiness.id;
+  const now = new Date();
+  const monthStart = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)
+  ).toISOString();
+  const monthLabel = new Intl.DateTimeFormat("en-US", {
+    month: "long",
+    year: "numeric",
+    timeZone: "UTC",
+  }).format(now);
+
+  const [locationsResult, scansResult, connectionsResult, authResult] =
+    await Promise.all([
+      supabase
+        ? supabase
+            .from("inventory_locations")
+            .select("id, code, path")
+            .eq("business_id", businessId)
+            .eq("is_archived", false)
+            .order("path", { ascending: true })
+        : Promise.resolve({ data: [] }),
+      supabase
+        ? supabase
+            .from("scan_items")
+            .select("id", { count: "exact", head: true })
+            .eq("business_id", businessId)
+            .gte("created_at", monthStart)
+        : Promise.resolve({ count: 0 }),
+      supabase
+        ? supabase
+            .from("marketplace_connections")
+            .select("id", { count: "exact", head: true })
+            .eq("business_id", businessId)
+        : Promise.resolve({ count: 0 }),
+      supabase
+        ? supabase.auth.getUser()
+        : Promise.resolve({ data: { user: null } }),
+    ]);
+
+  const authUser = authResult.data.user;
+  const providers = new Set<string>();
+  for (const identity of authUser?.identities ?? []) {
+    if (identity.provider && AUTH_PROVIDER_NAMES.has(identity.provider)) {
+      providers.add(identity.provider);
+    }
+  }
+  const appProviders = authUser?.app_metadata?.providers;
+  if (Array.isArray(appProviders)) {
+    for (const provider of appProviders) {
+      if (typeof provider === "string" && AUTH_PROVIDER_NAMES.has(provider)) {
+        providers.add(provider);
+      }
+    }
+  }
+  const hasEmailIdentity = providers.has("email");
+
+  return (
+    <SettingsWorkspace
+      user={{
+        fullName: tenant.user.fullName,
+        email: tenant.user.email,
+        avatarUrl: tenant.user.avatarUrl,
+      }}
+      role={tenant.activeRole}
+      canManageBusiness={canManageBusinessSettings(tenant.activeRole)}
+      business={tenant.activeBusiness}
+      preferences={tenant.user.preferences ?? DEFAULT_USER_PREFERENCES}
+      locations={
+        (locationsResult.data as Array<{ id: string; code: string; path: string }> | null) ??
+        []
+      }
+      connectedProviders={Array.from(providers)}
+      hasEmailIdentity={hasEmailIdentity}
+      scansThisMonth={scansResult.count ?? 0}
+      connectedMarketplaces={connectionsResult.count ?? 0}
+      monthLabel={monthLabel}
+    />
+  );
+}
+
+export default function SettingsPage() {
+  return (
+    <Suspense fallback={<PageLoadingSkeleton cards={2} />}>
+      <SettingsContent />
+    </Suspense>
+  );
+}

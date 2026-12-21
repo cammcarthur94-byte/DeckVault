@@ -1,0 +1,849 @@
+import { withExponentialBackoff } from "@/lib/reliability/retry";
+import {
+  EBAY_OAUTH_SCOPES,
+  getEbayConfig,
+  getEbayMarketplaceInfo,
+} from "@/lib/marketplaces/ebay";
+import type {
+  EbayFulfillmentPolicyDetails,
+  EbayPaymentPolicyDetails,
+  EbayPolicyType,
+  EbayReturnPolicyDetails,
+} from "@/lib/marketplaces/types";
+
+export type FetchLike = typeof fetch;
+
+export interface EbayTokenResponse {
+  access_token: string;
+  expires_in: number;
+  refresh_token?: string;
+  refresh_token_expires_in?: number;
+  token_type: string;
+}
+
+export interface EbayApiError {
+  status: number;
+  code?: string;
+  message: string;
+  isAuthRevoked?: boolean;
+  isBusinessPolicyNotOptedIn?: boolean;
+  raw?: unknown;
+}
+
+export interface EbayApiResult<T> {
+  ok: boolean;
+  status: number;
+  data?: T;
+  error?: EbayApiError;
+}
+
+function parseEbayErrorPayload(status: number, bodyText: string): EbayApiError {
+  let parsed: unknown = null;
+  try {
+    parsed = JSON.parse(bodyText);
+  } catch {
+    parsed = bodyText;
+  }
+
+  const obj = parsed as {
+    error?: string;
+    error_description?: string;
+    errors?: Array<{
+      errorId?: number;
+      domain?: string;
+      message?: string;
+      longMessage?: string;
+    }>;
+  } | null;
+
+  const firstErr = obj?.errors?.[0];
+  const msg =
+    firstErr?.longMessage ||
+    firstErr?.message ||
+    obj?.error_description ||
+    obj?.error ||
+    (typeof parsed === "string" && parsed.trim() ? parsed.slice(0, 240) : `eBay API HTTP ${status}`);
+
+  const lower = msg.toLowerCase();
+  const isAuthRevoked =
+    status === 401 ||
+    obj?.error === "invalid_grant" ||
+    lower.includes("invalid_grant") ||
+    lower.includes("token expired") ||
+    lower.includes("revoked") ||
+    lower.includes("invalid access token");
+
+  const isBusinessPolicyNotOptedIn =
+    firstErr?.errorId === 20403 ||
+    lower.includes("not eligible for business policy") ||
+    lower.includes("not opted in to business policies") ||
+    lower.includes("business policy");
+
+  return {
+    status,
+    code: firstErr?.errorId ? String(firstErr.errorId) : obj?.error,
+    message: msg,
+    isAuthRevoked,
+    isBusinessPolicyNotOptedIn,
+    raw: parsed,
+  };
+}
+
+export async function ebayApiRequest<T>(
+  path: string,
+  options: {
+    method?: "GET" | "POST" | "PUT" | "DELETE";
+    accessToken: string;
+    marketplaceId?: string;
+    body?: unknown;
+    fetchImpl?: FetchLike;
+  }
+): Promise<EbayApiResult<T>> {
+  const cfg = getEbayConfig();
+  const url = path.startsWith("http") ? path : `${cfg.apiBaseUrl}${path}`;
+  const fetchFn = options.fetchImpl ?? fetch;
+  const mp = getEbayMarketplaceInfo(options.marketplaceId);
+
+  try {
+    return await withExponentialBackoff(
+      async () => {
+        const headers: Record<string, string> = {
+          Authorization: `Bearer ${options.accessToken}`,
+          Accept: "application/json",
+          "Content-Language": mp.contentLanguage,
+        };
+        if (options.marketplaceId) {
+          headers["X-EBAY-C-MARKETPLACE-ID"] = mp.marketplaceId;
+        }
+        if (options.body !== undefined) {
+          headers["Content-Type"] = "application/json";
+        }
+
+        const res = await fetchFn(url, {
+          method: options.method ?? "GET",
+          headers,
+          body:
+            options.body !== undefined ? JSON.stringify(options.body) : undefined,
+          cache: "no-store",
+        });
+
+        // Retry transient 429 or 5xx responses
+        if (res.status === 429 || res.status >= 500) {
+          throw new Error(`eBay API transient HTTP ${res.status}`);
+        }
+
+        const text = await res.text();
+        if (!res.ok) {
+          return {
+            ok: false,
+            status: res.status,
+            error: parseEbayErrorPayload(res.status, text),
+          };
+        }
+
+        if (!text.trim()) {
+          return { ok: true, status: res.status, data: {} as T };
+        }
+
+        return {
+          ok: true,
+          status: res.status,
+          data: JSON.parse(text) as T,
+        };
+      },
+      { maxAttempts: 3, baseDelayMs: 300 }
+    );
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      error: {
+        status: 0,
+        message: err instanceof Error ? err.message : "Network error contacting eBay API",
+      },
+    };
+  }
+}
+
+export async function exchangeEbayAuthorizationCode(
+  code: string,
+  fetchImpl: FetchLike = fetch
+): Promise<EbayApiResult<EbayTokenResponse>> {
+  const cfg = getEbayConfig();
+  const clientSecret = process.env.EBAY_CLIENT_SECRET?.trim();
+  if (!cfg.isConfigured || !cfg.clientId || !clientSecret || !cfg.ruName) {
+    return {
+      ok: false,
+      status: 503,
+      error: {
+        status: 503,
+        message:
+          "eBay OAuth credentials are not configured on this server (EBAY_CLIENT_ID, EBAY_CLIENT_SECRET, EBAY_RU_NAME).",
+      },
+    };
+  }
+
+  const basicAuth = Buffer.from(`${cfg.clientId}:${clientSecret}`).toString(
+    "base64"
+  );
+
+  const res = await fetchImpl(`${cfg.apiBaseUrl}/identity/v1/oauth2/token`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      Authorization: `Basic ${basicAuth}`,
+    },
+    body: new URLSearchParams({
+      grant_type: "authorization_code",
+      code,
+      redirect_uri: cfg.ruName,
+    }),
+    cache: "no-store",
+  });
+
+  const text = await res.text();
+  if (!res.ok) {
+    return {
+      ok: false,
+      status: res.status,
+      error: parseEbayErrorPayload(res.status, text),
+    };
+  }
+
+  return {
+    ok: true,
+    status: res.status,
+    data: JSON.parse(text) as EbayTokenResponse,
+  };
+}
+
+export async function refreshEbayAccessToken(
+  refreshToken: string,
+  fetchImpl: FetchLike = fetch
+): Promise<EbayApiResult<EbayTokenResponse>> {
+  const cfg = getEbayConfig();
+  const clientSecret = process.env.EBAY_CLIENT_SECRET?.trim();
+  if (!cfg.isConfigured || !cfg.clientId || !clientSecret) {
+    return {
+      ok: false,
+      status: 503,
+      error: {
+        status: 503,
+        message: "eBay OAuth credentials are not configured.",
+      },
+    };
+  }
+
+  const basicAuth = Buffer.from(`${cfg.clientId}:${clientSecret}`).toString(
+    "base64"
+  );
+
+  const res = await fetchImpl(`${cfg.apiBaseUrl}/identity/v1/oauth2/token`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      Authorization: `Basic ${basicAuth}`,
+    },
+    body: new URLSearchParams({
+      grant_type: "refresh_token",
+      refresh_token: refreshToken,
+      scope: EBAY_OAUTH_SCOPES,
+    }),
+    cache: "no-store",
+  });
+
+  const text = await res.text();
+  if (!res.ok) {
+    return {
+      ok: false,
+      status: res.status,
+      error: parseEbayErrorPayload(res.status, text),
+    };
+  }
+
+  return {
+    ok: true,
+    status: res.status,
+    data: JSON.parse(text) as EbayTokenResponse,
+  };
+}
+
+export interface EbaySellerIdentity {
+  userId?: string;
+  username?: string;
+  accountType?: string;
+  registrationMarketplaceId?: string;
+}
+
+export async function fetchEbaySellerIdentity(
+  accessToken: string,
+  fetchImpl?: FetchLike
+): Promise<EbayApiResult<EbaySellerIdentity>> {
+  const cfg = getEbayConfig();
+  // Commerce Identity API uses apiz.ebay.com (production) or apiz.sandbox.ebay.com (sandbox)
+  const identityBase =
+    cfg.environment === "production"
+      ? "https://apiz.ebay.com"
+      : "https://apiz.sandbox.ebay.com";
+  return ebayApiRequest<EbaySellerIdentity>(
+    `${identityBase}/commerce/identity/v1/user/`,
+    {
+      accessToken,
+      fetchImpl,
+    }
+  );
+}
+
+// ============================================================================
+// OFFICIAL EBAY ACCOUNT API: FULFILLMENT, RETURN, AND PAYMENT POLICIES
+// ============================================================================
+
+export interface NormalizedEbayPolicy {
+  policyType: EbayPolicyType;
+  policyId: string;
+  marketplaceId: string;
+  name: string;
+  description: string | null;
+  categoryTypes: Array<{ name: string; default?: boolean }>;
+  policyDetails:
+    | EbayFulfillmentPolicyDetails
+    | EbayReturnPolicyDetails
+    | EbayPaymentPolicyDetails;
+  rawPayload: Record<string, unknown>;
+}
+
+interface RawFulfillmentPolicy {
+  fulfillmentPolicyId: string;
+  name: string;
+  description?: string;
+  marketplaceId: string;
+  categoryTypes?: Array<{ name: string; default?: boolean }>;
+  handlingTime?: { value?: number; unit?: string };
+  globalShipping?: boolean;
+  pickupDropOff?: boolean;
+  shipToLocations?: {
+    regionIncluded?: Array<{ regionName?: string }>;
+    regionExcluded?: Array<{ regionName?: string }>;
+  };
+  shippingOptions?: Array<{
+    optionType?: string;
+    shippingServices?: Array<{
+      shippingCarrierCode?: string;
+      shippingServiceCode?: string;
+      shippingCost?: { value?: string; currency?: string };
+      additionalShippingCost?: { value?: string; currency?: string };
+      freeShipping?: boolean;
+      shipToLocations?: {
+        regionIncluded?: Array<{ regionName?: string }>;
+      };
+    }>;
+  }>;
+}
+
+interface RawReturnPolicy {
+  returnPolicyId: string;
+  name: string;
+  description?: string;
+  marketplaceId: string;
+  categoryTypes?: Array<{ name: string; default?: boolean }>;
+  returnsAccepted?: boolean;
+  returnPeriod?: { value?: number; unit?: string };
+  returnShippingCostPayer?: string;
+  refundMethod?: string;
+  returnInstructions?: string;
+  internationalOverride?: {
+    returnsAccepted?: boolean;
+    returnPeriod?: { value?: number; unit?: string };
+    returnShippingCostPayer?: string;
+  };
+}
+
+interface RawPaymentPolicy {
+  paymentPolicyId: string;
+  name: string;
+  description?: string;
+  marketplaceId: string;
+  categoryTypes?: Array<{ name: string; default?: boolean }>;
+  immediatePay?: boolean;
+  paymentInstructions?: string;
+  paymentMethods?: Array<{
+    paymentMethodType: string;
+    brands?: string[];
+  }>;
+}
+
+export function normalizeFulfillmentPolicy(
+  raw: RawFulfillmentPolicy
+): NormalizedEbayPolicy {
+  const domesticServices: EbayFulfillmentPolicyDetails["domesticServices"] = [];
+  const internationalServices: EbayFulfillmentPolicyDetails["internationalServices"] =
+    [];
+
+  for (const opt of raw.shippingOptions ?? []) {
+    const isIntl = opt.optionType === "INTERNATIONAL";
+    for (const svc of opt.shippingServices ?? []) {
+      if (isIntl) {
+        internationalServices.push({
+          carrier: svc.shippingCarrierCode ?? null,
+          serviceCode: svc.shippingServiceCode ?? "INTERNATIONAL",
+          cost: svc.shippingCost?.value ?? null,
+          currency: svc.shippingCost?.currency ?? null,
+          shipToRegions: (svc.shipToLocations?.regionIncluded ?? [])
+            .map((r) => r.regionName)
+            .filter((n): n is string => Boolean(n)),
+        });
+      } else {
+        domesticServices.push({
+          carrier: svc.shippingCarrierCode ?? null,
+          serviceCode: svc.shippingServiceCode ?? "DOMESTIC",
+          cost: svc.shippingCost?.value ?? null,
+          additionalCost: svc.additionalShippingCost?.value ?? null,
+          currency: svc.shippingCost?.currency ?? null,
+          freeShipping: Boolean(svc.freeShipping),
+        });
+      }
+    }
+  }
+
+  return {
+    policyType: "fulfillment",
+    policyId: raw.fulfillmentPolicyId,
+    marketplaceId: raw.marketplaceId,
+    name: raw.name,
+    description: raw.description ?? null,
+    categoryTypes: raw.categoryTypes ?? [],
+    policyDetails: {
+      handlingTimeDays: raw.handlingTime?.value ?? null,
+      handlingTimeUnit: raw.handlingTime?.unit ?? null,
+      domesticServices,
+      internationalServices,
+      shipToIncluded: (raw.shipToLocations?.regionIncluded ?? [])
+        .map((r) => r.regionName)
+        .filter((n): n is string => Boolean(n)),
+      shipToExcluded: (raw.shipToLocations?.regionExcluded ?? [])
+        .map((r) => r.regionName)
+        .filter((n): n is string => Boolean(n)),
+      globalShipping: Boolean(raw.globalShipping),
+      pickupDropOff: Boolean(raw.pickupDropOff),
+    },
+    rawPayload: raw as unknown as Record<string, unknown>,
+  };
+}
+
+export function normalizeReturnPolicy(
+  raw: RawReturnPolicy
+): NormalizedEbayPolicy {
+  return {
+    policyType: "return",
+    policyId: raw.returnPolicyId,
+    marketplaceId: raw.marketplaceId,
+    name: raw.name,
+    description: raw.description ?? null,
+    categoryTypes: raw.categoryTypes ?? [],
+    policyDetails: {
+      returnsAccepted: Boolean(raw.returnsAccepted),
+      returnPeriodValue: raw.returnPeriod?.value ?? null,
+      returnPeriodUnit: raw.returnPeriod?.unit ?? null,
+      returnShippingCostPayer: raw.returnShippingCostPayer ?? null,
+      refundMethod: raw.refundMethod ?? null,
+      returnInstructions: raw.returnInstructions ?? null,
+      internationalOverride: raw.internationalOverride
+        ? {
+            returnsAccepted: raw.internationalOverride.returnsAccepted,
+            returnPeriodValue: raw.internationalOverride.returnPeriod?.value ?? null,
+            returnPeriodUnit: raw.internationalOverride.returnPeriod?.unit ?? null,
+            returnShippingCostPayer:
+              raw.internationalOverride.returnShippingCostPayer ?? null,
+          }
+        : null,
+    },
+    rawPayload: raw as unknown as Record<string, unknown>,
+  };
+}
+
+export function normalizePaymentPolicy(
+  raw: RawPaymentPolicy
+): NormalizedEbayPolicy {
+  return {
+    policyType: "payment",
+    policyId: raw.paymentPolicyId,
+    marketplaceId: raw.marketplaceId,
+    name: raw.name,
+    description: raw.description ?? null,
+    categoryTypes: raw.categoryTypes ?? [],
+    policyDetails: {
+      immediatePay: Boolean(raw.immediatePay),
+      paymentMethods: raw.paymentMethods ?? [],
+      paymentInstructions: raw.paymentInstructions ?? null,
+    },
+    rawPayload: raw as unknown as Record<string, unknown>,
+  };
+}
+
+export async function fetchEbayPoliciesForMarketplace(
+  accessToken: string,
+  marketplaceId: string,
+  fetchImpl?: FetchLike
+): Promise<{
+  ok: boolean;
+  policies: NormalizedEbayPolicy[];
+  errors: string[];
+  notOptedIn?: boolean;
+}> {
+  const mp = getEbayMarketplaceInfo(marketplaceId).marketplaceId;
+  const qs = `?marketplace_id=${encodeURIComponent(mp)}`;
+
+  const [fulfillmentRes, returnRes, paymentRes] = await Promise.all([
+    ebayApiRequest<{ fulfillmentPolicies?: RawFulfillmentPolicy[] }>(
+      `/sell/account/v1/fulfillment_policy${qs}`,
+      { accessToken, marketplaceId: mp, fetchImpl }
+    ),
+    ebayApiRequest<{ returnPolicies?: RawReturnPolicy[] }>(
+      `/sell/account/v1/return_policy${qs}`,
+      { accessToken, marketplaceId: mp, fetchImpl }
+    ),
+    ebayApiRequest<{ paymentPolicies?: RawPaymentPolicy[] }>(
+      `/sell/account/v1/payment_policy${qs}`,
+      { accessToken, marketplaceId: mp, fetchImpl }
+    ),
+  ]);
+
+  const policies: NormalizedEbayPolicy[] = [];
+  const errors: string[] = [];
+  let notOptedIn = false;
+
+  if (fulfillmentRes.ok) {
+    for (const p of fulfillmentRes.data?.fulfillmentPolicies ?? []) {
+      policies.push(normalizeFulfillmentPolicy(p));
+    }
+  } else if (fulfillmentRes.error) {
+    if (fulfillmentRes.error.isBusinessPolicyNotOptedIn) notOptedIn = true;
+    errors.push(`Fulfillment (${mp}): ${fulfillmentRes.error.message}`);
+  }
+
+  if (returnRes.ok) {
+    for (const p of returnRes.data?.returnPolicies ?? []) {
+      policies.push(normalizeReturnPolicy(p));
+    }
+  } else if (returnRes.error) {
+    if (returnRes.error.isBusinessPolicyNotOptedIn) notOptedIn = true;
+    errors.push(`Return (${mp}): ${returnRes.error.message}`);
+  }
+
+  if (paymentRes.ok) {
+    for (const p of paymentRes.data?.paymentPolicies ?? []) {
+      policies.push(normalizePaymentPolicy(p));
+    }
+  } else if (paymentRes.error) {
+    if (paymentRes.error.isBusinessPolicyNotOptedIn) notOptedIn = true;
+    errors.push(`Payment (${mp}): ${paymentRes.error.message}`);
+  }
+
+  return {
+    ok: errors.length === 0,
+    policies,
+    errors,
+    notOptedIn,
+  };
+}
+
+export async function createOrUpdateEbayPolicy(params: {
+  accessToken: string;
+  policyType: EbayPolicyType;
+  policyId?: string | null;
+  marketplaceId: string;
+  payload: Record<string, unknown>;
+  fetchImpl?: FetchLike;
+}): Promise<EbayApiResult<NormalizedEbayPolicy>> {
+  const endpointMap: Record<EbayPolicyType, string> = {
+    fulfillment: "/sell/account/v1/fulfillment_policy",
+    return: "/sell/account/v1/return_policy",
+    payment: "/sell/account/v1/payment_policy",
+  };
+  const basePath = endpointMap[params.policyType];
+  const isUpdate = Boolean(params.policyId?.trim());
+  const path = isUpdate
+    ? `${basePath}/${encodeURIComponent(params.policyId!.trim())}`
+    : basePath;
+
+  const res = await ebayApiRequest<Record<string, unknown>>(path, {
+    method: isUpdate ? "PUT" : "POST",
+    accessToken: params.accessToken,
+    marketplaceId: params.marketplaceId,
+    body: {
+      ...params.payload,
+      marketplaceId: getEbayMarketplaceInfo(params.marketplaceId).marketplaceId,
+    },
+    fetchImpl: params.fetchImpl,
+  });
+
+  if (!res.ok || !res.data) {
+    return { ok: false, status: res.status, error: res.error };
+  }
+
+  let normalized: NormalizedEbayPolicy;
+  if (params.policyType === "fulfillment") {
+    normalized = normalizeFulfillmentPolicy(
+      res.data as unknown as RawFulfillmentPolicy
+    );
+  } else if (params.policyType === "return") {
+    normalized = normalizeReturnPolicy(res.data as unknown as RawReturnPolicy);
+  } else {
+    normalized = normalizePaymentPolicy(res.data as unknown as RawPaymentPolicy);
+  }
+
+  return { ok: true, status: res.status, data: normalized };
+}
+
+// ============================================================================
+// OFFICIAL EBAY INVENTORY API: LOCATIONS, ITEMS, OFFERS, PUBLISH
+// ============================================================================
+
+export interface EbayInventoryLocation {
+  merchantLocationKey: string;
+  name?: string;
+  merchantLocationStatus?: string;
+  locationTypes?: string[];
+  location?: {
+    address?: {
+      city?: string;
+      stateOrProvince?: string;
+      postalCode?: string;
+      country?: string;
+    };
+  };
+}
+
+export async function fetchEbayInventoryLocations(
+  accessToken: string,
+  fetchImpl?: FetchLike
+): Promise<EbayApiResult<{ locations: EbayInventoryLocation[] }>> {
+  const res = await ebayApiRequest<{ locations?: EbayInventoryLocation[] }>(
+    "/sell/inventory/v1/location?limit=100",
+    { accessToken, fetchImpl }
+  );
+  if (!res.ok) return { ok: false, status: res.status, error: res.error };
+  return {
+    ok: true,
+    status: res.status,
+    data: { locations: res.data?.locations ?? [] },
+  };
+}
+
+export async function upsertEbayInventoryItem(params: {
+  accessToken: string;
+  marketplaceId: string;
+  sku: string;
+  title: string;
+  description: string;
+  quantity: number;
+  condition: string;
+  aspects: Record<string, string[]>;
+  imageUrls?: string[];
+  fetchImpl?: FetchLike;
+}): Promise<EbayApiResult<Record<string, unknown>>> {
+  return ebayApiRequest<Record<string, unknown>>(
+    `/sell/inventory/v1/inventory_item/${encodeURIComponent(params.sku)}`,
+    {
+      method: "PUT",
+      accessToken: params.accessToken,
+      marketplaceId: params.marketplaceId,
+      body: {
+        availability: {
+          shipToLocationAvailability: {
+            quantity: params.quantity,
+          },
+        },
+        condition: params.condition,
+        product: {
+          title: params.title,
+          description: params.description,
+          aspects: params.aspects,
+          ...(params.imageUrls && params.imageUrls.length > 0
+            ? { imageUrls: params.imageUrls }
+            : {}),
+        },
+      },
+      fetchImpl: params.fetchImpl,
+    }
+  );
+}
+
+export async function createOrUpdateEbayOffer(params: {
+  accessToken: string;
+  existingOfferId?: string | null;
+  sku: string;
+  marketplaceId: string;
+  format?: "FIXED_PRICE" | "AUCTION";
+  availableQuantity: number;
+  categoryId: string;
+  listingDescription: string;
+  price: number;
+  currency: string;
+  fulfillmentPolicyId: string;
+  returnPolicyId: string;
+  paymentPolicyId: string;
+  merchantLocationKey: string;
+  fetchImpl?: FetchLike;
+}): Promise<EbayApiResult<{ offerId: string }>> {
+  const mp = getEbayMarketplaceInfo(params.marketplaceId).marketplaceId;
+  const body = {
+    sku: params.sku,
+    marketplaceId: mp,
+    format: params.format ?? "FIXED_PRICE",
+    availableQuantity: params.availableQuantity,
+    categoryId: params.categoryId,
+    listingDescription: params.listingDescription,
+    merchantLocationKey: params.merchantLocationKey,
+    listingPolicies: {
+      fulfillmentPolicyId: params.fulfillmentPolicyId,
+      returnPolicyId: params.returnPolicyId,
+      paymentPolicyId: params.paymentPolicyId,
+    },
+    pricingSummary: {
+      price: {
+        value: params.price.toFixed(2),
+        currency: params.currency,
+      },
+    },
+  };
+
+  if (params.existingOfferId) {
+    const updateRes = await ebayApiRequest<Record<string, unknown>>(
+      `/sell/inventory/v1/offer/${encodeURIComponent(params.existingOfferId)}`,
+      {
+        method: "PUT",
+        accessToken: params.accessToken,
+        marketplaceId: mp,
+        body,
+        fetchImpl: params.fetchImpl,
+      }
+    );
+    if (!updateRes.ok) {
+      return { ok: false, status: updateRes.status, error: updateRes.error };
+    }
+    return {
+      ok: true,
+      status: updateRes.status,
+      data: { offerId: params.existingOfferId },
+    };
+  }
+
+  const createRes = await ebayApiRequest<{ offerId?: string }>(
+    "/sell/inventory/v1/offer",
+    {
+      method: "POST",
+      accessToken: params.accessToken,
+      marketplaceId: mp,
+      body,
+      fetchImpl: params.fetchImpl,
+    }
+  );
+
+  if (!createRes.ok || !createRes.data?.offerId) {
+    return {
+      ok: false,
+      status: createRes.status,
+      error: createRes.error ?? {
+        status: createRes.status,
+        message: "eBay did not return an offerId.",
+      },
+    };
+  }
+
+  return {
+    ok: true,
+    status: createRes.status,
+    data: { offerId: createRes.data.offerId },
+  };
+}
+
+export async function publishEbayOffer(params: {
+  accessToken: string;
+  marketplaceId: string;
+  offerId: string;
+  fetchImpl?: FetchLike;
+}): Promise<EbayApiResult<{ listingId: string }>> {
+  const res = await ebayApiRequest<{ listingId?: string }>(
+    `/sell/inventory/v1/offer/${encodeURIComponent(params.offerId)}/publish`,
+    {
+      method: "POST",
+      accessToken: params.accessToken,
+      marketplaceId: params.marketplaceId,
+      fetchImpl: params.fetchImpl,
+    }
+  );
+
+  if (!res.ok || !res.data?.listingId) {
+    return {
+      ok: false,
+      status: res.status,
+      error: res.error ?? {
+        status: res.status,
+        message: "eBay did not return a listingId on publish.",
+      },
+    };
+  }
+
+  return {
+    ok: true,
+    status: res.status,
+    data: { listingId: res.data.listingId },
+  };
+}
+
+// ============================================================================
+// OFFICIAL EBAY FULFILLMENT API: ORDER RETRIEVAL
+// ============================================================================
+
+export interface EbayOrderRecord {
+  orderId: string;
+  creationDate: string;
+  orderFulfillmentStatus?: string;
+  orderPaymentStatus?: string;
+  cancelStatus?: { cancelState?: string };
+  buyer?: { username?: string };
+  pricingSummary?: {
+    total?: { value?: string; currency?: string };
+  };
+  lineItems?: Array<{
+    lineItemId: string;
+    sku?: string;
+    title: string;
+    quantity: number;
+    lineItemCost?: { value?: string; currency?: string };
+  }>;
+}
+
+export async function fetchEbayOrders(params: {
+  accessToken: string;
+  sinceIso?: string;
+  limit?: number;
+  fetchImpl?: FetchLike;
+}): Promise<EbayApiResult<{ orders: EbayOrderRecord[]; total: number }>> {
+  const qs = new URLSearchParams({
+    limit: String(Math.min(200, Math.max(1, params.limit ?? 50))),
+  });
+  if (params.sinceIso) {
+    qs.set("filter", `lastmodifieddate:[${params.sinceIso}..]`);
+  }
+
+  const res = await ebayApiRequest<{
+    orders?: EbayOrderRecord[];
+    total?: number;
+  }>(`/sell/fulfillment/v1/order?${qs.toString()}`, {
+    accessToken: params.accessToken,
+    fetchImpl: params.fetchImpl,
+  });
+
+  if (!res.ok) return { ok: false, status: res.status, error: res.error };
+
+  return {
+    ok: true,
+    status: res.status,
+    data: {
+      orders: res.data?.orders ?? [],
+      total: res.data?.total ?? (res.data?.orders?.length ?? 0),
+    },
+  };
+}

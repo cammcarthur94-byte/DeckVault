@@ -1,0 +1,243 @@
+import type {
+  MarketplaceDefinition,
+  MarketplaceProvider,
+} from "@/lib/marketplaces/types";
+
+export const MARKETPLACE_REGISTRY: readonly MarketplaceDefinition[] = [
+  {
+    provider: "ebay",
+    name: "eBay",
+    phase: 5,
+    apiNotes:
+      "OAuth 2.0 integration with regional policies, trading card categories, and Seller Hub CSV export.",
+    dashboardUrl: "https://www.ebay.com/sh/ovw",
+    exportNotes: "Seller Hub CSV file with titles, categories, prices, and quantities.",
+    defaultRegion: "US",
+    supportedRegions: [
+      { code: "US", marketplaceId: "EBAY_US", currency: "USD", label: "eBay United States (USD)" },
+      { code: "CA", marketplaceId: "EBAY_CA", currency: "CAD", label: "eBay Canada (CAD)" },
+      { code: "GB", marketplaceId: "EBAY_GB", currency: "GBP", label: "eBay United Kingdom (GBP)" },
+      { code: "DE", marketplaceId: "EBAY_DE", currency: "EUR", label: "eBay Germany (EUR)" },
+      { code: "AU", marketplaceId: "EBAY_AU", currency: "AUD", label: "eBay Australia (AUD)" },
+    ],
+    capabilities: {
+      authentication: "oauth",
+      catalogMatching: true,
+      productListing: true,
+      inventorySynchronization: true,
+      orderRetrieval: true,
+      priceUpdates: true,
+      listingUpdates: true,
+      listingDeletion: true,
+      csvExportFallback: true,
+    },
+  },
+  {
+    provider: "tcgplayer",
+    name: "TCGplayer",
+    phase: 8,
+    apiNotes:
+      "Approved Seller Portal CSV export formatted for TCGplayer Pro & standard seller accounts.",
+    dashboardUrl: "https://www.tcgplayer.com/sellerportal",
+    exportNotes: "Seller Portal bulk CSV with product line, set, condition, and price.",
+    defaultRegion: "US",
+    supportedRegions: [
+      { code: "US", marketplaceId: "TCGPLAYER_US", currency: "USD", label: "TCGplayer US (USD)" },
+    ],
+    capabilities: {
+      authentication: "csv_only",
+      catalogMatching: true,
+      productListing: false,
+      inventorySynchronization: false,
+      orderRetrieval: false,
+      priceUpdates: false,
+      listingUpdates: false,
+      listingDeletion: false,
+      csvExportFallback: true,
+    },
+  },
+  {
+    provider: "shopify",
+    name: "Shopify",
+    phase: 8,
+    apiNotes:
+      "Storefront product import CSV export with slugified handles, SKU tracking, and HTML descriptions.",
+    dashboardUrl: "https://admin.shopify.com/",
+    exportNotes: "Shopify product CSV with handles, variants, stock, and draft status.",
+    defaultRegion: "US",
+    supportedRegions: [
+      { code: "US", marketplaceId: "SHOPIFY_GLOBAL", currency: "USD", label: "Shopify Storefront" },
+    ],
+    capabilities: {
+      authentication: "oauth",
+      catalogMatching: false,
+      productListing: true,
+      inventorySynchronization: true,
+      orderRetrieval: true,
+      priceUpdates: true,
+      listingUpdates: true,
+      listingDeletion: true,
+      csvExportFallback: true,
+    },
+  },
+  {
+    provider: "whatnot",
+    name: "Whatnot",
+    phase: 8,
+    apiNotes:
+      "Approved Whatnot Seller Bulk CSV export for Buy-It-Now and live stream catalog uploads.",
+    dashboardUrl: "https://seller.whatnot.com/",
+    exportNotes: "Seller Bulk CSV with category, title, condition, price, and SKU.",
+    defaultRegion: "US",
+    supportedRegions: [
+      { code: "US", marketplaceId: "WHATNOT_US", currency: "USD", label: "Whatnot US (USD)" },
+    ],
+    capabilities: {
+      authentication: "csv_only",
+      catalogMatching: false,
+      productListing: false,
+      inventorySynchronization: false,
+      orderRetrieval: false,
+      priceUpdates: false,
+      listingUpdates: false,
+      listingDeletion: false,
+      csvExportFallback: true,
+    },
+  },
+  {
+    provider: "mana_pool",
+    name: "Mana Pool",
+    phase: 8,
+    apiNotes:
+      "MTG marketplace integration with SKU, collector number, finish, and condition CSV export.",
+    dashboardUrl: "https://manapool.com/seller",
+    exportNotes: "Mana Pool CSV with SKU, set, collector number, finish, and condition.",
+    defaultRegion: "US",
+    supportedRegions: [
+      { code: "US", marketplaceId: "MANAPOOL_US", currency: "USD", label: "Mana Pool US (USD)" },
+    ],
+    capabilities: {
+      authentication: "api_key",
+      catalogMatching: true,
+      productListing: true,
+      inventorySynchronization: true,
+      orderRetrieval: true,
+      priceUpdates: true,
+      listingUpdates: true,
+      listingDeletion: true,
+      csvExportFallback: true,
+    },
+  },
+  {
+    provider: "misprint",
+    name: "Misprint",
+    phase: 8,
+    apiNotes:
+      "Specialty collectibles channel supported via structured CSV listing export.",
+    dashboardUrl: "https://misprint.com/",
+    exportNotes: "Structured collectibles CSV with game, set, card number, and price.",
+    defaultRegion: "US",
+    supportedRegions: [
+      { code: "US", marketplaceId: "MISPRINT_US", currency: "USD", label: "Misprint US (USD)" },
+    ],
+    capabilities: {
+      authentication: "csv_only",
+      catalogMatching: false,
+      productListing: false,
+      inventorySynchronization: false,
+      orderRetrieval: false,
+      priceUpdates: false,
+      listingUpdates: false,
+      listingDeletion: false,
+      csvExportFallback: true,
+    },
+  },
+  {
+    provider: "square",
+    name: "Square",
+    phase: 10,
+    apiNotes:
+      "Square Item Library CSV export with item name, variation, SKU, price, and stock for card singles.",
+    dashboardUrl: "https://squareup.com/dashboard/items/library",
+    exportNotes: "Square Item Library CSV with token, variation name, SKU, and quantity.",
+    defaultRegion: "US",
+    supportedRegions: [
+      { code: "US", marketplaceId: "SQUARE_US", currency: "USD", label: "Square US (USD)" },
+      { code: "CA", marketplaceId: "SQUARE_CA", currency: "CAD", label: "Square Canada (CAD)" },
+      { code: "GB", marketplaceId: "SQUARE_GB", currency: "GBP", label: "Square UK (GBP)" },
+      { code: "AU", marketplaceId: "SQUARE_AU", currency: "AUD", label: "Square Australia (AUD)" },
+    ],
+    capabilities: {
+      authentication: "csv_only",
+      catalogMatching: true,
+      productListing: false,
+      inventorySynchronization: false,
+      orderRetrieval: false,
+      priceUpdates: false,
+      listingUpdates: false,
+      listingDeletion: false,
+      csvExportFallback: true,
+    },
+  },
+  {
+    provider: "wix",
+    name: "Wix",
+    phase: 10,
+    apiNotes:
+      "Wix Catalog product CSV export with handles, product and variant rows, SKU, price, and inventory.",
+    dashboardUrl: "https://manage.wix.com/dashboard",
+    exportNotes: "Wix Catalog CSV with handleId, fieldType, name, SKU, price, and inventory.",
+    defaultRegion: "US",
+    supportedRegions: [
+      { code: "US", marketplaceId: "WIX_GLOBAL", currency: "USD", label: "Wix Stores (USD)" },
+      { code: "CA", marketplaceId: "WIX_CA", currency: "CAD", label: "Wix Stores Canada (CAD)" },
+      { code: "GB", marketplaceId: "WIX_GB", currency: "GBP", label: "Wix Stores UK (GBP)" },
+      { code: "AU", marketplaceId: "WIX_AU", currency: "AUD", label: "Wix Stores Australia (AUD)" },
+    ],
+    capabilities: {
+      authentication: "csv_only",
+      catalogMatching: true,
+      productListing: false,
+      inventorySynchronization: false,
+      orderRetrieval: false,
+      priceUpdates: false,
+      listingUpdates: false,
+      listingDeletion: false,
+      csvExportFallback: true,
+    },
+  },
+  {
+    provider: "woocommerce",
+    name: "WooCommerce",
+    phase: 10,
+    apiNotes:
+      "WooCommerce product CSV export using the official importer schema for SKU, price, stock, categories, and tags.",
+    dashboardUrl: "https://woocommerce.com/document/product-csv-importer-exporter/",
+    exportNotes: "WooCommerce product CSV with type, SKU, price, stock, categories, and tags.",
+    defaultRegion: "US",
+    supportedRegions: [
+      { code: "US", marketplaceId: "WOOCOMMERCE_US", currency: "USD", label: "WooCommerce US (USD)" },
+      { code: "CA", marketplaceId: "WOOCOMMERCE_CA", currency: "CAD", label: "WooCommerce Canada (CAD)" },
+      { code: "GB", marketplaceId: "WOOCOMMERCE_GB", currency: "GBP", label: "WooCommerce UK (GBP)" },
+      { code: "AU", marketplaceId: "WOOCOMMERCE_AU", currency: "AUD", label: "WooCommerce Australia (AUD)" },
+      { code: "EU", marketplaceId: "WOOCOMMERCE_EU", currency: "EUR", label: "WooCommerce Europe (EUR)" },
+    ],
+    capabilities: {
+      authentication: "csv_only",
+      catalogMatching: true,
+      productListing: false,
+      inventorySynchronization: false,
+      orderRetrieval: false,
+      priceUpdates: false,
+      listingUpdates: false,
+      listingDeletion: false,
+      csvExportFallback: true,
+    },
+  },
+] as const;
+
+export function getMarketplaceDefinition(
+  provider: MarketplaceProvider
+): MarketplaceDefinition | undefined {
+  return MARKETPLACE_REGISTRY.find((m) => m.provider === provider);
+}

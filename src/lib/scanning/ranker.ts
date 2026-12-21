@@ -1,0 +1,731 @@
+import type {
+  CatalogCardResult,
+  ConfidenceBreakdown,
+  RankedCandidate,
+  RecognitionDecision,
+  VisionExtractionResult,
+} from "@/lib/scanning/types";
+import {
+  detectLanguageFromText,
+  extractDeterministicOcrSignals,
+} from "@/lib/scanning/ocr-signals";
+import { compareImageSignatures } from "@/lib/scanning/image-compare";
+import {
+  areRaritiesCompatible,
+  areSetCodesEquivalent,
+  isSecretRareNumber,
+  matchesSetSymbolDescription,
+  normalizeRaritySymbol,
+  resolveSetFromSymbols,
+} from "@/lib/scanning/symbol-catalog";
+
+export const AUTO_MATCH_CONFIDENCE_THRESHOLD = 0.85;
+export const AUTO_MATCH_MIN_MARGIN = 0.1;
+export const MAX_SUGGESTION_CANDIDATES = 5;
+export const MIN_SUGGESTION_CONFIDENCE = 0.25;
+
+function normalizeText(value: string | null | undefined): string {
+  return (value ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af/]+/g, " ")
+    .trim();
+}
+
+function normalizeCollectorNumber(value: string | null | undefined): string {
+  const raw = (value ?? "").trim().toLowerCase().replace(/\s+/g, "");
+  if (!raw) return "";
+  return raw
+    .split("/")
+    .map((part) => part.replace(/^0+(?=\d)/, ""))
+    .join("/");
+}
+
+function normalizeFinish(value: string | null | undefined): string {
+  const f = (value ?? "").toLowerCase().trim().replace(/[\s_-]+/g, "");
+  if (!f) return "";
+  if (f.includes("reverse")) return "reverse_holo";
+  if (f.includes("etched")) return "etched";
+  if (f.includes("nonfoil") || f === "normal" || f === "standard") {
+    return "non_foil";
+  }
+  if (f.includes("holo") || f.includes("foil")) return "holo_foil";
+  return f;
+}
+
+function normalizeRarityBucket(
+  value: string | null | undefined,
+  language?: string | null
+): string {
+  return normalizeRaritySymbol(value, language);
+}
+
+function tokenOverlapScore(a: string, b: string): number {
+  const tokensA = new Set(normalizeText(a).split(" ").filter(Boolean));
+  const tokensB = new Set(normalizeText(b).split(" ").filter(Boolean));
+  if (tokensA.size === 0 || tokensB.size === 0) return 0;
+
+  let overlap = 0;
+  for (const t of tokensA) {
+    if (tokensB.has(t)) overlap += 1;
+  }
+  return overlap / Math.max(tokensA.size, tokensB.size);
+}
+
+function numberBase(value: string): string {
+  return value.split("/")[0] ?? "";
+}
+
+function clampConfidence(value: number): number {
+  return Number(Math.max(0, Math.min(0.99, value)).toFixed(4));
+}
+
+function nullableConfidence(value: number | null): number | null {
+  return value === null ? null : Number(Math.max(0, Math.min(0.99, value)).toFixed(4));
+}
+
+/**
+ * Weighted candidate scorer. Missing evidence is not treated as a match and
+ * independent local OCR signals are cross-checked against Vision output.
+ */
+export function scoreCandidate(
+  extraction: VisionExtractionResult,
+  card: CatalogCardResult
+): RankedCandidate {
+  let score = 0;
+  const matchedSignals: string[] = [];
+  const conflicts: string[] = [];
+  const uncertainties: string[] = [];
+
+  const visionSignals = extractDeterministicOcrSignals([
+    ...(extraction.cardName ? [extraction.cardName] : []),
+    ...extraction.ocrLines,
+  ]);
+  const localSignals = extractDeterministicOcrSignals(
+    extraction.independentOcrLines ?? []
+  );
+
+  const visionNumRaw =
+    extraction.cardNumber || visionSignals.collectorNumbers[0] || null;
+  const ocrNumRaw =
+    extraction.ocrCollectorNumbers?.[0] ||
+    localSignals.collectorNumbers[0] ||
+    null;
+  const visionNum = normalizeCollectorNumber(visionNumRaw);
+  const ocrNum = normalizeCollectorNumber(ocrNumRaw);
+  const extNum = visionNum || ocrNum;
+
+  const visionSetCodeRaw = extraction.setCode?.trim() || null;
+  const ocrSetCodeRaw =
+    extraction.ocrSetCodes?.[0] || localSignals.setCodes[0] || null;
+  const extSetCodeRaw = visionSetCodeRaw || ocrSetCodeRaw;
+
+  // Independent OCR can act as an additional check on Vision collector numbers.
+  if (
+    visionNum &&
+    ocrNum &&
+    visionNum !== ocrNum &&
+    numberBase(visionNum) !== numberBase(ocrNum)
+  ) {
+    conflicts.push(
+      `OCR/Vision collector number disagreement (${visionNumRaw} vs ${ocrNumRaw})`
+    );
+  }
+
+  // 1. Card Name (max 0.34)
+  const extNameRaw = extraction.cardName || extraction.ocrNameCandidate || null;
+  const extName = normalizeText(extNameRaw);
+  const catName = normalizeText(card.cardName);
+  const engAlias = normalizeText(
+    typeof card.metadata?.englishName === "string"
+      ? card.metadata.englishName
+      : null
+  );
+
+  let nameStrong = false;
+  if (extName && (catName || engAlias)) {
+    if (extName === catName || (engAlias && extName === engAlias)) {
+      score += 0.34;
+      matchedSignals.push("Exact card name");
+      nameStrong = true;
+    } else {
+      const overlap = Math.max(
+        tokenOverlapScore(extName, catName),
+        engAlias ? tokenOverlapScore(extName, engAlias) : 0
+      );
+      if (overlap >= 0.75) {
+        score += 0.26;
+        matchedSignals.push("Close card name match");
+        nameStrong = true;
+      } else if (overlap >= 0.4) {
+        score += 0.14;
+        matchedSignals.push("Partial card name match");
+      } else {
+        score -= 0.15;
+        conflicts.push(
+          `Name mismatch ("${extraction.cardName || extraction.ocrNameCandidate}" vs "${card.cardName}")`
+        );
+      }
+    }
+  }
+
+  // 2. Collector Number (max 0.28, conflict -0.30)
+  const catNum = normalizeCollectorNumber(card.cardNumber);
+  let numberMatched = false;
+  if (extNum && catNum) {
+    if (extNum === catNum) {
+      score += 0.28;
+      matchedSignals.push(
+        visionNum
+          ? `Collector #${card.cardNumber}`
+          : `Independent OCR collector #${card.cardNumber}`
+      );
+      numberMatched = true;
+    } else if (numberBase(extNum) && numberBase(extNum) === numberBase(catNum)) {
+      score += 0.2;
+      matchedSignals.push(`Base #${numberBase(catNum)}`);
+      numberMatched = true;
+    } else {
+      score -= 0.3;
+      conflicts.push(
+        `Collector number conflict (${visionNumRaw || ocrNumRaw} vs ${card.cardNumber})`
+      );
+    }
+  } else if (ocrNum && catNum) {
+    if (ocrNum === catNum || numberBase(ocrNum) === numberBase(catNum)) {
+      score += 0.22;
+      matchedSignals.push(`Independent OCR collector #${card.cardNumber}`);
+      numberMatched = true;
+    } else {
+      score -= 0.25;
+      conflicts.push(
+        `Independent OCR collector number conflict (${ocrNumRaw} vs ${card.cardNumber})`
+      );
+    }
+  }
+
+  // 3. Set Code / Set Name / Set Symbol / Copyright Year (max 0.20, conflict -0.20)
+  const extSetCode = normalizeText(extSetCodeRaw);
+  const catSetCode = normalizeText(card.setCode);
+  const extSetName = normalizeText(extraction.setName);
+  const catSetName = normalizeText(card.setName);
+
+  let setPoints = 0;
+  let setMatched = false;
+  let setConflict = false;
+  let setEvidence = Boolean(extSetCode || extSetName || extraction.setSymbolDescription?.trim());
+
+  if (extSetCode && catSetCode) {
+    if (
+      extSetCode === catSetCode ||
+      areSetCodesEquivalent(card.gameSlug, extSetCodeRaw, card.setCode)
+    ) {
+      setPoints += 0.17;
+      setMatched = true;
+      matchedSignals.push(
+        visionSetCodeRaw
+          ? `Set code ${card.setCode}`
+          : `Independent OCR set code ${card.setCode}`
+      );
+    } else {
+      score -= 0.2;
+      setConflict = true;
+      conflicts.push(
+        `Set code conflict (${extSetCodeRaw} vs ${card.setCode})`
+      );
+    }
+  } else if (extSetName && catSetName) {
+    const setOverlap = tokenOverlapScore(extSetName, catSetName);
+    if (setOverlap >= 0.75) {
+      setPoints += 0.16;
+      setMatched = true;
+      matchedSignals.push(`Set "${card.setName}"`);
+    } else if (setOverlap < 0.3) {
+      score -= 0.14;
+      setConflict = true;
+      conflicts.push(
+        `Set mismatch ("${extraction.setName}" vs "${card.setName}")`
+      );
+    }
+  }
+
+  if (extraction.setSymbolDescription?.trim()) {
+    const symbolMatches = matchesSetSymbolDescription(
+      card.gameSlug,
+      extraction.setSymbolDescription,
+      card.setName,
+      card.setCode
+    );
+    if (symbolMatches) {
+      setPoints += setMatched ? 0.03 : 0.15;
+      setMatched = true;
+      matchedSignals.push(`Set symbol (${extraction.setSymbolDescription})`);
+    } else {
+      const symbolResolved = resolveSetFromSymbols({
+        gameSlug: card.gameSlug,
+        setSymbolDescription: extraction.setSymbolDescription,
+      });
+      if (
+        symbolResolved.matchedBy === "symbol_description" &&
+        symbolResolved.canonicalSetCode &&
+        !areSetCodesEquivalent(
+          card.gameSlug,
+          symbolResolved.canonicalSetCode,
+          card.setCode
+        )
+      ) {
+        score -= 0.14;
+        setConflict = true;
+        conflicts.push(
+          `Set symbol conflict (detected "${symbolResolved.canonicalSetName}" vs "${card.setName}")`
+        );
+      }
+    }
+  }
+
+  const extYear =
+    extraction.copyrightYear ??
+    localSignals.copyrightYears[localSignals.copyrightYears.length - 1] ??
+    visionSignals.copyrightYears[visionSignals.copyrightYears.length - 1] ??
+    null;
+  if (extYear && card.releaseYear) {
+    if (Math.abs(extYear - card.releaseYear) <= 1) {
+      setPoints += 0.03;
+      matchedSignals.push(`Year ${card.releaseYear}`);
+    } else {
+      score -= 0.12;
+      setConflict = true;
+      conflicts.push(
+        `Release year conflict (${extYear} vs ${card.releaseYear})`
+      );
+    }
+  }
+  score += Math.min(0.2, setPoints);
+  if (!setEvidence && (extraction.setSymbolDescription?.trim() || extSetCode || extSetName)) {
+    setEvidence = true;
+  }
+
+  // 4. Language + Deterministic Script Detection (max 0.06, conflict -0.25)
+  const scriptLang = detectLanguageFromText(
+    [
+      extraction.cardName ?? "",
+      ...extraction.ocrLines,
+      ...(extraction.independentOcrLines ?? []),
+    ].join(" ")
+  );
+  const extLang = normalizeText(scriptLang || extraction.language);
+  const catLang = normalizeText(card.language);
+  if (extLang && catLang) {
+    if (extLang === catLang) {
+      score += 0.06;
+      matchedSignals.push(`Language ${card.language.toUpperCase()}`);
+    } else {
+      score -= 0.25;
+      conflicts.push(
+        `Language mismatch (${extLang.toUpperCase()} vs ${card.language.toUpperCase()})`
+      );
+    }
+  }
+
+  // 5. Rarity Symbol (shape, count, fill vs outline, color, JP codes) vs Verified Catalog Rarity (max 0.07, conflict -0.16)
+  const extRarity = normalizeRarityBucket(
+    extraction.raritySymbol || visionSignals.raritySymbols[0],
+    extLang
+  );
+  const catRarity = normalizeRarityBucket(
+    card.rarity || card.raritySymbol,
+    card.language
+  );
+  if (extRarity && catRarity) {
+    if (areRaritiesCompatible(extRarity, catRarity)) {
+      score += 0.07;
+      matchedSignals.push(`Rarity ${card.rarity}`);
+    } else {
+      score -= 0.16;
+      conflicts.push(
+        `Rarity conflict (${extRarity.replace(/_/g, " ")} vs ${card.rarity})`
+      );
+    }
+  } else if (
+    isSecretRareNumber(extNum) &&
+    (catRarity === "common" || catRarity === "uncommon")
+  ) {
+    score -= 0.14;
+    conflicts.push(
+      `Secret rare collector number (${extNum}) conflicts with ${card.rarity}`
+    );
+  }
+
+  // 6. Variant, Printing, Alt-Art, Foil / Reverse Holo & Edition (max 0.08, conflict -0.20)
+  let variantScore = 0;
+  const extFinish = normalizeFinish(extraction.finishHint);
+  const catFinish = normalizeFinish(card.finish);
+
+  if (extFinish && catFinish) {
+    if (extFinish === catFinish) {
+      variantScore += 0.05;
+      matchedSignals.push(`Finish ${card.finish}`);
+    } else {
+      score -= 0.2;
+      conflicts.push(
+        `Finish conflict (${extraction.finishHint} vs ${card.finish})`
+      );
+    }
+  } else if (extFinish && !catFinish) {
+    uncertainties.push(
+      `Catalog finish is missing; detected ${extraction.finishHint}`
+    );
+  }
+
+  const extVariants = new Set([
+    ...(extraction.variantHints ?? []).map((v) => v.toLowerCase()),
+    ...visionSignals.variantKeywords,
+    ...localSignals.variantKeywords,
+  ]);
+  const catPrinting = normalizeText(card.printing);
+  const catEdition = normalizeText(card.edition);
+
+  if (extVariants.has("alt_art") || extVariants.has("full_art")) {
+    if (
+      catPrinting.includes("alt") ||
+      catPrinting.includes("full") ||
+      catPrinting.includes("showcase") ||
+      catPrinting.includes("borderless")
+    ) {
+      variantScore += 0.03;
+      matchedSignals.push(`Variant ${card.printing}`);
+    } else if (!catPrinting) {
+      uncertainties.push(
+        "Catalog has no artwork-variant metadata for the detected full/alt art"
+      );
+    } else {
+      score -= 0.18;
+      conflicts.push(
+        `Artwork variant conflict (detected alt/full art vs catalog "${card.printing || "standard"}")`
+      );
+    }
+  }
+
+  if (extVariants.has("promo")) {
+    const isPromoCatalog =
+      catPrinting.includes("promo") ||
+      catSetName.includes("promo") ||
+      (card.rarity ?? "").toLowerCase().includes("promo");
+    if (isPromoCatalog) {
+      matchedSignals.push("Promotional edition");
+    } else if (!catPrinting) {
+      uncertainties.push("Catalog has no printing metadata for the detected promo");
+    } else {
+      score -= 0.18;
+      conflicts.push("Promotional variant conflict (detected promo vs standard catalog printing)");
+    }
+  }
+
+  if (extraction.editionHint || extVariants.has("first_edition")) {
+    const extEd = normalizeText(
+      extraction.editionHint ||
+        (extVariants.has("first_edition") ? "1st_edition" : "")
+    );
+    if (catEdition && extEd) {
+      if (catEdition.includes(extEd) || extEd.includes(catEdition)) {
+        variantScore += 0.03;
+        matchedSignals.push(`Edition ${card.edition}`);
+      } else {
+        score -= 0.16;
+        conflicts.push(`Edition conflict (${extEd} vs ${card.edition})`);
+      }
+    } else if (extEd && !catEdition) {
+      uncertainties.push(
+        `Catalog edition is missing; detected ${extraction.editionHint || "first edition"}`
+      );
+    }
+  }
+  score += Math.min(0.08, variantScore);
+
+  // 7. Visual Image Signature Comparison (max 0.06, mismatch -0.15)
+  const imgSim = compareImageSignatures(
+    extraction.imageSignature,
+    card.imageSignature
+  );
+  if (imgSim !== null) {
+    if (imgSim >= 0.85) {
+      score += 0.06;
+      matchedSignals.push(`Visual match ${Math.round(imgSim * 100)}%`);
+    } else if (imgSim >= 0.65) {
+      score += 0.03;
+      matchedSignals.push(`Visual similarity ${Math.round(imgSim * 100)}%`);
+    } else if (imgSim < 0.55) {
+      score -= 0.15;
+      conflicts.push(`Visual artwork mismatch (${Math.round(imgSim * 100)}%)`);
+    }
+  }
+
+  const clamped = Math.max(0, Math.min(0.99, Number(score.toFixed(4))));
+
+  // Five evidence-based categories. Null means the evidence was not available.
+  const nameRatio =
+    extName && (catName || engAlias)
+      ? extName === catName || (engAlias && extName === engAlias)
+        ? 1
+        : Math.max(
+            tokenOverlapScore(extName, catName),
+            engAlias ? tokenOverlapScore(extName, engAlias) : 0
+          )
+      : null;
+  const langKnown = Boolean(extLang && catLang);
+  const cardIdentityConfidence =
+    nameRatio !== null
+      ? nullableConfidence(
+          (nameRatio * 0.85 +
+            (langKnown ? (extLang === catLang ? 0.15 : 0) : 0)) /
+            (langKnown ? 1 : 0.85)
+        )
+      : null;
+
+  let setConfidence: number | null = null;
+  if (setMatched) setConfidence = 0.95;
+  else if (setConflict && setEvidence) setConfidence = 0.05;
+  else if (setEvidence) setConfidence = 0.3;
+
+  const exactComponents: Array<{ value: number; weight: number }> = [];
+  if (extNum && catNum) {
+    const value =
+      extNum === catNum
+        ? 1
+        : numberBase(extNum) === numberBase(catNum)
+          ? 0.7
+          : 0.05;
+    exactComponents.push({ value, weight: 0.45 });
+  }
+  if (setMatched) exactComponents.push({ value: 0.95, weight: 0.35 });
+  else if (setConflict && setEvidence) exactComponents.push({ value: 0.05, weight: 0.35 });
+  else if (setEvidence) exactComponents.push({ value: 0.3, weight: 0.35 });
+  if (imgSim !== null) {
+    const artValue = imgSim >= 0.75 ? 0.95 : imgSim >= 0.55 ? 0.6 : 0.15;
+    exactComponents.push({ value: artValue, weight: 0.2 });
+  }
+
+  let exactVariantConfidence: number | null = null;
+  if (exactComponents.length > 0) {
+    const totalWeight = exactComponents.reduce((sum, c) => sum + c.weight, 0);
+    const weighted =
+      exactComponents.reduce((sum, c) => sum + c.value * c.weight, 0) /
+      totalWeight;
+    exactVariantConfidence = clampConfidence(
+      exactComponents.length === 1 ? weighted * 0.6 : weighted
+    );
+  }
+
+  const finishConfidence =
+    extFinish && catFinish ? (extFinish === catFinish ? 0.95 : 0.05) : null;
+
+  const conditionConfidence = extraction.imageQuality.isAdequateForCondition
+    ? extraction.imageQuality.hasBackImage
+      ? 0.85
+      : 0.65
+    : null;
+
+  const breakdown: ConfidenceBreakdown = {
+    cardIdentityConfidence,
+    setConfidence,
+    exactVariantConfidence,
+    finishConfidence,
+    conditionConfidence,
+  };
+
+  const distinguishingParts = [
+    card.setName,
+    card.cardNumber ? `#${card.cardNumber}` : null,
+    card.rarity,
+    card.printing && card.printing !== "standard" ? card.printing : null,
+    card.finish,
+    card.edition,
+    card.language ? card.language.toUpperCase() : null,
+  ].filter(Boolean);
+
+  // Retained for callers that still read the old boolean-like match flags.
+  void nameStrong;
+  void numberMatched;
+
+  return {
+    card,
+    confidenceScore: clamped,
+    confidenceBreakdown: breakdown,
+    matchedSignals,
+    conflicts,
+    uncertainties,
+    distinguishingNotes: distinguishingParts.join(" · "),
+  };
+}
+
+export function evaluateRecognitionDecision(
+  extraction: VisionExtractionResult,
+  catalogCards: CatalogCardResult[],
+  catalogProvider: string
+): RecognitionDecision {
+  const qualityNotes = extraction.imageQuality.notes.join("; ");
+  const conditionEstimate = extraction.imageQuality.isAdequateForCondition
+    ? extraction.conditionEstimate
+    : "review_required";
+
+  if (extraction.provider === "none") {
+    return {
+      status: "needs_review",
+      confidenceScore: null,
+      bestMatch: null,
+      candidates: [],
+      conditionEstimate: "review_required",
+      imageQualityNotes: qualityNotes || "Manual review required",
+      reviewReason:
+        extraction.error ||
+        "No AI Vision provider configured. Use manual catalog search to identify this card.",
+      extraction,
+      catalogProvider,
+    };
+  }
+
+  if (extraction.error && !extraction.cardName) {
+    return {
+      status: "failed",
+      confidenceScore: null,
+      bestMatch: null,
+      candidates: [],
+      conditionEstimate: "review_required",
+      imageQualityNotes: qualityNotes,
+      reviewReason: `AI Vision error: ${extraction.error}`,
+      extraction,
+      catalogProvider,
+    };
+  }
+
+  if (catalogCards.length === 0) {
+    return {
+      status: "needs_review",
+      confidenceScore: 0,
+      bestMatch: null,
+      candidates: [],
+      conditionEstimate,
+      imageQualityNotes: qualityNotes,
+      reviewReason:
+        "No matching card found in trusted catalog databases. Please search manually.",
+      extraction,
+      catalogProvider,
+    };
+  }
+
+  const allRanked = catalogCards
+    .map((card) => scoreCandidate(extraction, card))
+    .sort((a, b) => b.confidenceScore - a.confidenceScore);
+
+  // Reject candidates with confirmed contradictions. Missing evidence is
+  // allowed (and reflected as null confidence categories), conflicts are not.
+  // Finish conflicts block auto-approval, but the candidate stays visible as
+  // a suggestion because finish cues can be uncertain on photos/foil scans.
+  const legitimate = allRanked.filter(
+    (c) =>
+      !c.conflicts.some((conflict) => !conflict.startsWith("Finish conflict")) &&
+      (c.confidenceScore >= MIN_SUGGESTION_CONFIDENCE ||
+        (c.confidenceBreakdown?.cardIdentityConfidence ?? 0) >= 0.5)
+  );
+  const ranked = legitimate.slice(0, MAX_SUGGESTION_CANDIDATES);
+
+  if (ranked.length === 0) {
+    const top = allRanked[0];
+    return {
+      status: "needs_review",
+      confidenceScore: top ? top.confidenceScore : null,
+      confidenceBreakdown: top?.confidenceBreakdown,
+      bestMatch: null,
+      candidates: [],
+      conditionEstimate,
+      imageQualityNotes: qualityNotes,
+      reviewReason: top
+        ? `No candidate survived confirmed-identifier checks. Leading conflict: ${top.conflicts.join(", ") || "insufficient evidence"}`
+        : "No matching card found in trusted catalog databases. Please search manually.",
+      extraction,
+      catalogProvider,
+    };
+  }
+
+  const top1 = ranked[0];
+  const top2 = ranked[1];
+  const margin = top2 ? top1.confidenceScore - top2.confidenceScore : 1;
+
+  const hasConflicts = top1.conflicts.length > 0;
+  const hasUncertainties = (top1.uncertainties?.length ?? 0) > 0;
+  const meetsThreshold = top1.confidenceScore >= AUTO_MATCH_CONFIDENCE_THRESHOLD;
+  const meetsMargin = margin >= AUTO_MATCH_MIN_MARGIN;
+
+  const hasSignal = (prefix: string) =>
+    top1.matchedSignals.some((s) => s.startsWith(prefix));
+  const independentIdentifiers = [
+    hasSignal("Exact card name") || hasSignal("Close card name match"),
+    hasSignal("Collector #") ||
+      hasSignal("Base #") ||
+      hasSignal("Independent OCR collector #"),
+    hasSignal("Set code") ||
+      hasSignal('Set "') ||
+      hasSignal("Set symbol") ||
+      hasSignal("Independent OCR set code"),
+    hasSignal("Visual match") || hasSignal("Visual similarity"),
+  ].filter(Boolean).length;
+  const hasMultipleIdentifiers = independentIdentifiers >= 2;
+
+  if (
+    meetsThreshold &&
+    meetsMargin &&
+    !hasConflicts &&
+    !hasUncertainties &&
+    hasMultipleIdentifiers
+  ) {
+    return {
+      status: "matched",
+      confidenceScore: top1.confidenceScore,
+      confidenceBreakdown: top1.confidenceBreakdown,
+      bestMatch: top1.card,
+      candidates: ranked,
+      conditionEstimate,
+      imageQualityNotes: qualityNotes,
+      reviewReason: null,
+      extraction,
+      catalogProvider,
+    };
+  }
+
+  const reasons: string[] = [];
+  if (!meetsThreshold) {
+    reasons.push(
+      `Confidence ${(top1.confidenceScore * 100).toFixed(0)}% is below auto-approve threshold (${AUTO_MATCH_CONFIDENCE_THRESHOLD * 100}%)`
+    );
+  }
+  if (!meetsMargin && top2) {
+    reasons.push(
+      "Multiple similar printings or artworks scored closely — confirm exact variant"
+    );
+  }
+  if (hasConflicts) {
+    reasons.push(`Conflicting attributes: ${top1.conflicts.join(", ")}`);
+  }
+  if (hasUncertainties) {
+    reasons.push(
+      `Exact variant uncertain: ${(top1.uncertainties ?? []).join(", ")}`
+    );
+  }
+  if (!hasMultipleIdentifiers) {
+    reasons.push(
+      "Fewer than two independent identifiers agree — manual confirmation required"
+    );
+  }
+
+  return {
+    status: "needs_review",
+    confidenceScore: top1.confidenceScore,
+    confidenceBreakdown: top1.confidenceBreakdown,
+    bestMatch: null,
+    candidates: ranked,
+    conditionEstimate,
+    imageQualityNotes: qualityNotes,
+    reviewReason: reasons.join(". "),
+    extraction,
+    catalogProvider,
+  };
+}

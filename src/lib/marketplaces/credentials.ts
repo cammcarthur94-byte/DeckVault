@@ -1,0 +1,208 @@
+import type { SupabaseClient } from "@supabase/supabase-js";
+import {
+  decryptMarketplaceToken,
+  encryptMarketplaceToken,
+} from "@/lib/marketplaces/crypto";
+import {
+  refreshEbayAccessToken,
+  type FetchLike,
+} from "@/lib/marketplaces/ebay-api";
+
+export interface SaveCredentialsInput {
+  businessId: string;
+  connectionId: string;
+  provider: string;
+  accessToken: string;
+  refreshToken?: string | null;
+  tokenType?: string;
+  scopes?: string[];
+  accessTokenExpiresInSec?: number | null;
+  refreshTokenExpiresInSec?: number | null;
+}
+
+export async function saveEncryptedCredentials(
+  supabase: SupabaseClient,
+  input: SaveCredentialsInput
+): Promise<{ ok: boolean; error?: string; accessExpiresAt: string | null }> {
+  const nowMs = Date.now();
+  const accessExpiresAt =
+    input.accessTokenExpiresInSec && input.accessTokenExpiresInSec > 0
+      ? new Date(nowMs + input.accessTokenExpiresInSec * 1000).toISOString()
+      : null;
+  const refreshExpiresAt =
+    input.refreshTokenExpiresInSec && input.refreshTokenExpiresInSec > 0
+      ? new Date(nowMs + input.refreshTokenExpiresInSec * 1000).toISOString()
+      : null;
+
+  const encryptedAccess = encryptMarketplaceToken(input.accessToken);
+  const encryptedRefresh = input.refreshToken
+    ? encryptMarketplaceToken(input.refreshToken)
+    : null;
+
+  const { error } = await supabase.from("marketplace_credentials").upsert(
+    {
+      business_id: input.businessId,
+      connection_id: input.connectionId,
+      provider: input.provider,
+      encrypted_access_token: encryptedAccess,
+      ...(encryptedRefresh !== null
+        ? { encrypted_refresh_token: encryptedRefresh }
+        : {}),
+      token_type: input.tokenType || "Bearer",
+      scopes: input.scopes ?? [],
+      access_token_expires_at: accessExpiresAt,
+      ...(refreshExpiresAt !== null
+        ? { refresh_token_expires_at: refreshExpiresAt }
+        : {}),
+      key_version: 1,
+    },
+    { onConflict: "connection_id" }
+  );
+
+  if (error) {
+    return { ok: false, error: error.message, accessExpiresAt: null };
+  }
+
+  await supabase
+    .from("marketplace_connections")
+    .update({
+      token_expires_at: accessExpiresAt,
+      auth_error: null,
+      last_error: null,
+    })
+    .eq("id", input.connectionId)
+    .eq("business_id", input.businessId);
+
+  return { ok: true, accessExpiresAt };
+}
+
+export async function deleteEncryptedCredentials(
+  supabase: SupabaseClient,
+  businessId: string,
+  connectionId: string
+): Promise<void> {
+  await supabase
+    .from("marketplace_credentials")
+    .delete()
+    .eq("connection_id", connectionId)
+    .eq("business_id", businessId);
+}
+
+/**
+ * Retrieves a valid decrypted eBay access token for a connection.
+ * Automatically refreshes using the encrypted refresh token when within 120s of expiry.
+ * If the refresh token is revoked or expired, marks the connection as `error` with an actionable `auth_error`.
+ */
+export async function getValidEbayAccessToken(
+  supabase: SupabaseClient,
+  businessId: string,
+  connectionId: string,
+  fetchImpl?: FetchLike
+): Promise<{
+  ok: boolean;
+  accessToken?: string;
+  refreshed?: boolean;
+  error?: string;
+  needsReconnect?: boolean;
+}> {
+  const { data: cred, error: fetchErr } = await supabase
+    .from("marketplace_credentials")
+    .select("*")
+    .eq("connection_id", connectionId)
+    .eq("business_id", businessId)
+    .maybeSingle();
+
+  if (fetchErr || !cred) {
+    return {
+      ok: false,
+      needsReconnect: true,
+      error:
+        "No eBay OAuth credentials stored for this connection. Click Reconnect to authorize with eBay.",
+    };
+  }
+
+  let accessToken: string;
+  try {
+    accessToken = decryptMarketplaceToken(cred.encrypted_access_token);
+  } catch {
+    return {
+      ok: false,
+      needsReconnect: true,
+      error:
+        "Stored eBay credentials could not be decrypted. Please reconnect your eBay account.",
+    };
+  }
+
+  const expiresAtMs = cred.access_token_expires_at
+    ? new Date(cred.access_token_expires_at).getTime()
+    : null;
+  const bufferMs = 120 * 1000;
+  const isExpired = expiresAtMs !== null && Date.now() >= expiresAtMs - bufferMs;
+
+  if (!isExpired) {
+    return { ok: true, accessToken, refreshed: false };
+  }
+
+  if (!cred.encrypted_refresh_token) {
+    const authErr =
+      "eBay access token expired and no refresh token is available. Reconnect your eBay account.";
+    await supabase
+      .from("marketplace_connections")
+      .update({ status: "error", auth_error: authErr, last_error: authErr })
+      .eq("id", connectionId)
+      .eq("business_id", businessId);
+    return { ok: false, needsReconnect: true, error: authErr };
+  }
+
+  let refreshToken: string;
+  try {
+    refreshToken = decryptMarketplaceToken(cred.encrypted_refresh_token);
+  } catch {
+    return {
+      ok: false,
+      needsReconnect: true,
+      error:
+        "Stored eBay refresh token could not be decrypted. Please reconnect your eBay account.",
+    };
+  }
+
+  const refreshed = await refreshEbayAccessToken(refreshToken, fetchImpl);
+  if (!refreshed.ok || !refreshed.data?.access_token) {
+    const authErr =
+      refreshed.error?.isAuthRevoked
+        ? "eBay authorization was revoked or expired. Click Reconnect to re-authorize DeckLedger."
+        : `Failed to refresh eBay token: ${refreshed.error?.message || "Unknown error"}`;
+    await supabase
+      .from("marketplace_connections")
+      .update({
+        status: "error",
+        auth_error: authErr,
+        last_error: authErr,
+      })
+      .eq("id", connectionId)
+      .eq("business_id", businessId);
+    return {
+      ok: false,
+      needsReconnect: Boolean(refreshed.error?.isAuthRevoked),
+      error: authErr,
+    };
+  }
+
+  await saveEncryptedCredentials(supabase, {
+    businessId,
+    connectionId,
+    provider: "ebay",
+    accessToken: refreshed.data.access_token,
+    refreshToken: refreshed.data.refresh_token ?? refreshToken,
+    tokenType: refreshed.data.token_type,
+    scopes: cred.scopes ?? [],
+    accessTokenExpiresInSec: refreshed.data.expires_in,
+    refreshTokenExpiresInSec: refreshed.data.refresh_token_expires_in,
+  });
+
+  return {
+    ok: true,
+    accessToken: refreshed.data.access_token,
+    refreshed: true,
+  };
+}
