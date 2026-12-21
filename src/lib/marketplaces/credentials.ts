@@ -8,7 +8,10 @@ import {
   type FetchLike,
 } from "@/lib/marketplaces/ebay-api";
 import { refreshSquareAccessToken } from "@/lib/marketplaces/square-api";
-import { refreshWixAccessToken } from "@/lib/marketplaces/wix-api";
+import {
+  fetchWixClientCredentialsToken,
+  refreshWixAccessToken,
+} from "@/lib/marketplaces/wix-api";
 
 export interface SaveCredentialsInput {
   businessId: string;
@@ -450,6 +453,28 @@ export async function getValidWixCredentials(
 
   if (!isExpired) {
     return { ok: true, apiKey: accessToken, siteId: null };
+  }
+
+  // Modern Wix OAuth (`client_credentials` using stored wixInstanceId)
+  const wixInstanceId =
+    typeof settings?.wixInstanceId === "string" && settings.wixInstanceId.trim()
+      ? settings.wixInstanceId.trim()
+      : null;
+
+  if (wixInstanceId) {
+    const fresh = await fetchWixClientCredentialsToken(wixInstanceId, fetchImpl);
+    if (fresh.ok && fresh.data?.access_token) {
+      await saveEncryptedCredentials(supabase, {
+        businessId,
+        connectionId,
+        provider: "wix",
+        accessToken: fresh.data.access_token,
+        tokenType: "WixOAuth",
+        scopes: cred.scopes ?? [],
+        accessTokenExpiresInSec: fresh.data.expires_in ?? 14400,
+      });
+      return { ok: true, apiKey: fresh.data.access_token, siteId: null };
+    }
   }
 
   if (!cred.encrypted_refresh_token) {

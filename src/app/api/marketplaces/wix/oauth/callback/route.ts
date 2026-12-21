@@ -1,19 +1,24 @@
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
-import { getWixConfig } from "@/lib/marketplaces/wix";
+import {
+  getWixConfig,
+  verifyAndDecodeWixSignedInstance,
+} from "@/lib/marketplaces/wix";
 import {
   exchangeWixAuthorizationCode,
   fetchWixAppInstance,
+  fetchWixClientCredentialsToken,
 } from "@/lib/marketplaces/wix-api";
 import { saveEncryptedCredentials } from "@/lib/marketplaces/credentials";
 import { getMarketplaceDefinition } from "@/lib/marketplaces/registry";
 
 export async function GET(request: Request) {
   const { searchParams, origin } = new URL(request.url);
+  const signedInstance = searchParams.get("signedInstance") || searchParams.get("instance");
+  const instanceIdParam = searchParams.get("instanceId");
   const code = searchParams.get("code");
   const returnedState = searchParams.get("state");
-  const instanceIdParam = searchParams.get("instanceId");
   const oauthError = searchParams.get("error");
 
   const cookieStore = await cookies();
@@ -29,7 +34,7 @@ export async function GET(request: Request) {
     );
   }
 
-  if (!code || !returnedState || !stateCookie) {
+  if (!stateCookie || !returnedState) {
     return NextResponse.redirect(
       `${origin}/marketplaces?error=wix_oauth_invalid_state`
     );
@@ -55,28 +60,71 @@ export async function GET(request: Request) {
   }
 
   const cfg = getWixConfig();
-  if (!cfg.isConfigured) {
+  if (!cfg.isConfigured || !cfg.appSecret) {
     return NextResponse.redirect(
       `${origin}/marketplaces?error=wix_not_configured`
     );
   }
 
-  const tokenRes = await exchangeWixAuthorizationCode(code);
-  if (!tokenRes.ok || !tokenRes.data?.access_token) {
-    const detail = encodeURIComponent(
-      tokenRes.error?.message || "Wix token exchange failed"
+  // Resolve instanceId from signedInstance (modern app-installer) or query param
+  let resolvedInstanceId: string | null = instanceIdParam || null;
+  if (signedInstance) {
+    const verified = verifyAndDecodeWixSignedInstance(
+      signedInstance,
+      cfg.appSecret
     );
+    if (!verified) {
+      return NextResponse.redirect(
+        `${origin}/marketplaces?error=wix_invalid_signed_instance`
+      );
+    }
+    resolvedInstanceId = verified.instanceId;
+  }
+
+  let accessToken: string | null = null;
+  let refreshToken: string | null = null;
+  let expiresIn = 14400;
+
+  if (resolvedInstanceId) {
+    // Modern Wix OAuth 2.0 (`client_credentials` + `instance_id`)
+    const tokenRes = await fetchWixClientCredentialsToken(resolvedInstanceId);
+    if (!tokenRes.ok || !tokenRes.data?.access_token) {
+      const detail = encodeURIComponent(
+        tokenRes.error?.message || "Wix client_credentials token exchange failed"
+      );
+      return NextResponse.redirect(
+        `${origin}/marketplaces?error=wix_token_exchange_failed&detail=${detail}`
+      );
+    }
+    accessToken = tokenRes.data.access_token;
+    expiresIn = tokenRes.data.expires_in ?? 14400;
+  } else if (code) {
+    // Legacy Wix authorization_code fallback
+    const tokenRes = await exchangeWixAuthorizationCode(code);
+    if (!tokenRes.ok || !tokenRes.data?.access_token) {
+      const detail = encodeURIComponent(
+        tokenRes.error?.message || "Wix token exchange failed"
+      );
+      return NextResponse.redirect(
+        `${origin}/marketplaces?error=wix_token_exchange_failed&detail=${detail}`
+      );
+    }
+    accessToken = tokenRes.data.access_token;
+    refreshToken = tokenRes.data.refresh_token ?? null;
+    expiresIn = tokenRes.data.expires_in ?? 600;
+  } else {
     return NextResponse.redirect(
-      `${origin}/marketplaces?error=wix_token_exchange_failed&detail=${detail}`
+      `${origin}/marketplaces?error=wix_missing_instance_id`
     );
   }
 
-  const accessToken = tokenRes.data.access_token;
   const instanceRes = await fetchWixAppInstance(accessToken);
-
-  const siteId = instanceRes.data?.site?.siteId || instanceIdParam || null;
   const instanceId =
-    instanceRes.data?.instance?.instanceId || instanceIdParam || siteId || "default";
+    resolvedInstanceId ||
+    instanceRes.data?.instance?.instanceId ||
+    instanceRes.data?.site?.siteId ||
+    "default";
+  const siteId = instanceRes.data?.site?.siteId || null;
   const siteName =
     instanceRes.data?.site?.siteDisplayName ||
     instanceRes.data?.site?.url ||
@@ -199,10 +247,10 @@ export async function GET(request: Request) {
     connectionId: connectionId!,
     provider: "wix",
     accessToken,
-    refreshToken: tokenRes.data.refresh_token ?? null,
+    refreshToken,
     tokenType: "WixOAuth",
     scopes: ["wix_stores", "wix_ecom"],
-    accessTokenExpiresInSec: tokenRes.data.expires_in ?? 600,
+    accessTokenExpiresInSec: expiresIn,
   });
 
   if (!credSave.ok) {

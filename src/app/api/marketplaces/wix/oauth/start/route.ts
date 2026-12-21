@@ -49,10 +49,15 @@ export async function GET(request: Request) {
     }
   );
 
+  // Modern Wix external install flow (`wix.com/app-installer`)
+  // Wix matches scheme, host, and path of `postInstallationUrl` and preserves query params.
+  const callbackWithState = `${cfg.redirectUri}?state=${encodeURIComponent(state)}`;
   const authUrl = new URL(WIX_INSTALLER_URL);
   authUrl.searchParams.set("appId", cfg.appId);
-  authUrl.searchParams.set("redirectUrl", cfg.redirectUri);
-  authUrl.searchParams.set("state", state);
+  authUrl.searchParams.set("postInstallationUrl", callbackWithState);
+  if (cfg.shareUrlId) {
+    authUrl.searchParams.set("shareUrlId", cfg.shareUrlId);
+  }
 
   return NextResponse.redirect(authUrl.toString());
 }

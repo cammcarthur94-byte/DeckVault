@@ -173,6 +173,39 @@ export async function wixApiRequest<T>(
   }
 }
 
+/**
+ * Modern Wix OAuth 2.0 (`client_credentials` with `instance_id`).
+ * Exchanges app credentials + installed site `instance_id` for a 4-hour access token.
+ */
+export async function fetchWixClientCredentialsToken(
+  instanceId: string,
+  fetchImpl?: FetchLike
+): Promise<WixApiResult<WixTokenResponse>> {
+  const cfg = getWixConfig();
+  if (!cfg.isConfigured || !cfg.appId || !cfg.appSecret) {
+    return {
+      ok: false,
+      status: 503,
+      error: {
+        status: 503,
+        message:
+          "Wix OAuth credentials are not configured (WIX_APP_ID, WIX_APP_SECRET).",
+      },
+    };
+  }
+
+  return wixApiRequest<WixTokenResponse>("/oauth2/token", {
+    method: "POST",
+    body: {
+      grant_type: "client_credentials",
+      client_id: cfg.appId,
+      client_secret: cfg.appSecret,
+      instance_id: instanceId,
+    },
+    fetchImpl,
+  });
+}
+
 export async function exchangeWixAuthorizationCode(
   code: string,
   fetchImpl?: FetchLike

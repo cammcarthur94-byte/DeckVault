@@ -1,14 +1,16 @@
+import { createHmac, timingSafeEqual } from "crypto";
 import {
   renderMarketplaceListingTemplate,
   type CustomListingTemplateOverrides,
 } from "@/lib/marketplaces/listing-templates";
 
 export const WIX_API_BASE_URL = "https://www.wixapis.com";
-export const WIX_INSTALLER_URL = "https://www.wix.com/installer/install";
+export const WIX_INSTALLER_URL = "https://www.wix.com/app-installer";
 
 export interface WixConfig {
   appId: string | null;
   appSecret: string | null;
+  shareUrlId: string | null;
   appUrl: string;
   redirectUri: string;
   isConfigured: boolean;
@@ -17,6 +19,7 @@ export interface WixConfig {
 export function getWixConfig(): WixConfig {
   const appId = process.env.WIX_APP_ID?.trim() || null;
   const appSecret = process.env.WIX_APP_SECRET?.trim() || null;
+  const shareUrlId = process.env.WIX_SHARE_URL_ID?.trim() || null;
   const appUrl = (
     process.env.NEXT_PUBLIC_APP_URL?.trim() || "http://localhost:3000"
   ).replace(/\/+$/, "");
@@ -24,10 +27,57 @@ export function getWixConfig(): WixConfig {
   return {
     appId,
     appSecret,
+    shareUrlId,
     appUrl,
     redirectUri: `${appUrl}/api/marketplaces/wix/oauth/callback`,
     isConfigured: Boolean(appId && appSecret),
   };
+}
+
+/**
+ * Verifies and decodes a Wix `signedInstance` query parameter (`<sig>.<payload>`).
+ * Uses HMAC-SHA256 with WIX_APP_SECRET over the base64url payload.
+ */
+export function verifyAndDecodeWixSignedInstance(
+  signedInstance: string,
+  appSecret: string
+): { instanceId: string; siteOwnerId?: string } | null {
+  const parts = signedInstance.split(".");
+  if (parts.length !== 2) return null;
+  const [rawSig, rawPayload] = parts;
+  if (!rawSig || !rawPayload) return null;
+
+  const expectedSig = createHmac("sha256", appSecret)
+    .update(rawPayload)
+    .digest("base64")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+
+  const normalizedReceived = rawSig
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+
+  const a = Buffer.from(expectedSig, "utf8");
+  const b = Buffer.from(normalizedReceived, "utf8");
+  if (a.length !== b.length || !timingSafeEqual(a, b)) {
+    return null;
+  }
+
+  try {
+    const padded = rawPayload.replace(/-/g, "+").replace(/_/g, "/");
+    const decoded = JSON.parse(
+      Buffer.from(padded, "base64").toString("utf8")
+    ) as { instanceId?: string; siteOwnerId?: string };
+    if (!decoded.instanceId) return null;
+    return {
+      instanceId: decoded.instanceId,
+      siteOwnerId: decoded.siteOwnerId,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export interface DeckLedgerCardForWix {
