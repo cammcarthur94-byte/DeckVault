@@ -2,6 +2,7 @@ import type {
   ConditionEstimate,
   VisionExtractionResult,
 } from "@/lib/scanning/types";
+import type { ImageQualityMetrics } from "@/lib/scanning/image-preprocess";
 import { runLocalOcr, type LocalOcrResult } from "@/lib/scanning/local-ocr";
 import {
   detectGameFromSignals,
@@ -16,9 +17,12 @@ import {
 } from "@/lib/scanning/symbol-catalog";
 import { withExponentialBackoff } from "@/lib/reliability/retry";
 
-// Concise metadata-only prompt: explicitly forbids transcribing full rules/flavor text
-// so Gemini never triggers RECITATION filters on iconic cards (e.g. Base Set Charizard).
-const EXTRACTION_PROMPT = `Identify this trading card's cataloging metadata only.
+// Phase 3 evidence-only prompt: Gemini extracts ONLY visibly printed text and symbols.
+// It must NEVER invent set names, collector numbers, rarities, or printings from memory.
+// Explicitly forbids transcribing rules/flavor text so RECITATION filters never trigger.
+const EXTRACTION_PROMPT = `Extract ONLY visibly printed cataloging identifiers and visual cues from this trading card.
+You may receive multiple images of the SAME card: (1) full card, (2) enlarged bottom identifier strip, (3) enlarged mid-right symbol strip, and optionally the back. Use the enlarged crops to read small collector numbers, set codes, and rarity icons accurately.
+DO NOT invent or guess set names, collector numbers, rarities, or printings from memory. If an attribute is not clearly visible or is obscured by glare/blur, return null and list its field name in "uncertainFields".
 DO NOT transcribe attack descriptions, rules text, or flavor text.
 Return ONLY valid JSON matching this schema:
 {
@@ -36,44 +40,27 @@ Return ONLY valid JSON matching this schema:
   "copyrightYear": number | null,
   "isGraded": boolean,
   "identifierLines": string[],
+  "uncertainFields": string[],
   "isAdequateForCondition": boolean,
   "conditionEstimate": "near_mint" | "lightly_played" | "moderately_played" | "heavily_played" | "damaged" | "review_required",
   "qualityNotes": string[]
 }
-Rules:
-- Carefully inspect the SET SYMBOL / EXPANSION ICON and printed set code:
-  * Pokémon: check bottom-left 3-letter code box (e.g. SVI, PAL, OBF, MEW, PAR, TEF, TWM, SCR, SSP, PRE) OR bottom-right/middle-right expansion icon (e.g. fossil hand, vileplume flower, bold R, curved claw marks, 25th Pikachu head). Put a concise visual description in setSymbolDescription and the printed code in setCode.
-  * MTG: check middle-right expansion icon and bottom-left 3-letter set code.
-  * Yu-Gi-Oh!/One Piece/Digimon: check middle-right or bottom-right set code (e.g. LOB-EN001, OP01-001, BT1-084).
-- Carefully inspect the RARITY SYMBOL (exact shape, count, fill vs outline, AND color):
-  * Pokémon (English visual symbol -> Japanese code):
-    - 1 black circle (●) / JP "C" = Common
-    - 1 black diamond (◆) / JP "U" = Uncommon
-    - 1 black star (★) / JP "R" = Rare
-    - 2 black stars (★★) / JP "RR" = Double Rare
-    - 1 pink/magenta star / JP "ACE" = Ace Spec Rare (report "pink star" or "ACE")
-    - 1 SOLID gold star / JP "AR" = Illustration Rare (report "one solid gold star" or "AR")
-    - 2 SOLID silver/white stars / JP "SR" = Ultra Rare (report "two silver stars" or "SR")
-    - 2 SOLID gold stars / JP "SAR" = Special Illustration Rare (report "two solid gold stars" or "SAR")
-    - 3 SOLID gold stars / JP "UR" = Hyper Rare (report "three solid gold stars" or "UR")
-    - 1 HOLLOW/OUTLINED gold star / JP "S" = Shiny Rare (report "one hollow gold star" or "S")
-    - 2 HOLLOW/OUTLINED gold stars / JP "SSR" = Shiny Ultra Rare (report "two hollow gold stars" or "SSR")
-    - Black star with "PROMO" / JP boxed "PROMO" = Black Star Promo (report "black star promo")
-    - CRITICAL — Cross-check RARITY using CARD IDENTIFIERS (never leave raritySymbol null when card identifiers reveal it!):
-      * Collector number <= set denominator (e.g. 057/191) + lowercase "ex" in cardName => ALWAYS Double Rare ("two black stars"), even if the Tera/crystal border looks shiny or full-bleed!
-      * Collector number <= set denominator + "V" / "VMAX" / "VSTAR" / "GX" / "EX" => Double Rare / Holo Rare V.
-      * Collector number > set denominator (e.g. 223/217, 276/217, 152/151) => NEVER Common/Uncommon/Double Rare:
-        - Non-ex full-scene illustration => Illustration Rare ("one solid gold star")
-        - ex/V/VMAX full-scene illustration => Special Illustration Rare ("two solid gold stars")
-        - Full-art textured solid-background ex/Trainer => Ultra Rare ("two silver stars")
-        - Gold metallic card => Hyper Rare ("three solid gold stars")
-      * Promo prefix in cardNumber (SWSH###, SVP ###, SM###, XY###, PR-SV) => "black star promo".
-      * Pink/magenta card border or "ACE SPEC" banner => "pink star".
-  * MTG: expansion icon color ("black symbol"=Common, "silver symbol"=Uncommon, "gold symbol"=Rare, "orange-red symbol"=Mythic) plus bottom-left letter (C/U/R/M).
-  * Lorcana: bottom-center icon ("grey circle", "white book", "bronze triangle", "silver diamond", "gold pentagon", "rainbow hexagon").
-- Inspect stamps & frame cues for editionHint/variantHints: 1st_edition stamp, shadowless, e_reader bottom-left logo, reverse_holo (holo text box or set-logo art stamp), 25th_anniversary stamp, prerelease, promo, full_art, alt_art, borderless, showcase.
+Strict Evidence Rules:
+- setName: Leave NULL unless the expansion name is literally printed on the card. Do NOT guess a set name from artwork memory; report the printed setCode and/or visual setSymbolDescription instead.
+- setCode & setSymbolDescription:
+  * Pokémon: read bottom-left 3-letter code box (e.g. SVI, PAL, OBF, MEW, PAR, TEF, TWM, SCR, SSP, PRE, JTG, DRI, MEG, PFL, ASC) into setCode, OR describe the visible expansion icon in setSymbolDescription (e.g. "fossil hand", "vileplume flower", "bold R", "curved claw marks", "25th Pikachu head").
+  * MTG: read bottom-left 3-letter set code into setCode and describe the middle-right expansion icon in setSymbolDescription.
+  * Yu-Gi-Oh! / One Piece / Digimon: read the exact printed set-number code (e.g. LOB-EN001, RA01-EN001, OP01-001, BT1-084) into cardNumber and its set prefix (LOB, RA01, OP01, BT1) into setCode.
+  * Lorcana / Riftbound / SWU: read exact bottom collector number and set code if printed.
+- raritySymbol (report ONLY what is visibly present — never guess from memory!):
+  * Pokémon: report exact visible symbol shape, count, fill, and color ("black circle", "black diamond", "black star", "two black stars", "pink star", "one solid gold star", "two silver stars", "two solid gold stars", "three solid gold stars", "one hollow gold star", "two hollow gold stars", "black star promo") or visible JP code ("C", "U", "R", "RR", "ACE", "AR", "SR", "SAR", "UR", "S", "SSR", "PROMO"). If unreadable due to glare/blur, set raritySymbol to null and add "raritySymbol" to uncertainFields.
+  * MTG: report bottom-left rarity letter (C/U/R/M) and/or expansion icon color ("black symbol", "silver symbol", "gold symbol", "orange-red symbol").
+  * One Piece: report bottom-right rarity code ("C", "UC", "R", "SR", "SEC", "L", "SP", "TR", "P").
+  * Lorcana: report bottom-center icon ("grey circle", "white book", "bronze triangle", "silver diamond", "gold pentagon", "rainbow hexagon").
+  * Yu-Gi-Oh!: report visible foil/name-lettering rarity ONLY if unmistakably clear (e.g. gold name + foil art = "Ultra Rare", silver name = "Rare", diagonal holo + silver/secret name = "Secret Rare", 25th watermark = "Quarter Century Secret Rare"). If lighting makes foil tier uncertain, leave raritySymbol null and add "raritySymbol" to uncertainFields!
+  * Riftbound: report printed rarity text/icon if visible, else null.
 - Finish & edition hints (BE CONSERVATIVE — leave null if unsure!):
-  * Only set finishHint when clearly visible: set "reverse_holo" ONLY when the card body/text box (outside the art box) has a visible metallic/patterned sheen; set "holo"/"foil" when artwork/card clearly has holographic foil; set "non-foil" when clearly matte/flat. If lighting glare makes finish uncertain, set finishHint to null!
+  * Only set finishHint when clearly visible: "reverse_holo" ONLY when the card body/text box (outside the art box) has a visible metallic/patterned sheen; "holo"/"foil" when artwork/card clearly has holographic foil; "non-foil" when clearly matte/flat. If lighting glare makes finish uncertain, set finishHint to null and add "finishHint" to uncertainFields.
   * Only set editionHint to "1st_edition" or "shadowless" when that literal stamp/layout is visibly present. For modern/standard cards or promos, leave editionHint as null (put "promo" in variantHints instead).
 - Read cardName (exact printed card title ONLY — never include HP, stage, or attack text; use straight ASCII apostrophe '), cardNumber (exact printed numerator/denominator e.g. "69/100", "062/193", "LOB-EN001", "SWSH039"), and copyrightYear directly from the image.
 - Keep identifierLines to at most 4 short strings (title, collector number, set code, copyright year ONLY — never rules/flavor text).
@@ -96,6 +83,7 @@ interface RawVisionJson {
   isGraded?: boolean;
   identifierLines?: string[];
   ocrLines?: string[];
+  uncertainFields?: string[];
   isAdequateForCondition?: boolean;
   conditionEstimate?: ConditionEstimate;
   qualityNotes?: string[];
@@ -107,7 +95,10 @@ function parseVisionJson(
   hasBackImage: boolean,
   gameHint?: string | null,
   localOcr: LocalOcrResult | null = null,
-  languageHint?: string | null
+  languageHint?: string | null,
+  preprocessQuality?: ImageQualityMetrics | null,
+  modelUsed?: string | null,
+  usedEnlargedCrops = false
 ): VisionExtractionResult {
   const cleaned = text
     .replace(/^```json\s*/i, "")
@@ -132,7 +123,9 @@ function parseVisionJson(
       : "review_required";
 
   const isAdequate =
-    Boolean(parsed.isAdequateForCondition) && cond !== "review_required";
+    Boolean(parsed.isAdequateForCondition) &&
+    cond !== "review_required" &&
+    (preprocessQuality ? preprocessQuality.isAdequateForCondition : true);
 
   const rawLines = Array.isArray(parsed.identifierLines)
     ? parsed.identifierLines
@@ -248,6 +241,30 @@ function parseVisionJson(
     finalRaritySymbol = "double rare";
   }
 
+  const uncertainFields = Array.from(
+    new Set([
+      ...(Array.isArray(parsed.uncertainFields)
+        ? parsed.uncertainFields.filter((f): f is string => typeof f === "string")
+        : []),
+      ...(!resolvedCardName ? ["cardName"] : []),
+      ...(!cardNumber ? ["cardNumber"] : []),
+      ...(!resolvedSetCode && !parsed.setSymbolDescription?.trim() ? ["set"] : []),
+      ...(!finalRaritySymbol ? ["raritySymbol"] : []),
+      ...(!parsed.finishHint?.trim() ? ["finishHint"] : []),
+    ])
+  );
+
+  const mergedQualityNotes = Array.from(
+    new Set([
+      ...(Array.isArray(parsed.qualityNotes)
+        ? parsed.qualityNotes
+        : hasBackImage
+          ? []
+          : ["Front image only — verify back condition manually"]),
+      ...(preprocessQuality?.notes ?? []),
+    ])
+  );
+
   return {
     provider,
     gameSlug: resolvedGame,
@@ -271,15 +288,27 @@ function parseVisionJson(
     ocrAvailable: localAvailable,
     isGraded: Boolean(parsed.isGraded) || mergedVariants.includes("graded"),
     ocrLines,
+    evidence: {
+      visibleCardName: parsed.cardName?.trim() || null,
+      visibleCollectorNumber: parsed.cardNumber?.trim() || null,
+      visibleSetCode: parsed.setCode?.trim() || null,
+      visibleSetSymbol: parsed.setSymbolDescription?.trim() || null,
+      visibleRaritySymbol: parsed.raritySymbol?.trim() || null,
+      visibleCopyright: copyrightYear ? String(copyrightYear) : null,
+      uncertainFields,
+      modelUsed: modelUsed ?? null,
+      usedEnlargedCrops,
+    },
     conditionEstimate: isAdequate ? cond : "review_required",
     imageQuality: {
       isAdequateForCondition: isAdequate,
       hasBackImage,
-      notes: Array.isArray(parsed.qualityNotes)
-        ? parsed.qualityNotes
-        : hasBackImage
-          ? []
-          : ["Front image only — verify back condition manually"],
+      notes: mergedQualityNotes,
+      sharpnessScore: preprocessQuality?.sharpnessScore,
+      glareRatio: preprocessQuality?.glareRatio,
+      isBlurry: preprocessQuality?.isBlurry,
+      isGlared: preprocessQuality?.isGlared,
+      wasTrimmed: preprocessQuality?.wasTrimmed,
     },
     raw: parsed,
   };
@@ -298,7 +327,8 @@ async function callGeminiOnce(
   frontImageBase64: string,
   frontMimeType: string,
   backImageBase64?: string | null,
-  backMimeType?: string | null
+  backMimeType?: string | null,
+  extraCrops?: Array<{ label: string; base64: string; mimeType: string }>
 ): Promise<{ text: string | null; finishReason: string | null }> {
   const parts: Array<Record<string, unknown>> = [
     { text: promptText },
@@ -309,7 +339,19 @@ async function callGeminiOnce(
       },
     },
   ];
+  if (extraCrops && extraCrops.length > 0) {
+    for (const crop of extraCrops) {
+      parts.push({ text: crop.label });
+      parts.push({
+        inlineData: {
+          mimeType: crop.mimeType,
+          data: crop.base64,
+        },
+      });
+    }
+  }
   if (backImageBase64 && backMimeType) {
+    parts.push({ text: "Card back image (for condition assessment):" });
     parts.push({
       inlineData: {
         mimeType: backMimeType,
@@ -368,6 +410,9 @@ export async function extractCardWithVision(input: {
   frontMimeType: string;
   backImageBase64?: string | null;
   backMimeType?: string | null;
+  footerCropBase64?: string | null;
+  midRightSymbolCropBase64?: string | null;
+  preprocessQuality?: ImageQualityMetrics | null;
   gameHint?: string | null;
   languageHint?: string | null;
 }): Promise<VisionExtractionResult> {
@@ -429,6 +474,22 @@ export async function extractCardWithVision(input: {
       }
       const prompt = promptParts.join("\n");
 
+      const extraCrops: Array<{ label: string; base64: string; mimeType: string }> = [];
+      if (input.footerCropBase64) {
+        extraCrops.push({
+          label: "Enlarged bottom identifier strip (collector number, set code, rarity symbol, copyright):",
+          base64: input.footerCropBase64,
+          mimeType: "image/jpeg",
+        });
+      }
+      if (input.midRightSymbolCropBase64) {
+        extraCrops.push({
+          label: "Enlarged middle-right expansion symbol / set code crop:",
+          base64: input.midRightSymbolCropBase64,
+          mimeType: "image/jpeg",
+        });
+      }
+
       const runWithModel = async (model: string): Promise<string> => {
         const first = await callGeminiOnce(
           apiKey,
@@ -437,20 +498,24 @@ export async function extractCardWithVision(input: {
           input.frontImageBase64,
           input.frontMimeType,
           input.backImageBase64,
-          input.backMimeType
+          input.backMimeType,
+          extraCrops
         );
 
         if (first.text) return first.text;
 
         // If Gemini filtered due to RECITATION, retry once with an ultra-minimal metadata prompt
         if (first.finishReason === "RECITATION") {
-          const minimalPrompt = `Classify this trading card by returning ONLY a compact JSON object with keys: gameSlug, cardName, cardNumber, setCode, setName, raritySymbol, language, finishHint, copyrightYear. Do not quote any card text.`;
+          const minimalPrompt = `Classify this trading card by returning ONLY a compact JSON object with keys: gameSlug, cardName, cardNumber, setCode, setSymbolDescription, raritySymbol, language, finishHint, copyrightYear, uncertainFields. Do not quote any card text.`;
           const retry = await callGeminiOnce(
             apiKey,
             model,
             minimalPrompt,
             input.frontImageBase64,
-            input.frontMimeType
+            input.frontMimeType,
+            null,
+            null,
+            extraCrops
           );
           if (retry.text) return retry.text;
           throw new Error(
@@ -464,6 +529,7 @@ export async function extractCardWithVision(input: {
       };
 
       let text: string | null = null;
+      let usedModel: string | null = null;
       let lastErr: unknown = null;
 
       for (const model of fallbackModels) {
@@ -471,6 +537,7 @@ export async function extractCardWithVision(input: {
           // Fail over immediately to the next healthy model on 429/404/5xx/timeout
           // instead of burning 10-20s retrying an overloaded model bucket.
           text = await runWithModel(model);
+          usedModel = model;
           break;
         } catch (err) {
           lastErr = err;
@@ -506,7 +573,10 @@ export async function extractCardWithVision(input: {
         hasBackImage,
         input.gameHint,
         localOcr,
-        input.languageHint
+        input.languageHint,
+        input.preprocessQuality,
+        usedModel,
+        extraCrops.length > 0
       );
     }
 

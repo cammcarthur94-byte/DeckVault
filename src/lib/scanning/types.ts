@@ -45,10 +45,41 @@ export interface CatalogSearchResponse {
   message?: string;
 }
 
+export type VerificationTier =
+  | "verified_match"
+  | "possible_match"
+  | "unidentified";
+
+export interface VisualComparisonBreakdown {
+  overall: number;
+  artwork: number;
+  frame: number;
+  setSymbol: number;
+  collectorFooter: number;
+  color: number;
+}
+
+export interface VisionEvidence {
+  visibleCardName: string | null;
+  visibleCollectorNumber: string | null;
+  visibleSetCode: string | null;
+  visibleSetSymbol: string | null;
+  visibleRaritySymbol: string | null;
+  visibleCopyright: string | null;
+  uncertainFields: string[];
+  modelUsed?: string | null;
+  usedEnlargedCrops?: boolean;
+}
+
 export interface ImageQualityAssessment {
   isAdequateForCondition: boolean;
   hasBackImage: boolean;
   notes: string[];
+  sharpnessScore?: number;
+  glareRatio?: number;
+  isBlurry?: boolean;
+  isGlared?: boolean;
+  wasTrimmed?: boolean;
 }
 
 export interface VisionExtractionResult {
@@ -74,6 +105,7 @@ export interface VisionExtractionResult {
   ocrAvailable?: boolean;
   isGraded: boolean;
   ocrLines: string[];
+  evidence?: VisionEvidence;
   conditionEstimate: ConditionEstimate;
   imageQuality: ImageQualityAssessment;
   raw?: unknown;
@@ -92,6 +124,7 @@ export interface RankedCandidate {
   card: CatalogCardResult;
   confidenceScore: number;
   confidenceBreakdown?: ConfidenceBreakdown;
+  visualBreakdown?: VisualComparisonBreakdown | null;
   matchedSignals: string[];
   conflicts: string[];
   uncertainties?: string[];
@@ -100,6 +133,7 @@ export interface RankedCandidate {
 
 export interface RecognitionDecision {
   status: "matched" | "needs_review" | "failed";
+  verificationTier?: VerificationTier;
   confidenceScore: number | null;
   confidenceBreakdown?: ConfidenceBreakdown;
   bestMatch: CatalogCardResult | null;
@@ -107,6 +141,7 @@ export interface RecognitionDecision {
   conditionEstimate: ConditionEstimate;
   imageQualityNotes: string;
   reviewReason: string | null;
+  uncertainFields?: string[];
   extraction: VisionExtractionResult;
   catalogProvider: string;
   processingTimeMs?: number;

@@ -126,18 +126,41 @@ export async function persistRecognitionResult(
         confidence_score: decision.confidenceScore,
         condition_estimate: decision.conditionEstimate,
         market_price_snapshot:
-          decision.status === "matched" ? priceCard?.marketValue ?? null : null,
+          decision.status === "matched" &&
+          decision.verificationTier !== "possible_match" &&
+          decision.verificationTier !== "unidentified"
+            ? priceCard?.marketValue ?? null
+            : null,
         currency:
-          decision.status === "matched" ? priceCard?.currency ?? null : null,
+          decision.status === "matched" &&
+          decision.verificationTier !== "possible_match" &&
+          decision.verificationTier !== "unidentified"
+            ? priceCard?.currency ?? null
+            : null,
         price_source:
-          decision.status === "matched" ? priceCard?.priceSource ?? null : null,
+          decision.status === "matched" &&
+          decision.verificationTier !== "possible_match" &&
+          decision.verificationTier !== "unidentified"
+            ? priceCard?.priceSource ?? null
+            : null,
         price_retrieved_at:
-          decision.status === "matched"
+          decision.status === "matched" &&
+          decision.verificationTier !== "possible_match" &&
+          decision.verificationTier !== "unidentified"
             ? priceCard?.priceRetrievedAt ?? null
             : null,
         ocr_raw: decision.extraction.ocrLines,
         vision_raw: {
           provider: decision.extraction.provider,
+          verificationTier:
+            decision.verificationTier ??
+            (decision.status === "matched"
+              ? "verified_match"
+              : decision.candidates.length > 0
+                ? "possible_match"
+                : "unidentified"),
+          uncertainFields: decision.uncertainFields ?? [],
+          evidence: decision.extraction.evidence ?? null,
           gameSlug: decision.extraction.gameSlug,
           cardName: decision.extraction.cardName,
           cardNumber: decision.extraction.cardNumber,

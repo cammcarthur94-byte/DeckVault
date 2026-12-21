@@ -1,4 +1,5 @@
 import sharp from "sharp";
+import type { VisualComparisonBreakdown } from "@/lib/scanning/types";
 
 /**
  * Pixel-based perceptual card signature.
@@ -106,7 +107,11 @@ function colorSimilarity(a: string, b: string): number {
   return 1 - diff / (48 * 15);
 }
 
-function comparePerceptualSignatures(sigA: string, sigB: string): number | null {
+export function compareImageSignaturesDetailed(
+  sigA: string | null | undefined,
+  sigB: string | null | undefined
+): VisualComparisonBreakdown | null {
+  if (!sigA || !sigB) return null;
   if (!sigA.startsWith(SIG_PREFIX) || !sigB.startsWith(SIG_PREFIX)) return null;
   const [lumaA, colorA] = sigA.slice(SIG_PREFIX.length).split(":");
   const [lumaB, colorB] = sigB.slice(SIG_PREFIX.length).split(":");
@@ -146,7 +151,20 @@ function comparePerceptualSignatures(sigA: string, sigB: string): number | null 
     0.1 * collectorNumber.similarity +
     0.1 * color;
 
-  return Number(Math.max(0, Math.min(1, weighted)).toFixed(4));
+  const round4 = (v: number) => Number(Math.max(0, Math.min(1, v)).toFixed(4));
+  return {
+    overall: round4(weighted),
+    artwork: round4(artwork.similarity),
+    frame: round4(layout.similarity),
+    setSymbol: round4(setSymbol.similarity),
+    collectorFooter: round4(collectorNumber.similarity),
+    color: round4(color),
+  };
+}
+
+function comparePerceptualSignatures(sigA: string, sigB: string): number | null {
+  const detailed = compareImageSignaturesDetailed(sigA, sigB);
+  return detailed ? detailed.overall : null;
 }
 
 export function computeByteSignature(bytes: Uint8Array): string {

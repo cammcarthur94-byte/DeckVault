@@ -9,13 +9,19 @@ import {
   detectLanguageFromText,
   extractDeterministicOcrSignals,
 } from "@/lib/scanning/ocr-signals";
-import { compareImageSignatures } from "@/lib/scanning/image-compare";
 import {
-  areRaritiesCompatible,
+  compareImageSignatures,
+  compareImageSignaturesDetailed,
+} from "@/lib/scanning/image-compare";
+import {
+  areGameRaritiesCompatible,
+  detectIdenticalIdentifierMultiRarity,
+  normalizeGameSpecificRarity,
+} from "@/lib/scanning/game-rules";
+import {
   areSetCodesEquivalent,
   isSecretRareNumber,
   matchesSetSymbolDescription,
-  normalizeRaritySymbol,
   resolveSetFromSymbols,
 } from "@/lib/scanning/symbol-catalog";
 
@@ -55,10 +61,11 @@ function normalizeFinish(value: string | null | undefined): string {
 }
 
 function normalizeRarityBucket(
+  gameSlug: string | null | undefined,
   value: string | null | undefined,
   language?: string | null
 ): string {
-  return normalizeRaritySymbol(value, language);
+  return normalizeGameSpecificRarity(gameSlug, value, language);
 }
 
 function tokenOverlapScore(a: string, b: string): number {
@@ -355,12 +362,14 @@ export function scoreCandidate(
   // In TCG sets, this triple uniquely identifies a single catalog card entry.
   const hasExactCardIdentity = nameExact && exactFullNumber && setMatched;
 
-  // 5. Rarity Symbol (shape, count, fill vs outline, color, JP codes) vs Verified Catalog Rarity (max 0.07, conflict -0.16)
+  // 5. Phase 6 Game-Specific Rarity Symbol vs Verified Catalog Rarity (max 0.07, conflict -0.16)
   const extRarity = normalizeRarityBucket(
+    card.gameSlug,
     extraction.raritySymbol || visionSignals.raritySymbols[0],
     extLang
   );
   const catRarity = normalizeRarityBucket(
+    card.gameSlug,
     card.rarity || card.raritySymbol,
     card.language
   );
@@ -373,16 +382,18 @@ export function scoreCandidate(
     "super_rare",
   ]);
   if (extRarity && catRarity) {
-    if (areRaritiesCompatible(extRarity, catRarity)) {
+    if (areGameRaritiesCompatible(card.gameSlug, extRarity, catRarity, extLang)) {
       score += 0.07;
       matchedSignals.push(`Rarity ${card.rarity}`);
     } else if (
       hasExactCardIdentity &&
+      card.gameSlug !== "yugioh" &&
       adjacentHoloRarities.has(extRarity) &&
       adjacentHoloRarities.has(catRarity)
     ) {
       // Modern foil/star rarities frequently look alike under camera glare;
-      // exact name + full collector number + set is authoritative for adjacent star tiers.
+      // exact name + full collector number + set is authoritative for adjacent star tiers
+      // (never applied to Yu-Gi-Oh! where identical set codes can have distinct foil rarities).
       score += 0.04;
       matchedSignals.push(`Rarity ${card.rarity}`);
     } else {
@@ -550,11 +561,15 @@ export function scoreCandidate(
   }
   score += Math.min(0.08, variantScore);
 
-  // 7. Visual Image Signature Comparison (max 0.06, mismatch -0.15)
-  const imgSim = compareImageSignatures(
+  // 7. Phase 5 Visual Image Signature Comparison (max 0.06, mismatch -0.15)
+  // Visual similarity NEVER overrides contradictory printed identifiers.
+  const visualBreakdown = compareImageSignaturesDetailed(
     extraction.imageSignature,
     card.imageSignature
   );
+  const imgSim =
+    visualBreakdown?.overall ??
+    compareImageSignatures(extraction.imageSignature, card.imageSignature);
   if (imgSim !== null) {
     if (imgSim >= 0.85) {
       score += 0.06;
@@ -672,6 +687,7 @@ export function scoreCandidate(
     card: resolvedCard,
     confidenceScore: clamped,
     confidenceBreakdown: breakdown,
+    visualBreakdown,
     matchedSignals,
     conflicts,
     uncertainties,
@@ -692,6 +708,7 @@ export function evaluateRecognitionDecision(
   if (extraction.provider === "none") {
     return {
       status: "needs_review",
+      verificationTier: "unidentified",
       confidenceScore: null,
       bestMatch: null,
       candidates: [],
@@ -700,6 +717,7 @@ export function evaluateRecognitionDecision(
       reviewReason:
         extraction.error ||
         "No AI Vision provider configured. Use manual catalog search to identify this card.",
+      uncertainFields: extraction.evidence?.uncertainFields ?? ["cardName", "set", "rarity"],
       extraction,
       catalogProvider,
     };
@@ -708,12 +726,14 @@ export function evaluateRecognitionDecision(
   if (extraction.error && !extraction.cardName) {
     return {
       status: "failed",
+      verificationTier: "unidentified",
       confidenceScore: null,
       bestMatch: null,
       candidates: [],
       conditionEstimate: "review_required",
       imageQualityNotes: qualityNotes,
       reviewReason: `AI Vision error: ${extraction.error}`,
+      uncertainFields: ["cardName", "cardNumber", "set", "rarity"],
       extraction,
       catalogProvider,
     };
@@ -722,6 +742,7 @@ export function evaluateRecognitionDecision(
   if (catalogCards.length === 0) {
     return {
       status: "needs_review",
+      verificationTier: "unidentified",
       confidenceScore: 0,
       bestMatch: null,
       candidates: [],
@@ -729,6 +750,7 @@ export function evaluateRecognitionDecision(
       imageQualityNotes: qualityNotes,
       reviewReason:
         "No matching card found in trusted catalog databases. Please search manually.",
+      uncertainFields: extraction.evidence?.uncertainFields ?? ["cardName", "set", "rarity"],
       extraction,
       catalogProvider,
     };
@@ -762,6 +784,7 @@ export function evaluateRecognitionDecision(
     const top = allRanked[0];
     return {
       status: "needs_review",
+      verificationTier: "unidentified",
       confidenceScore: top ? top.confidenceScore : null,
       confidenceBreakdown: top?.confidenceBreakdown,
       bestMatch: null,
@@ -771,6 +794,7 @@ export function evaluateRecognitionDecision(
       reviewReason: top
         ? `No candidate survived confirmed-identifier checks. Leading conflict: ${top.conflicts.join(", ") || "insufficient evidence"}`
         : "No matching card found in trusted catalog databases. Please search manually.",
+      uncertainFields: extraction.evidence?.uncertainFields ?? ["set", "cardNumber", "rarity"],
       extraction,
       catalogProvider,
     };
@@ -780,8 +804,19 @@ export function evaluateRecognitionDecision(
   const top2 = ranked[1];
   const margin = top2 ? top1.confidenceScore - top2.confidenceScore : 1;
 
+  // Phase 6: Check if multiple catalog rarities share identical printed identifiers
+  // (e.g. Yu-Gi-Oh! Rarity Collection RA01-EN001 printed in Super/Ultra/Secret/QCSR).
+  const multiRarityCheck = detectIdenticalIdentifierMultiRarity(
+    top1.card,
+    catalogCards
+  );
+  const hasExplicitRaritySignal = Boolean(extraction.raritySymbol?.trim());
+  const multiRarityUnresolved =
+    multiRarityCheck.isAmbiguous && !hasExplicitRaritySignal;
+
   const hasConflicts = top1.conflicts.length > 0;
-  const hasUncertainties = (top1.uncertainties?.length ?? 0) > 0;
+  const hasUncertainties =
+    (top1.uncertainties?.length ?? 0) > 0 || multiRarityUnresolved;
   const meetsThreshold = top1.confidenceScore >= AUTO_MATCH_CONFIDENCE_THRESHOLD;
   const meetsMargin = margin >= AUTO_MATCH_MIN_MARGIN;
 
@@ -809,6 +844,7 @@ export function evaluateRecognitionDecision(
   ) {
     return {
       status: "matched",
+      verificationTier: "verified_match",
       confidenceScore: top1.confidenceScore,
       confidenceBreakdown: top1.confidenceBreakdown,
       bestMatch: top1.card,
@@ -816,6 +852,7 @@ export function evaluateRecognitionDecision(
       conditionEstimate,
       imageQualityNotes: qualityNotes,
       reviewReason: null,
+      uncertainFields: [],
       extraction,
       catalogProvider,
     };
@@ -832,10 +869,15 @@ export function evaluateRecognitionDecision(
       "Multiple similar printings or artworks scored closely — confirm exact variant"
     );
   }
+  if (multiRarityUnresolved) {
+    reasons.push(
+      `Multiple rarities share identical printed identifiers (${multiRarityCheck.distinctRarities.join(", ")}) — confirm exact rarity`
+    );
+  }
   if (hasConflicts) {
     reasons.push(`Conflicting attributes: ${top1.conflicts.join(", ")}`);
   }
-  if (hasUncertainties) {
+  if ((top1.uncertainties?.length ?? 0) > 0) {
     reasons.push(
       `Exact variant uncertain: ${(top1.uncertainties ?? []).join(", ")}`
     );
@@ -846,8 +888,18 @@ export function evaluateRecognitionDecision(
     );
   }
 
+  const uncertainFields = Array.from(
+    new Set([
+      ...(extraction.evidence?.uncertainFields ?? []),
+      ...(multiRarityUnresolved ? ["rarity"] : []),
+      ...((top1.confidenceBreakdown?.setConfidence ?? 1) < 0.8 ? ["set"] : []),
+      ...((top1.confidenceBreakdown?.finishConfidence ?? 1) < 0.8 ? ["finish"] : []),
+    ])
+  );
+
   return {
     status: "needs_review",
+    verificationTier: "possible_match",
     confidenceScore: top1.confidenceScore,
     confidenceBreakdown: top1.confidenceBreakdown,
     bestMatch: null,
@@ -855,6 +907,7 @@ export function evaluateRecognitionDecision(
     conditionEstimate,
     imageQualityNotes: qualityNotes,
     reviewReason: reasons.join(". "),
+    uncertainFields,
     extraction,
     catalogProvider,
   };

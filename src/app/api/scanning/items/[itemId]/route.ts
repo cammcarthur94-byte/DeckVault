@@ -237,7 +237,8 @@ export async function PATCH(
     updates.price_source = card.priceSource;
     updates.price_retrieved_at = card.priceRetrievedAt;
 
-    // Record structured user correction (never trains on customer images)
+    // Phase 9: Record structured user correction with field-level diff & recognition evidence
+    // (stored for validated benchmark creation only — never auto-retrains models).
     const existingVision =
       (updates.vision_raw as Record<string, unknown> | undefined) ??
       (existingItem.vision_raw && typeof existingItem.vision_raw === "object"
@@ -247,6 +248,62 @@ export async function PATCH(
       ? existingVision.corrections
       : [];
     const confirmedAt = new Date().toISOString();
+    const originalPrediction = {
+      gameSlug: typeof existingVision.gameSlug === "string" ? existingVision.gameSlug : null,
+      cardName: typeof existingVision.cardName === "string" ? existingVision.cardName : null,
+      cardNumber: typeof existingVision.cardNumber === "string" ? existingVision.cardNumber : null,
+      setCode: typeof existingVision.setCode === "string" ? existingVision.setCode : null,
+      setName: typeof existingVision.setName === "string" ? existingVision.setName : null,
+      raritySymbol: typeof existingVision.raritySymbol === "string" ? existingVision.raritySymbol : null,
+      finishHint: typeof existingVision.finishHint === "string" ? existingVision.finishHint : null,
+      language: typeof existingVision.language === "string" ? existingVision.language : null,
+    };
+    const actualSelectedCard = {
+      gameSlug: card.gameSlug,
+      cardName: card.cardName,
+      cardNumber: card.cardNumber,
+      setCode: card.setCode,
+      setName: card.setName,
+      rarity: card.rarity,
+      finish: card.finish,
+      printing: card.printing,
+      edition: card.edition,
+      language: card.language,
+      externalProvider: card.externalProvider,
+      externalId: card.externalId,
+    };
+    const normCmp = (v: string | null | undefined) => (v ?? "").trim().toLowerCase();
+    const incorrectFields: string[] = [];
+    if (normCmp(originalPrediction.gameSlug) !== normCmp(actualSelectedCard.gameSlug)) {
+      incorrectFields.push("gameSlug");
+    }
+    if (normCmp(originalPrediction.cardName) !== normCmp(actualSelectedCard.cardName)) {
+      incorrectFields.push("cardName");
+    }
+    if (normCmp(originalPrediction.cardNumber) !== normCmp(actualSelectedCard.cardNumber)) {
+      incorrectFields.push("cardNumber");
+    }
+    if (
+      normCmp(originalPrediction.setCode) !== normCmp(actualSelectedCard.setCode) &&
+      normCmp(originalPrediction.setName) !== normCmp(actualSelectedCard.setName)
+    ) {
+      incorrectFields.push("set");
+    }
+    if (
+      originalPrediction.raritySymbol &&
+      actualSelectedCard.rarity &&
+      normCmp(originalPrediction.raritySymbol) !== normCmp(actualSelectedCard.rarity)
+    ) {
+      incorrectFields.push("rarity");
+    }
+    if (
+      originalPrediction.finishHint &&
+      actualSelectedCard.finish &&
+      normCmp(originalPrediction.finishHint) !== normCmp(actualSelectedCard.finish)
+    ) {
+      incorrectFields.push("finish");
+    }
+
     updates.vision_raw = {
       ...existingVision,
       userConfirmed: {
@@ -258,16 +315,24 @@ export async function PATCH(
       corrections: [
         ...prevCorrections,
         {
-          originalPrediction:
-            typeof existingVision.cardName === "string"
-              ? existingVision.cardName
-              : null,
+          originalPrediction,
+          actualSelectedCard,
+          incorrectFields,
           originalCatalogId: existingItem.matched_catalog_id ?? null,
           originalConfidence: existingItem.confidence_score ?? null,
           correctCardName: card.cardName,
           correctCatalogId: catalogId,
+          imageReference: existingItem.front_image_path ?? null,
+          recognitionEvidence: {
+            verificationTier: existingVision.verificationTier ?? null,
+            confidenceBreakdown: existingVision.confidenceBreakdown ?? null,
+            uncertainFields: existingVision.uncertainFields ?? [],
+            evidence: existingVision.evidence ?? null,
+            reviewReason: existingItem.review_reason ?? null,
+          },
           correctionReason:
             parsed.data.correctionReason || "Manual catalog selection",
+          validatedForBenchmark: false,
           correctedAt: confirmedAt,
           correctedBy: tenant.user?.id ?? null,
         },
@@ -281,7 +346,7 @@ export async function PATCH(
 
     const { data: correctedCard } = await supabase
       .from("card_catalog")
-      .select("card_name")
+      .select("game_slug, card_name, card_number, set_code, set_name, rarity, finish, printing, edition, language, external_provider, external_id")
       .eq("id", parsed.data.matchedCatalogId)
       .maybeSingle();
 
@@ -294,6 +359,42 @@ export async function PATCH(
       ? existingVision.corrections
       : [];
     const confirmedAt = new Date().toISOString();
+    const originalPrediction = {
+      gameSlug: typeof existingVision.gameSlug === "string" ? existingVision.gameSlug : null,
+      cardName: typeof existingVision.cardName === "string" ? existingVision.cardName : null,
+      cardNumber: typeof existingVision.cardNumber === "string" ? existingVision.cardNumber : null,
+      setCode: typeof existingVision.setCode === "string" ? existingVision.setCode : null,
+      setName: typeof existingVision.setName === "string" ? existingVision.setName : null,
+      raritySymbol: typeof existingVision.raritySymbol === "string" ? existingVision.raritySymbol : null,
+      finishHint: typeof existingVision.finishHint === "string" ? existingVision.finishHint : null,
+      language: typeof existingVision.language === "string" ? existingVision.language : null,
+    };
+    const normCmp = (v: string | null | undefined) => (v ?? "").trim().toLowerCase();
+    const incorrectFields: string[] = [];
+    if (correctedCard) {
+      if (normCmp(originalPrediction.gameSlug) !== normCmp(correctedCard.game_slug)) {
+        incorrectFields.push("gameSlug");
+      }
+      if (normCmp(originalPrediction.cardName) !== normCmp(correctedCard.card_name)) {
+        incorrectFields.push("cardName");
+      }
+      if (normCmp(originalPrediction.cardNumber) !== normCmp(correctedCard.card_number)) {
+        incorrectFields.push("cardNumber");
+      }
+      if (
+        normCmp(originalPrediction.setCode) !== normCmp(correctedCard.set_code) &&
+        normCmp(originalPrediction.setName) !== normCmp(correctedCard.set_name)
+      ) {
+        incorrectFields.push("set");
+      }
+      if (
+        originalPrediction.raritySymbol &&
+        correctedCard.rarity &&
+        normCmp(originalPrediction.raritySymbol) !== normCmp(correctedCard.rarity)
+      ) {
+        incorrectFields.push("rarity");
+      }
+    }
     updates.vision_raw = {
       ...existingVision,
       userConfirmed: {
@@ -305,16 +406,24 @@ export async function PATCH(
       corrections: [
         ...prevCorrections,
         {
-          originalPrediction:
-            typeof existingVision.cardName === "string"
-              ? existingVision.cardName
-              : null,
+          originalPrediction,
+          actualSelectedCard: correctedCard ?? null,
+          incorrectFields,
           originalCatalogId: existingItem.matched_catalog_id ?? null,
           originalConfidence: existingItem.confidence_score ?? null,
           correctCardName: correctedCard?.card_name ?? null,
           correctCatalogId: parsed.data.matchedCatalogId,
+          imageReference: existingItem.front_image_path ?? null,
+          recognitionEvidence: {
+            verificationTier: existingVision.verificationTier ?? null,
+            confidenceBreakdown: existingVision.confidenceBreakdown ?? null,
+            uncertainFields: existingVision.uncertainFields ?? [],
+            evidence: existingVision.evidence ?? null,
+            reviewReason: existingItem.review_reason ?? null,
+          },
           correctionReason:
             parsed.data.correctionReason || "Confirmed candidate match",
+          validatedForBenchmark: false,
           correctedAt: confirmedAt,
           correctedBy: tenant.user?.id ?? null,
         },

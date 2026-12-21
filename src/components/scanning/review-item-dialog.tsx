@@ -629,6 +629,31 @@ export function ReviewItemDialog({
   const detectedYear = item.vision_raw?.copyrightYear;
   const confidenceBreakdown = item.vision_raw?.confidenceBreakdown ?? null;
   const userConfirmed = item.vision_raw?.userConfirmed ?? null;
+  const rawTier = (item.vision_raw as Record<string, unknown> | null | undefined)
+    ?.verificationTier;
+  const verificationTier: "verified_match" | "possible_match" | "unidentified" =
+    rawTier === "verified_match" ||
+    rawTier === "possible_match" ||
+    rawTier === "unidentified"
+      ? rawTier
+      : item.status === "matched"
+        ? "verified_match"
+        : sortedCandidates.length > 0
+          ? "possible_match"
+          : "unidentified";
+  const verificationLabel =
+    verificationTier === "verified_match"
+      ? "Verified Match"
+      : verificationTier === "possible_match"
+        ? "Possible Match"
+        : "Unidentified";
+  const uncertainFields = Array.isArray(
+    (item.vision_raw as Record<string, unknown> | null | undefined)?.uncertainFields
+  )
+    ? ((item.vision_raw as Record<string, unknown>).uncertainFields as unknown[]).filter(
+        (f): f is string => typeof f === "string" && f.length > 0
+      )
+    : [];
   const totalPages =
     searchMeta && searchMeta.pageSize > 0
       ? Math.max(1, Math.ceil(searchMeta.totalCount / searchMeta.pageSize))
@@ -778,6 +803,30 @@ export function ReviewItemDialog({
 
             <div className="rounded-md border p-3 space-y-3">
               <div className="flex items-center justify-between text-xs">
+                <span className="text-muted-foreground">Verification Tier</span>
+                <Badge
+                  variant={
+                    verificationTier === "verified_match"
+                      ? "default"
+                      : verificationTier === "possible_match"
+                        ? "secondary"
+                        : "destructive"
+                  }
+                >
+                  {verificationLabel}
+                </Badge>
+              </div>
+              {uncertainFields.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1 text-[11px]">
+                  <span className="text-muted-foreground">Uncertain:</span>
+                  {uncertainFields.map((field) => (
+                    <Badge key={field} variant="outline" className="text-[10px] py-0">
+                      {field}
+                    </Badge>
+                  ))}
+                </div>
+              )}
+              <div className="flex items-center justify-between text-xs">
                 <span className="text-muted-foreground">Condition Estimate</span>
                 <Badge variant="outline">
                   {formatConditionLabel(item.condition_estimate)} (Estimate)
@@ -902,12 +951,24 @@ export function ReviewItemDialog({
                               #{cand.rank} {cand.card.card_name}
                             </p>
                             <p className="text-xs text-muted-foreground truncate">
-                              {cand.distinguishing_notes ||
-                                `${cand.card.set_name} ${cand.card.card_number ?? ""}`}
+                              {cand.card.set_name}
+                              {cand.card.card_number ? ` · #${cand.card.card_number}` : ""}
                             </p>
-                            <Badge variant="secondary" className="mt-1 text-[10px]">
-                              {Math.round(cand.confidence_score * 100)}% match
-                            </Badge>
+                            <div className="mt-1 flex flex-wrap items-center gap-1">
+                              <Badge variant="secondary" className="text-[10px]">
+                                {Math.round(cand.confidence_score * 100)}% match
+                              </Badge>
+                              {cand.card.rarity && (
+                                <Badge variant="outline" className="text-[10px]">
+                                  {cand.card.rarity}
+                                </Badge>
+                              )}
+                              {cand.card.finish && (
+                                <Badge variant="outline" className="text-[10px]">
+                                  {cand.card.finish}
+                                </Badge>
+                              )}
+                            </div>
                           </div>
                         </div>
                         <Button

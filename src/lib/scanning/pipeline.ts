@@ -15,7 +15,9 @@ import {
   computePerceptualSignature,
   fetchRemoteImageSignature,
 } from "@/lib/scanning/image-compare";
+import { preprocessCardImageForRecognition } from "@/lib/scanning/image-preprocess";
 import type {
+  CatalogCardResult,
   RecognitionDecision,
   VisionExtractionResult,
 } from "@/lib/scanning/types";
@@ -36,11 +38,16 @@ async function searchCatalogInPriorityOrder(
   };
 
   const attempts: CatalogSearchParams[] = [];
-  // 1. Game + Card Name + Collector Number + Set (most precise)
+  // Phase 4 Catalog-First Priority Order:
+  // 1. Game + Collector Number + Set + Name (highest precision)
   if (extraction.cardName && extraction.cardNumber && (setCode || setName)) {
     attempts.push({ ...base, query: extraction.cardName });
   }
-  // 2. Game + Card Name + Collector Number (recovers if Vision misread the set)
+  // 2. Game + Collector Number + Set (recovers if Vision misread a stylized/non-EN name)
+  if (extraction.cardNumber && (setCode || setName)) {
+    attempts.push({ ...base, query: "" });
+  }
+  // 3. Game + Card Name + Collector Number across all sets (recovers if set code/symbol was misread)
   if (extraction.cardName && extraction.cardNumber) {
     attempts.push({
       ...base,
@@ -49,11 +56,7 @@ async function searchCatalogInPriorityOrder(
       setName: null,
     });
   }
-  // 3. Game + Collector Number + Set (recovers if Vision misread a stylized/non-EN card name)
-  if (extraction.cardNumber && (setCode || setName)) {
-    attempts.push({ ...base, query: "" });
-  }
-  // 4. Game + Card Name + Set (recovers if Vision misread the collector number)
+  // 4. Game + Card Name + Set (recovers if Vision misread collector number)
   if (extraction.cardName && (setCode || setName)) {
     attempts.push({ ...base, query: extraction.cardName, cardNumber: null });
   }
@@ -84,14 +87,35 @@ async function searchCatalogInPriorityOrder(
   }
 
   let lastResponse: Awaited<ReturnType<typeof searchCatalogByGame>> | null = null;
-  for (const attempt of attempts) {
+  const mergedMap = new Map<string, CatalogCardResult>();
+  let primaryProvider = "none";
+
+  for (let i = 0; i < attempts.length; i += 1) {
+    const attempt = attempts[i];
     const response = await searchCatalogByGame(attempt);
     lastResponse = response;
     if (response.providerStatus !== "ok") {
       // Do not hammer a rate-limited or unavailable provider with more queries.
+      if (mergedMap.size > 0) break;
       return response;
     }
-    if (response.cards.length > 0) return response;
+    if (response.cards.length > 0) {
+      if (primaryProvider === "none") primaryProvider = response.provider;
+      for (const c of response.cards) {
+        const key = `${c.externalProvider}:${c.externalId}:${c.finish ?? ""}:${c.edition ?? ""}`;
+        if (!mergedMap.has(key)) mergedMap.set(key, c);
+      }
+      // If we got candidates from an exact (name+number+set) or (number+set) lookup,
+      // stop immediately unless we only queried with a set that had 0 results.
+      if (mergedMap.size >= 1) {
+        return {
+          ...response,
+          provider: primaryProvider,
+          cards: Array.from(mergedMap.values()).slice(0, 15),
+          totalCount: mergedMap.size,
+        };
+      }
+    }
   }
 
   return (
@@ -116,18 +140,43 @@ export async function runHybridRecognitionPipeline(input: {
 }): Promise<RecognitionDecision> {
   const startMs = Date.now();
 
-  // 1: Pixel-based perceptual signature of the scanned front image.
+  // 1: Phase 2 Image Preprocessing (orientation, card boundary trim, quality validation, enlarged crops).
+  const rawFrontBuffer = Buffer.from(input.frontImageBase64, "base64");
+  let preprocessed: Awaited<
+    ReturnType<typeof preprocessCardImageForRecognition>
+  > | null = null;
+  try {
+    preprocessed = await preprocessCardImageForRecognition(rawFrontBuffer);
+  } catch {
+    preprocessed = null;
+  }
+
+  // 1B: Pixel-based perceptual signature computed on the normalized, desk-trimmed card image.
   let scanSignature: string | null = null;
   try {
     scanSignature = await computePerceptualSignature(
-      Buffer.from(input.frontImageBase64, "base64")
+      preprocessed ? preprocessed.normalizedBuffer : rawFrontBuffer
     );
   } catch {
     scanSignature = null;
   }
 
-  // 2: Vision extraction + independent local OCR cross-check.
-  const extraction = await extractCardWithVision(input);
+  // 2: Phase 3 Vision extraction (full normalized card + enlarged identifier crops) + local OCR cross-check.
+  const extraction = await extractCardWithVision({
+    frontImageBase64: preprocessed
+      ? preprocessed.normalizedBase64
+      : input.frontImageBase64,
+    frontMimeType: preprocessed
+      ? preprocessed.normalizedMimeType
+      : input.frontMimeType,
+    backImageBase64: input.backImageBase64,
+    backMimeType: input.backMimeType,
+    footerCropBase64: preprocessed?.footerCropBase64 ?? null,
+    midRightSymbolCropBase64: preprocessed?.midRightSymbolCropBase64 ?? null,
+    preprocessQuality: preprocessed?.quality ?? null,
+    gameHint: input.gameHint,
+    languageHint: input.languageHint,
+  });
   if (scanSignature) extraction.imageSignature = scanSignature;
 
   if (extraction.provider === "none" || (!extraction.cardName && !extraction.cardNumber)) {
@@ -250,11 +299,14 @@ export async function runHybridRecognitionPipeline(input: {
     }
   }
 
-  // 6: Adaptive perceptual artwork comparison only when candidates need disambiguation.
+  // 6: Phase 5 Perceptual artwork & layout comparison on genuine catalog reference images.
+  // Runs for candidate disambiguation (2..5) AND to visually verify single-candidate matches
+  // when set/printing certainty benefits from artwork comparison.
   if (
-    decision.status === "needs_review" &&
-    decision.candidates.length >= 2 &&
-    decision.candidates.length <= 5
+    decision.candidates.length >= 1 &&
+    decision.candidates.length <= 5 &&
+    (decision.status === "needs_review" ||
+      (decision.confidenceBreakdown?.setConfidence ?? 0) < 0.9)
   ) {
     const enrichedCards = await Promise.all(
       decision.candidates.map(async (c) => {
