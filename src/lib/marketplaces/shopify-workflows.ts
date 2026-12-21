@@ -1,5 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { decryptMarketplaceToken } from "@/lib/marketplaces/crypto";
+import { saveEncryptedCredentials } from "@/lib/marketplaces/credentials";
 import {
   buildShopifyCardProductPayload,
   type DeckLedgerCardForShopify,
@@ -9,6 +10,7 @@ import {
   fetchShopifyLocations,
   fetchShopifyOrders,
   fetchShopifyShopInfo,
+  refreshShopifyAccessToken,
   setShopifyInventoryQuantity,
   updateShopifyCardProduct,
   type FetchLike,
@@ -60,9 +62,9 @@ export async function getValidShopifyConnection(
     };
   }
 
+  let accessToken: string;
   try {
-    const accessToken = decryptMarketplaceToken(cred.encrypted_access_token);
-    return { ok: true, shopDomain, accessToken, connection: conn };
+    accessToken = decryptMarketplaceToken(cred.encrypted_access_token);
   } catch {
     return {
       ok: false,
@@ -70,6 +72,67 @@ export async function getValidShopifyConnection(
       error: "Stored Shopify token could not be decrypted. Reconnect your Shopify store.",
     };
   }
+
+  // Proactively refresh expiring offline tokens within 120s of expiry
+  const expiresAtMs = cred.access_token_expires_at
+    ? new Date(cred.access_token_expires_at).getTime()
+    : null;
+  const needsRefresh =
+    expiresAtMs !== null && Date.now() >= expiresAtMs - 120 * 1000;
+
+  if (needsRefresh) {
+    if (!cred.encrypted_refresh_token) {
+      const authErr =
+        "Shopify access token expired and no refresh token is stored. Click Reconnect OAuth to re-authorize.";
+      await supabase
+        .from("marketplace_connections")
+        .update({ status: "error", auth_error: authErr, last_error: authErr })
+        .eq("id", connectionId)
+        .eq("business_id", businessId);
+      return { ok: false, needsReconnect: true, error: authErr };
+    }
+
+    let refreshToken: string;
+    try {
+      refreshToken = decryptMarketplaceToken(cred.encrypted_refresh_token);
+    } catch {
+      return {
+        ok: false,
+        needsReconnect: true,
+        error: "Stored Shopify refresh token could not be decrypted. Click Reconnect OAuth.",
+      };
+    }
+
+    const refreshed = await refreshShopifyAccessToken(shopDomain, refreshToken);
+    if (!refreshed.ok || !refreshed.data?.access_token) {
+      const authErr =
+        refreshed.error?.message ||
+        "Shopify token refresh failed. Click Reconnect OAuth to re-authorize.";
+      await supabase
+        .from("marketplace_connections")
+        .update({ status: "error", auth_error: authErr, last_error: authErr })
+        .eq("id", connectionId)
+        .eq("business_id", businessId);
+      return { ok: false, needsReconnect: true, error: authErr };
+    }
+
+    await saveEncryptedCredentials(supabase, {
+      businessId,
+      connectionId,
+      provider: "shopify",
+      accessToken: refreshed.data.access_token,
+      refreshToken: refreshed.data.refresh_token ?? refreshToken,
+      tokenType: "ShopifyOfflineExpiring",
+      scopes: Array.isArray(cred.scopes) ? cred.scopes : [],
+      accessTokenExpiresInSec: refreshed.data.expires_in ?? 3600,
+      refreshTokenExpiresInSec:
+        refreshed.data.refresh_token_expires_in ?? null,
+    });
+
+    accessToken = refreshed.data.access_token;
+  }
+
+  return { ok: true, shopDomain, accessToken, connection: conn };
 }
 
 export async function syncShopifyStoreAndLocations(

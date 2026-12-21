@@ -212,8 +212,11 @@ export async function GET(request: Request) {
     connectionId: connectionId!,
     provider: "shopify",
     accessToken,
-    tokenType: "ShopifyOffline",
+    refreshToken: tokenRes.data.refresh_token ?? null,
+    tokenType: "ShopifyOfflineExpiring",
     scopes: grantedScopes,
+    accessTokenExpiresInSec: tokenRes.data.expires_in ?? null,
+    refreshTokenExpiresInSec: tokenRes.data.refresh_token_expires_in ?? null,
   });
 
   if (!credSave.ok) {

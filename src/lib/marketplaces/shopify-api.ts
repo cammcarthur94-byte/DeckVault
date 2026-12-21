@@ -21,6 +21,9 @@ export interface ShopifyApiResult<T> {
 export interface ShopifyTokenResponse {
   access_token: string;
   scope: string;
+  expires_in?: number | null;
+  refresh_token?: string | null;
+  refresh_token_expires_in?: number | null;
 }
 
 export interface ShopifyShopInfo {
@@ -121,6 +124,7 @@ export async function exchangeShopifyAuthorizationCode(
           client_id: cfg.clientId,
           client_secret: cfg.clientSecret,
           code,
+          expiring: 1,
         }),
         cache: "no-store",
       }
@@ -150,6 +154,14 @@ export async function exchangeShopifyAuthorizationCode(
       data: {
         access_token: json.access_token,
         scope: typeof json.scope === "string" ? json.scope : "",
+        expires_in:
+          typeof json.expires_in === "number" ? json.expires_in : null,
+        refresh_token:
+          typeof json.refresh_token === "string" ? json.refresh_token : null,
+        refresh_token_expires_in:
+          typeof json.refresh_token_expires_in === "number"
+            ? json.refresh_token_expires_in
+            : null,
       },
     };
   } catch (err) {
@@ -159,6 +171,92 @@ export async function exchangeShopifyAuthorizationCode(
         status: 0,
         code: "SHOPIFY_NETWORK_ERROR",
         message: err instanceof Error ? err.message : "Network error contacting Shopify",
+        retryable: true,
+      },
+    };
+  }
+}
+
+export async function refreshShopifyAccessToken(
+  shopDomain: string,
+  refreshToken: string,
+  fetchImpl: FetchLike = fetch
+): Promise<ShopifyApiResult<ShopifyTokenResponse>> {
+  const cfg = getShopifyConfig();
+  if (!cfg.clientId || !cfg.clientSecret) {
+    return {
+      ok: false,
+      error: {
+        status: 503,
+        code: "SHOPIFY_NOT_CONFIGURED",
+        message: "SHOPIFY_CLIENT_ID and SHOPIFY_CLIENT_SECRET must be configured.",
+        retryable: false,
+      },
+    };
+  }
+
+  try {
+    const res = await fetchImpl(
+      `https://${shopDomain}/admin/oauth/access_token`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({
+          client_id: cfg.clientId,
+          client_secret: cfg.clientSecret,
+          grant_type: "refresh_token",
+          refresh_token: refreshToken,
+        }),
+        cache: "no-store",
+      }
+    );
+
+    const text = await res.text();
+    const json = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    if (!res.ok || typeof json.access_token !== "string") {
+      return {
+        ok: false,
+        error: {
+          status: res.status,
+          code: "SHOPIFY_TOKEN_REFRESH_FAILED",
+          message:
+            (typeof json.error_description === "string"
+              ? json.error_description
+              : typeof json.error === "string"
+                ? json.error
+                : null) || `Shopify token refresh failed (HTTP ${res.status})`,
+          retryable: res.status >= 500 || res.status === 429,
+        },
+      };
+    }
+
+    return {
+      ok: true,
+      data: {
+        access_token: json.access_token,
+        scope: typeof json.scope === "string" ? json.scope : "",
+        expires_in:
+          typeof json.expires_in === "number" ? json.expires_in : null,
+        refresh_token:
+          typeof json.refresh_token === "string"
+            ? json.refresh_token
+            : refreshToken,
+        refresh_token_expires_in:
+          typeof json.refresh_token_expires_in === "number"
+            ? json.refresh_token_expires_in
+            : null,
+      },
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: {
+        status: 0,
+        code: "SHOPIFY_NETWORK_ERROR",
+        message: err instanceof Error ? err.message : "Network error refreshing Shopify token",
         retryable: true,
       },
     };
