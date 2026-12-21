@@ -319,7 +319,7 @@ async function callGeminiOnce(
   }
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 14_000);
+  const timeout = setTimeout(() => controller.abort(), 12_000);
   let res: Response;
   try {
     res = await fetch(
@@ -412,13 +412,12 @@ export async function extractCardWithVision(input: {
     if (provider === "gemini") {
       const apiKey = process.env.GEMINI_API_KEY!.trim();
       const primaryModel =
-        process.env.GEMINI_VISION_MODEL?.trim() || "gemini-3.5-flash";
+        process.env.GEMINI_VISION_MODEL?.trim() || "gemini-3-flash-preview";
       const fallbackModels = Array.from(
         new Set([
           primaryModel,
-          "gemini-2.5-flash",
-          "gemini-3-flash-preview",
           "gemini-3.5-flash-lite",
+          "gemini-3.1-flash-lite",
         ])
       );
       const promptParts = [EXTRACTION_PROMPT];
@@ -469,23 +468,21 @@ export async function extractCardWithVision(input: {
 
       for (const model of fallbackModels) {
         try {
-          text = await withExponentialBackoff(() => runWithModel(model), {
-            maxAttempts: 2,
-            baseDelayMs: 600,
-            shouldRetry: (err) => {
-              const status = (err as { status?: number })?.status;
-              // Never retry 400/401/403/404 — immediately fall through to the next model
-              if (status && status >= 400 && status < 500 && status !== 429) {
-                return false;
-              }
-              return true;
-            },
-          });
+          // Fail over immediately to the next healthy model on 429/404/5xx/timeout
+          // instead of burning 10-20s retrying an overloaded model bucket.
+          text = await runWithModel(model);
           break;
         } catch (err) {
           lastErr = err;
           const status = (err as { status?: number })?.status;
-          // On 429 (quota/RPM), 404, 500/503, or timeout/abort, fall through to the next Gemini model
+          console.warn(
+            JSON.stringify({
+              event: "gemini_vision_model_fallback",
+              model,
+              status: status ?? "timeout_or_network",
+              error: err instanceof Error ? err.message.slice(0, 160) : String(err),
+            })
+          );
           if (
             !status ||
             status === 429 ||

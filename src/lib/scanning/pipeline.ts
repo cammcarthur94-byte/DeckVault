@@ -283,5 +283,22 @@ export async function runHybridRecognitionPipeline(input: {
   }
 
   decision.processingTimeMs = Date.now() - startMs;
+  console.info(
+    JSON.stringify({
+      event: "scan_recognition_result",
+      status: decision.status,
+      gameSlug,
+      cardName: extraction.cardName,
+      cardNumber: extraction.cardNumber,
+      setCode,
+      raritySymbol: extraction.raritySymbol ?? null,
+      finishHint: extraction.finishHint ?? null,
+      confidence: decision.confidenceScore,
+      candidateCount: decision.candidates.length,
+      catalogProvider: decision.catalogProvider,
+      reviewReason: decision.reviewReason,
+      processingTimeMs: decision.processingTimeMs,
+    })
+  );
   return decision;
 }
