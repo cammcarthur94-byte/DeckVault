@@ -3,9 +3,12 @@
 import { useMemo, useState } from "react";
 import Link from "next/link";
 import {
+  AreaChart,
+  BarChart3,
   Boxes,
   CircleDollarSign,
   Filter,
+  LineChart,
   MapPin,
   Package,
   Percent,
@@ -42,9 +45,10 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import {
-  HorizontalBarChart,
+  InteractiveChartCard,
   RevenueTrendChart,
   formatChartMoney,
+  type TrendChartType,
 } from "@/components/analytics/charts";
 
 type RangeKey = "30" | "90" | "365" | "all" | "custom";
@@ -86,6 +90,8 @@ export function AnalyticsWorkspace({
   const [currency, setCurrency] = useState(baseCurrency.toUpperCase());
   const [marketplace, setMarketplace] = useState("all");
   const [game, setGame] = useState("all");
+  const [trendChartType, setTrendChartType] = useState<TrendChartType>("area");
+  const [trendMetric, setTrendMetric] = useState<"revenue" | "orders">("revenue");
 
   const currencies = useMemo(() => {
     const set = new Set<string>([baseCurrency.toUpperCase()]);
@@ -448,20 +454,76 @@ export function AnalyticsWorkspace({
 
       {/* Revenue trend */}
       <Card className="shadow-xs">
-        <CardHeader className="flex flex-row items-center justify-between gap-2 pb-2">
+        <CardHeader className="flex flex-wrap flex-row items-center justify-between gap-2 pb-2">
           <div>
-            <CardTitle className="text-sm font-semibold">Revenue Trend</CardTitle>
+            <CardTitle className="text-sm font-semibold">
+              {trendMetric === "orders" ? "Order Volume Trend" : "Revenue Trend"}
+            </CardTitle>
             <CardDescription className="text-xs">
-              Monthly completed revenue in {currency} ({rangeLabel}).
+              Monthly completed {trendMetric === "orders" ? "orders" : `revenue in ${currency}`} ({rangeLabel}).
             </CardDescription>
           </div>
-          <BadgeMini>
-            {report.revenueTrend.length} month{report.revenueTrend.length === 1 ? "" : "s"}
-          </BadgeMini>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div className="inline-flex items-center rounded-md border bg-muted/40 p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setTrendMetric("revenue")}
+                className={`rounded px-2 py-0.5 font-medium transition-colors ${
+                  trendMetric === "revenue"
+                    ? "bg-background text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                Revenue
+              </button>
+              <button
+                type="button"
+                onClick={() => setTrendMetric("orders")}
+                className={`rounded px-2 py-0.5 font-medium transition-colors ${
+                  trendMetric === "orders"
+                    ? "bg-background text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                Orders
+              </button>
+            </div>
+            <div className="inline-flex items-center rounded-md border bg-muted/40 p-0.5">
+              {(
+                [
+                  { type: "area", label: "Area", Icon: AreaChart },
+                  { type: "line", label: "Line", Icon: LineChart },
+                  { type: "column", label: "Columns", Icon: BarChart3 },
+                ] as const
+              ).map(({ type, label, Icon }) => (
+                <button
+                  key={type}
+                  type="button"
+                  onClick={() => setTrendChartType(type)}
+                  title={`${label} chart`}
+                  className={`rounded p-1 transition-colors ${
+                    trendChartType === type
+                      ? "bg-background text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                </button>
+              ))}
+            </div>
+            <BadgeMini>
+              {report.revenueTrend.length} month{report.revenueTrend.length === 1 ? "" : "s"}
+            </BadgeMini>
+          </div>
         </CardHeader>
         <CardContent className="pt-1">
           {report.revenueTrend.length > 0 ? (
-            <RevenueTrendChart data={report.revenueTrend} currency={currency} />
+            <RevenueTrendChart
+              data={report.revenueTrend}
+              currency={currency}
+              chartType={trendChartType}
+              metric={trendMetric}
+            />
           ) : (
             <EmptyState
               compact
@@ -478,109 +540,103 @@ export function AnalyticsWorkspace({
         </CardContent>
       </Card>
 
-      {/* Inventory breakdowns */}
+      {/* Inventory breakdowns — each defaults to a distinct, data-appropriate visual and is editable */}
       <div className="grid gap-4 md:grid-cols-2">
-        <Card className="shadow-xs">
-          <CardHeader className="pb-2">
-            <CardTitle className="text-sm font-semibold">Inventory by Game</CardTitle>
-            <CardDescription className="text-xs">
-              Estimated value and units by card game.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="pt-1">
-            {report.inventoryByGame.length > 0 ? (
-              <HorizontalBarChart
-                currency={currency}
-                data={report.inventoryByGame.map((b) => ({
-                  key: b.key,
-                  label: gameLabel(b.key.toLowerCase()) === b.key ? b.key : b.key,
-                  value: b.value,
-                  units: b.units,
-                }))}
-              />
-            ) : (
-              <InventoryEmpty hasFilters={filtersActive} onReset={resetFilters} />
-            )}
-          </CardContent>
-        </Card>
+        <InteractiveChartCard
+          storageKey="inventory-by-game"
+          defaultConfig={{
+            title: "Inventory by Game",
+            chartType: "donut",
+            metric: "value",
+            sort: "desc",
+            maxItems: 8,
+            palette: "multi",
+          }}
+          description="Share of estimated value and units by TCG. Click a slice to filter."
+          currency={currency}
+          data={report.inventoryByGame.map((b) => {
+            const slug = b.key.toLowerCase();
+            return {
+              key: slug,
+              label: gameLabel(slug),
+              value: b.value,
+              units: b.units,
+            };
+          })}
+          activeFilterKey={game !== "all" ? game : null}
+          onSelectDatum={(d) =>
+            setGame((prev) => (prev === d.key ? "all" : d.key))
+          }
+          filterHint="Click any game slice to cross-filter the dashboard."
+          emptyState={<InventoryEmpty hasFilters={filtersActive} onReset={resetFilters} />}
+        />
 
-        <Card className="shadow-xs">
-          <CardHeader className="pb-2">
-            <CardTitle className="text-sm font-semibold">Inventory by Rarity</CardTitle>
-            <CardDescription className="text-xs">
-              Stock distribution across verified rarities.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="pt-1">
-            {report.inventoryByRarity.length > 0 ? (
-              <HorizontalBarChart
-                currency={currency}
-                colorClass="bg-sky-500/80"
-                data={report.inventoryByRarity.map((b) => ({
-                  key: b.key,
-                  label: b.key,
-                  value: b.value,
-                  units: b.units,
-                }))}
-              />
-            ) : (
-              <InventoryEmpty hasFilters={filtersActive} onReset={resetFilters} />
-            )}
-          </CardContent>
-        </Card>
+        <InteractiveChartCard
+          storageKey="inventory-by-rarity"
+          defaultConfig={{
+            title: "Inventory by Rarity",
+            chartType: "column",
+            metric: "value",
+            sort: "desc",
+            maxItems: 8,
+            palette: "ocean",
+          }}
+          description="Stock distribution across verified rarities."
+          currency={currency}
+          data={report.inventoryByRarity.map((b) => ({
+            key: b.key,
+            label: b.key,
+            value: b.value,
+            units: b.units,
+          }))}
+          filterHint="Click any column or switch to Units / Donut / Treemap above."
+          emptyState={<InventoryEmpty hasFilters={filtersActive} onReset={resetFilters} />}
+        />
 
-        <Card className="shadow-xs">
-          <CardHeader className="pb-2">
-            <CardTitle className="text-sm font-semibold flex items-center gap-1.5">
-              <MapPin className="h-3.5 w-3.5 text-primary" />
-              Inventory by Location
-            </CardTitle>
-            <CardDescription className="text-xs">
-              Units and value per storage location.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="pt-1">
-            {report.inventoryByLocation.length > 0 ? (
-              <HorizontalBarChart
-                currency={currency}
-                colorClass="bg-indigo-500/80"
-                data={report.inventoryByLocation.map((b) => ({
-                  key: b.key,
-                  label: b.key,
-                  value: b.value,
-                  units: b.units,
-                }))}
-              />
-            ) : (
-              <InventoryEmpty hasFilters={filtersActive} onReset={resetFilters} />
-            )}
-          </CardContent>
-        </Card>
+        <InteractiveChartCard
+          storageKey="inventory-by-location"
+          defaultConfig={{
+            title: "Inventory by Location",
+            chartType: "treemap",
+            metric: "value",
+            sort: "desc",
+            maxItems: 8,
+            palette: "violet",
+          }}
+          icon={<MapPin className="h-3.5 w-3.5 text-primary shrink-0" />}
+          description="Proportional storage value & units per location."
+          currency={currency}
+          data={report.inventoryByLocation.map((b) => ({
+            key: b.key,
+            label: b.key,
+            value: b.value,
+            units: b.units,
+          }))}
+          filterHint="Click a location tile to inspect unit average & % share."
+          emptyState={<InventoryEmpty hasFilters={filtersActive} onReset={resetFilters} />}
+        />
 
-        <Card className="shadow-xs">
-          <CardHeader className="pb-2">
-            <CardTitle className="text-sm font-semibold">Inventory by Value Tier</CardTitle>
-            <CardDescription className="text-xs">
-              Price brackets; unpriced cards are tracked separately.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="pt-1">
-            {report.inventoryByValueTier.length > 0 ? (
-              <HorizontalBarChart
-                currency={currency}
-                colorClass="bg-emerald-500/80"
-                data={report.inventoryByValueTier.map((b) => ({
-                  key: b.key,
-                  label: b.key,
-                  value: b.value,
-                  units: b.units,
-                }))}
-              />
-            ) : (
-              <InventoryEmpty hasFilters={filtersActive} onReset={resetFilters} />
-            )}
-          </CardContent>
-        </Card>
+        <InteractiveChartCard
+          storageKey="inventory-by-value-tier"
+          defaultConfig={{
+            title: "Inventory by Value Tier",
+            chartType: "bar",
+            metric: "value",
+            sort: "desc",
+            maxItems: 8,
+            palette: "emerald",
+          }}
+          description="Price brackets; unpriced cards are tracked separately."
+          currency={currency}
+          data={report.inventoryByValueTier.map((b) => ({
+            key: b.key,
+            label: b.key,
+            value: b.value,
+            units: b.units,
+          }))}
+          filterHint="Toggle Value vs Units or switch chart style via the toolbar."
+          emptyState={<InventoryEmpty hasFilters={filtersActive} onReset={resetFilters} />}
+        />
       </div>
 
       {/* Recognition + Marketplace */}
