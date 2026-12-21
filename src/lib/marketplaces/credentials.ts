@@ -8,6 +8,7 @@ import {
   type FetchLike,
 } from "@/lib/marketplaces/ebay-api";
 import { refreshSquareAccessToken } from "@/lib/marketplaces/square-api";
+import { refreshWixAccessToken } from "@/lib/marketplaces/wix-api";
 
 export interface SaveCredentialsInput {
   businessId: string;
@@ -376,23 +377,26 @@ export async function getValidWhatnotAccessToken(
 }
 
 /**
- * Retrieves decrypted Wix API Key + Site ID for a connection.
+ * Retrieves decrypted Wix credentials (OAuth access token with auto-refresh,
+ * or API Key + Site ID). For OAuth connections, siteId is optional because the
+ * OAuth access token is already scoped to the installed Wix site instance.
  */
 export async function getValidWixCredentials(
   supabase: SupabaseClient,
   businessId: string,
   connectionId: string,
-  settings?: Record<string, unknown> | null
+  settings?: Record<string, unknown> | null,
+  fetchImpl?: FetchLike
 ): Promise<{
   ok: boolean;
   apiKey?: string;
-  siteId?: string;
+  siteId?: string | null;
   error?: string;
   needsReconnect?: boolean;
 }> {
   const { data: cred, error: fetchErr } = await supabase
     .from("marketplace_credentials")
-    .select("encrypted_access_token")
+    .select("*")
     .eq("connection_id", connectionId)
     .eq("business_id", businessId)
     .maybeSingle();
@@ -402,31 +406,89 @@ export async function getValidWixCredentials(
       ok: false,
       needsReconnect: true,
       error:
-        "No Wix API Key stored for this connection. Add your Wix API Key and Site ID in Marketplaces.",
+        "No Wix credentials stored for this connection. Reconnect your Wix store in Marketplaces.",
     };
   }
 
+  const isOAuth =
+    settings?.authMode === "oauth" || cred.token_type === "WixOAuth";
   const siteId =
     typeof settings?.wixSiteId === "string" && settings.wixSiteId.trim()
       ? settings.wixSiteId.trim()
       : null;
-  if (!siteId) {
+
+  if (!isOAuth && !siteId) {
     return {
       ok: false,
       needsReconnect: true,
-      error: "Wix Site ID is missing. Reconnect your Wix store with your Site ID.",
+      error:
+        "Wix Site ID is missing. Reconnect your Wix store with your Site ID or via Wix OAuth.",
     };
   }
 
+  let accessToken: string;
   try {
-    const apiKey = decryptMarketplaceToken(cred.encrypted_access_token);
-    return { ok: true, apiKey, siteId };
+    accessToken = decryptMarketplaceToken(cred.encrypted_access_token);
   } catch {
     return {
       ok: false,
       needsReconnect: true,
       error:
-        "Stored Wix API Key could not be decrypted. Please reconnect your Wix store.",
+        "Stored Wix credentials could not be decrypted. Please reconnect your Wix store.",
     };
   }
+
+  if (!isOAuth) {
+    return { ok: true, apiKey: accessToken, siteId };
+  }
+
+  const expiresAtMs = cred.access_token_expires_at
+    ? new Date(cred.access_token_expires_at).getTime()
+    : null;
+  const isExpired =
+    expiresAtMs !== null && Date.now() >= expiresAtMs - 120 * 1000;
+
+  if (!isExpired) {
+    return { ok: true, apiKey: accessToken, siteId: null };
+  }
+
+  if (!cred.encrypted_refresh_token) {
+    return { ok: true, apiKey: accessToken, siteId: null };
+  }
+
+  let refreshToken: string;
+  try {
+    refreshToken = decryptMarketplaceToken(cred.encrypted_refresh_token);
+  } catch {
+    return {
+      ok: false,
+      needsReconnect: true,
+      error:
+        "Stored Wix refresh token could not be decrypted. Please reconnect your Wix store.",
+    };
+  }
+
+  const refreshed = await refreshWixAccessToken(refreshToken, fetchImpl);
+  if (!refreshed.ok || !refreshed.data?.access_token) {
+    const authErr = `Failed to refresh Wix OAuth token: ${refreshed.error?.message || "Unknown error"}`;
+    await supabase
+      .from("marketplace_connections")
+      .update({ status: "error", auth_error: authErr, last_error: authErr })
+      .eq("id", connectionId)
+      .eq("business_id", businessId);
+    return { ok: false, needsReconnect: true, error: authErr };
+  }
+
+  await saveEncryptedCredentials(supabase, {
+    businessId,
+    connectionId,
+    provider: "wix",
+    accessToken: refreshed.data.access_token,
+    refreshToken: refreshed.data.refresh_token ?? refreshToken,
+    tokenType: "WixOAuth",
+    scopes: cred.scopes ?? [],
+    accessTokenExpiresInSec: refreshed.data.expires_in ?? 600,
+  });
+
+  return { ok: true, apiKey: refreshed.data.access_token, siteId: null };
 }

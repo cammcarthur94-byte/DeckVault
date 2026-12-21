@@ -184,7 +184,7 @@ export const MARKETPLACE_REGISTRY: readonly MarketplaceDefinition[] = [
     name: "Wix",
     phase: 10,
     apiNotes:
-      "Wix Stores REST API via API Key + Site ID for product publishing, media, inventory sync, and orders, plus Catalog CSV export.",
+      "Wix OAuth 2.0 & Stores REST API for product publishing, media, inventory sync, and orders, plus Catalog CSV export.",
     dashboardUrl: "https://manage.wix.com/dashboard",
     exportNotes: "Wix Catalog CSV with handleId, fieldType, name, SKU, price, and inventory.",
     defaultRegion: "US",
@@ -195,7 +195,7 @@ export const MARKETPLACE_REGISTRY: readonly MarketplaceDefinition[] = [
       { code: "AU", marketplaceId: "WIX_AU", currency: "AUD", label: "Wix Stores Australia (AUD)" },
     ],
     capabilities: {
-      authentication: "api_key",
+      authentication: "oauth",
       catalogMatching: true,
       productListing: true,
       inventorySynchronization: true,

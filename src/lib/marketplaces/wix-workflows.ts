@@ -28,7 +28,7 @@ export async function refreshWixConnectionHealth(
     params.connection.id,
     params.connection.settings
   );
-  if (!creds.ok || !creds.apiKey || !creds.siteId) {
+  if (!creds.ok || !creds.apiKey) {
     return { ok: false, error: creds.error || "Wix credentials unavailable." };
   }
 
@@ -90,7 +90,7 @@ export async function publishInventoryItemsToWix(
     params.connection.id,
     params.connection.settings
   );
-  if (!creds.ok || !creds.apiKey || !creds.siteId) {
+  if (!creds.ok || !creds.apiKey) {
     return {
       publishedCount: 0,
       failedCount: params.items.length,
@@ -265,7 +265,7 @@ export async function syncWixOrdersToDb(
     params.connection.id,
     params.connection.settings
   );
-  if (!creds.ok || !creds.apiKey || !creds.siteId) {
+  if (!creds.ok || !creds.apiKey) {
     return {
       ok: false,
       imported: 0,

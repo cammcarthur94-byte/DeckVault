@@ -7,6 +7,7 @@ import { MARKETPLACE_REGISTRY } from "@/lib/marketplaces/registry";
 import { getEbayConfig } from "@/lib/marketplaces/ebay";
 import { getShopifyConfig } from "@/lib/marketplaces/shopify";
 import { getSquareConfig } from "@/lib/marketplaces/square";
+import { getWixConfig } from "@/lib/marketplaces/wix";
 import type { MarketplaceConnectionRecord } from "@/lib/marketplaces/types";
 import { MarketplacesWorkspace } from "@/components/marketplaces/marketplaces-workspace";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -43,6 +44,7 @@ async function MarketplacesContent() {
   const ebay = getEbayConfig();
   const shopify = getShopifyConfig();
   const square = getSquareConfig();
+  const wix = getWixConfig();
 
   return (
     <MarketplacesWorkspace
@@ -56,6 +58,8 @@ async function MarketplacesContent() {
       squareOAuthReady={square.isConfigured}
       squareEnvironment={square.environment}
       squareRedirectUri={square.redirectUri}
+      wixOAuthReady={wix.isConfigured}
+      wixRedirectUri={wix.redirectUri}
       businessName={tenant.activeBusiness.name}
     />
   );

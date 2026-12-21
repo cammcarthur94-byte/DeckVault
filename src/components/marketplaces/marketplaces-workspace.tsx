@@ -84,6 +84,8 @@ interface MarketplacesWorkspaceProps {
   squareOAuthReady: boolean;
   squareEnvironment: "sandbox" | "production";
   squareRedirectUri: string;
+  wixOAuthReady: boolean;
+  wixRedirectUri: string;
   businessName: string;
 }
 
@@ -94,11 +96,9 @@ const DIRECT_OAUTH_PROVIDERS: MarketplaceProvider[] = [
   "ebay",
   "shopify",
   "square",
-];
-const STORE_PLATFORM_PROVIDERS: MarketplaceProvider[] = [
   "wix",
-  "woocommerce",
 ];
+const STORE_PLATFORM_PROVIDERS: MarketplaceProvider[] = ["woocommerce"];
 
 const AUTH_LABELS: Record<string, string> = {
   oauth: "OAuth 2.0",
@@ -129,7 +129,8 @@ function getReconnectHref(
   conn: MarketplaceConnectionRecord,
   ebayOAuthReady: boolean,
   shopifyOAuthReady: boolean,
-  squareOAuthReady: boolean
+  squareOAuthReady: boolean,
+  wixOAuthReady: boolean
 ): string | null {
   if (conn.provider === "ebay" && ebayOAuthReady) {
     return `/api/marketplaces/ebay/oauth/start?region=${conn.region}&connectionId=${conn.id}`;
@@ -139,6 +140,9 @@ function getReconnectHref(
   }
   if (conn.provider === "square" && squareOAuthReady) {
     return `/api/marketplaces/square/oauth/start?region=${conn.region || "US"}&connectionId=${conn.id}`;
+  }
+  if (conn.provider === "wix" && wixOAuthReady) {
+    return `/api/marketplaces/wix/oauth/start?connectionId=${conn.id}`;
   }
   return null;
 }
@@ -515,6 +519,8 @@ export function MarketplacesWorkspace({
   squareOAuthReady,
   squareEnvironment,
   squareRedirectUri,
+  wixOAuthReady,
+  wixRedirectUri,
   businessName,
 }: MarketplacesWorkspaceProps) {
   const [connections, setConnections] =
@@ -603,12 +609,21 @@ export function MarketplacesWorkspace({
           "Square account connected, OAuth tokens encrypted, and locations synced."
         );
         if (connId) setManagingConnectionId(connId);
+      } else if (connected === "wix") {
+        await refreshConnections();
+        if (cancelled) return;
+        setInfo(
+          "Wix store connected via OAuth 2.0 and tokens encrypted."
+        );
+        if (connId) setManagingConnectionId(connId);
       } else if (oauthErr) {
         const providerLabel = oauthErr.startsWith("shopify")
           ? "Shopify"
           : oauthErr.startsWith("square")
             ? "Square"
-            : "eBay";
+            : oauthErr.startsWith("wix")
+              ? "Wix"
+              : "eBay";
         setError(
           detail
             ? `${providerLabel} OAuth error (${oauthErr}): ${detail}`
@@ -1034,7 +1049,8 @@ export function MarketplacesWorkspace({
                   conn,
                   ebayOAuthReady,
                   shopifyOAuthReady,
-                  squareOAuthReady
+                  squareOAuthReady,
+                  wixOAuthReady
                 )}
                 onManage={() => setManagingConnectionId(conn.id)}
                 onRefresh={() => handleRefreshConnection(conn)}
@@ -1717,125 +1733,179 @@ export function MarketplacesWorkspace({
             </Alert>
           )}
 
-          <form
-            id="connect-wix-form"
-            className="space-y-3 py-1"
-            onSubmit={async (e) => {
-              e.preventDefault();
-              if (!wixApiKeyInput.trim() || !wixSiteIdInput.trim()) return;
-              setWixConnecting(true);
-              setWixModalError(null);
-              setError(null);
-              setInfo(null);
-              try {
-                const res = await fetch("/api/marketplaces/wix/connect", {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({
-                    apiKey: wixApiKeyInput.trim(),
-                    siteId: wixSiteIdInput.trim(),
-                    storeLabel: wixLabelInput.trim() || undefined,
-                    currency: wixCurrencyInput.trim().toUpperCase() || "USD",
-                  }),
-                });
-                const json = await res.json().catch(() => ({}));
-                if (!res.ok) {
-                  setWixModalError(
-                    json.error || `Could not connect Wix (HTTP ${res.status}).`
-                  );
-                  return;
-                }
-                setConnectModal(null);
-                setWixApiKeyInput("");
-                setWixSiteIdInput("");
-                setWixLabelInput("");
-                setWixModalError(null);
-                setInfo(
-                  `Connected ${json.storeLabel || "Wix Store"} (${json.totalProducts ?? 0} product(s) found).`
-                );
-                await refreshConnections();
-                if (json.connectionId) {
-                  setManagingConnectionId(json.connectionId);
-                }
-              } catch {
-                setWixModalError("Network error while connecting Wix.");
-              } finally {
-                setWixConnecting(false);
-              }
-            }}
-          >
-            <div className="grid gap-2.5 sm:grid-cols-3">
-              <div className="space-y-1 sm:col-span-2">
-                <Label htmlFor="wix-modal-label" className="text-xs">
-                  Store Name (optional)
-                </Label>
-                <Input
-                  id="wix-modal-label"
-                  value={wixLabelInput}
-                  onChange={(e) => setWixLabelInput(e.target.value)}
-                  placeholder="e.g. Lighthouse TCG Wix"
-                  className="h-9 text-xs"
-                />
+          <div className="space-y-3 py-1">
+            {/* Primary: Wix OAuth 2.0 (1-click install for all DeckLedger users) */}
+            {!wixOAuthReady ? (
+              <Alert>
+                <AlertTriangle className="h-4 w-4" />
+                <AlertTitle className="text-xs">
+                  Wix OAuth credentials needed
+                </AlertTitle>
+                <AlertDescription className="text-[11px]">
+                  Set <code className="font-mono">WIX_APP_ID</code> and{" "}
+                  <code className="font-mono">WIX_APP_SECRET</code> in your
+                  environment variables.
+                </AlertDescription>
+              </Alert>
+            ) : (
+              <div className="space-y-2.5 rounded-lg border bg-muted/20 p-3.5">
+                <p className="text-xs text-muted-foreground">
+                  Sign in with your Wix account and choose your site to
+                  authorize DeckLedger to publish products, sync stock, and
+                  import orders.
+                </p>
+                <Button
+                  type="button"
+                  size="sm"
+                  className="w-full"
+                  onClick={() => {
+                    window.location.assign(
+                      "/api/marketplaces/wix/oauth/start"
+                    );
+                  }}
+                >
+                  <ExternalLink className="mr-1.5 h-3.5 w-3.5" />
+                  Continue to Wix
+                </Button>
               </div>
-              <div className="space-y-1">
-                <Label htmlFor="wix-modal-currency" className="text-xs">
-                  Currency
-                </Label>
-                <Input
-                  id="wix-modal-currency"
-                  maxLength={3}
-                  value={wixCurrencyInput}
-                  onChange={(e) =>
-                    setWixCurrencyInput(e.target.value.toUpperCase())
+            )}
+
+            {/* Secondary: API Key + Site ID fallback */}
+            <details className="rounded-lg border p-3 text-xs">
+              <summary className="cursor-pointer select-none font-medium text-muted-foreground hover:text-foreground">
+                Advanced: Connect with Wix API Key + Site ID
+              </summary>
+              <form
+                id="connect-wix-form"
+                className="mt-2.5 space-y-2.5"
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (!wixApiKeyInput.trim() || !wixSiteIdInput.trim()) return;
+                  setWixConnecting(true);
+                  setWixModalError(null);
+                  setError(null);
+                  setInfo(null);
+                  try {
+                    const res = await fetch("/api/marketplaces/wix/connect", {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({
+                        apiKey: wixApiKeyInput.trim(),
+                        siteId: wixSiteIdInput.trim(),
+                        storeLabel: wixLabelInput.trim() || undefined,
+                        currency: wixCurrencyInput.trim().toUpperCase() || "USD",
+                      }),
+                    });
+                    const json = await res.json().catch(() => ({}));
+                    if (!res.ok) {
+                      setWixModalError(
+                        json.error ||
+                          `Could not connect Wix (HTTP ${res.status}).`
+                      );
+                      return;
+                    }
+                    setConnectModal(null);
+                    setWixApiKeyInput("");
+                    setWixSiteIdInput("");
+                    setWixLabelInput("");
+                    setWixModalError(null);
+                    setInfo(
+                      `Connected ${json.storeLabel || "Wix Store"} (${json.totalProducts ?? 0} product(s) found).`
+                    );
+                    await refreshConnections();
+                    if (json.connectionId) {
+                      setManagingConnectionId(json.connectionId);
+                    }
+                  } catch {
+                    setWixModalError("Network error while connecting Wix.");
+                  } finally {
+                    setWixConnecting(false);
                   }
-                  placeholder="CAD"
-                  className="h-9 font-mono text-xs uppercase"
-                />
-              </div>
-            </div>
+                }}
+              >
+                <div className="grid gap-2 sm:grid-cols-3">
+                  <div className="space-y-1 sm:col-span-2">
+                    <Label htmlFor="wix-modal-label" className="text-xs">
+                      Store Name (optional)
+                    </Label>
+                    <Input
+                      id="wix-modal-label"
+                      value={wixLabelInput}
+                      onChange={(e) => setWixLabelInput(e.target.value)}
+                      placeholder="e.g. Lighthouse TCG Wix"
+                      className="h-8 text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="wix-modal-currency" className="text-xs">
+                      Currency
+                    </Label>
+                    <Input
+                      id="wix-modal-currency"
+                      maxLength={3}
+                      value={wixCurrencyInput}
+                      onChange={(e) =>
+                        setWixCurrencyInput(e.target.value.toUpperCase())
+                      }
+                      placeholder="CAD"
+                      className="h-8 font-mono text-xs uppercase"
+                    />
+                  </div>
+                </div>
 
-            <div className="space-y-1">
-              <Label htmlFor="wix-modal-site-id" className="text-xs">
-                Wix Site ID
-              </Label>
-              <Input
-                id="wix-modal-site-id"
-                value={wixSiteIdInput}
-                onChange={(e) => setWixSiteIdInput(e.target.value)}
-                placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
-                className="h-9 font-mono text-xs"
-                autoFocus
-              />
-              <p className="text-[11px] text-muted-foreground">
-                Found in your Wix dashboard URL:{" "}
-                <code className="font-mono">
-                  manage.wix.com/dashboard/&lt;SITE_ID&gt;
-                </code>
-              </p>
-            </div>
+                <div className="space-y-1">
+                  <Label htmlFor="wix-modal-site-id" className="text-xs">
+                    Wix Site ID
+                  </Label>
+                  <Input
+                    id="wix-modal-site-id"
+                    value={wixSiteIdInput}
+                    onChange={(e) => setWixSiteIdInput(e.target.value)}
+                    placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+                    className="h-8 font-mono text-xs"
+                  />
+                </div>
 
-            <div className="space-y-1">
-              <Label htmlFor="wix-modal-api-key" className="text-xs">
-                Wix API Key
-              </Label>
-              <Input
-                id="wix-modal-api-key"
-                type="password"
-                value={wixApiKeyInput}
-                onChange={(e) => setWixApiKeyInput(e.target.value)}
-                placeholder="IST.eyJ..."
-                className="h-9 font-mono text-xs"
-              />
-              <p className="text-[11px] text-muted-foreground">
-                Generate in{" "}
-                <strong className="text-foreground">
-                  Wix Account Settings → API Keys
-                </strong>{" "}
-                with <strong>Wix Stores</strong> &amp;{" "}
-                <strong>Wix eCommerce</strong> permissions.
-              </p>
-            </div>
-          </form>
+                <div className="space-y-1">
+                  <Label htmlFor="wix-modal-api-key" className="text-xs">
+                    Wix API Key
+                  </Label>
+                  <Input
+                    id="wix-modal-api-key"
+                    type="password"
+                    value={wixApiKeyInput}
+                    onChange={(e) => setWixApiKeyInput(e.target.value)}
+                    placeholder="IST.eyJ..."
+                    className="h-8 font-mono text-xs"
+                  />
+                </div>
+
+                <Button
+                  type="submit"
+                  size="sm"
+                  variant="outline"
+                  className="w-full"
+                  disabled={
+                    wixConnecting ||
+                    !wixApiKeyInput.trim() ||
+                    !wixSiteIdInput.trim()
+                  }
+                >
+                  {wixConnecting && (
+                    <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                  )}
+                  Verify &amp; Connect with API Key
+                </Button>
+
+                <p className="text-[11px] text-muted-foreground">
+                  OAuth Redirect URI:{" "}
+                  <code className="break-all font-mono text-[10px]">
+                    {wixRedirectUri}
+                  </code>
+                </p>
+              </form>
+            </details>
+          </div>
 
           <DialogFooter>
             <Button
@@ -1850,22 +1920,7 @@ export function MarketplacesWorkspace({
                 setWixModalError(null);
               }}
             >
-              Cancel
-            </Button>
-            <Button
-              type="submit"
-              form="connect-wix-form"
-              size="sm"
-              disabled={
-                wixConnecting ||
-                !wixApiKeyInput.trim() ||
-                !wixSiteIdInput.trim()
-              }
-            >
-              {wixConnecting && (
-                <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-              )}
-              Verify &amp; Connect
+              Close
             </Button>
           </DialogFooter>
         </DialogContent>

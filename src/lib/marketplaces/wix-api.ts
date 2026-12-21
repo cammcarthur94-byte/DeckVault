@@ -1,6 +1,27 @@
 import { withExponentialBackoff } from "@/lib/reliability/retry";
-import { WIX_API_BASE_URL } from "@/lib/marketplaces/wix";
+import { WIX_API_BASE_URL, getWixConfig } from "@/lib/marketplaces/wix";
 import type { FetchLike } from "@/lib/marketplaces/ebay-api";
+
+export interface WixTokenResponse {
+  access_token: string;
+  refresh_token?: string;
+  token_type?: string;
+  expires_in?: number;
+}
+
+export interface WixAppInstanceInfo {
+  instance?: {
+    instanceId?: string;
+    appName?: string;
+  };
+  site?: {
+    siteId?: string;
+    siteDisplayName?: string;
+    url?: string;
+    locale?: string;
+    paymentCurrency?: string;
+  };
+}
 
 export interface WixApiError {
   status: number;
@@ -75,8 +96,8 @@ export async function wixApiRequest<T>(
   path: string,
   options: {
     method?: "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
-    apiKey: string;
-    siteId: string;
+    apiKey?: string;
+    siteId?: string | null;
     body?: unknown;
     fetchImpl?: FetchLike;
   }
@@ -90,10 +111,14 @@ export async function wixApiRequest<T>(
     return await withExponentialBackoff(
       async () => {
         const headers: Record<string, string> = {
-          Authorization: options.apiKey,
-          "wix-site-id": options.siteId,
           Accept: "application/json",
         };
+        if (options.apiKey) {
+          headers.Authorization = options.apiKey;
+        }
+        if (options.siteId) {
+          headers["wix-site-id"] = options.siteId;
+        }
         if (options.body !== undefined) {
           headers["Content-Type"] = "application/json";
         }
@@ -148,9 +173,76 @@ export async function wixApiRequest<T>(
   }
 }
 
+export async function exchangeWixAuthorizationCode(
+  code: string,
+  fetchImpl?: FetchLike
+): Promise<WixApiResult<WixTokenResponse>> {
+  const cfg = getWixConfig();
+  if (!cfg.isConfigured || !cfg.appId || !cfg.appSecret) {
+    return {
+      ok: false,
+      status: 503,
+      error: {
+        status: 503,
+        message: "Wix OAuth credentials are not configured (WIX_APP_ID, WIX_APP_SECRET).",
+      },
+    };
+  }
+
+  return wixApiRequest<WixTokenResponse>("/oauth/access", {
+    method: "POST",
+    body: {
+      grant_type: "authorization_code",
+      client_id: cfg.appId,
+      client_secret: cfg.appSecret,
+      code,
+    },
+    fetchImpl,
+  });
+}
+
+export async function refreshWixAccessToken(
+  refreshToken: string,
+  fetchImpl?: FetchLike
+): Promise<WixApiResult<WixTokenResponse>> {
+  const cfg = getWixConfig();
+  if (!cfg.isConfigured || !cfg.appId || !cfg.appSecret) {
+    return {
+      ok: false,
+      status: 503,
+      error: {
+        status: 503,
+        message: "Wix OAuth credentials are not configured.",
+      },
+    };
+  }
+
+  return wixApiRequest<WixTokenResponse>("/oauth/access", {
+    method: "POST",
+    body: {
+      grant_type: "refresh_token",
+      client_id: cfg.appId,
+      client_secret: cfg.appSecret,
+      refresh_token: refreshToken,
+    },
+    fetchImpl,
+  });
+}
+
+export async function fetchWixAppInstance(
+  accessToken: string,
+  fetchImpl?: FetchLike
+): Promise<WixApiResult<WixAppInstanceInfo>> {
+  return wixApiRequest<WixAppInstanceInfo>("/apps/v1/instance", {
+    method: "GET",
+    apiKey: accessToken,
+    fetchImpl,
+  });
+}
+
 export async function verifyWixCredentials(
   apiKey: string,
-  siteId: string,
+  siteId?: string | null,
   fetchImpl?: FetchLike
 ): Promise<WixApiResult<{ totalProducts: number }>> {
   const res = await wixApiRequest<{
@@ -181,7 +273,7 @@ export async function verifyWixCredentials(
 
 export async function createOrUpdateWixProduct(params: {
   apiKey: string;
-  siteId: string;
+  siteId?: string | null;
   existingProductId?: string | null;
   name: string;
   description: string;
@@ -247,7 +339,7 @@ export async function createOrUpdateWixProduct(params: {
 
 export async function addWixProductMedia(params: {
   apiKey: string;
-  siteId: string;
+  siteId?: string | null;
   productId: string;
   imageUrl: string;
   fetchImpl?: FetchLike;
@@ -268,7 +360,7 @@ export async function addWixProductMedia(params: {
 
 export async function updateWixInventory(params: {
   apiKey: string;
-  siteId: string;
+  siteId?: string | null;
   productId: string;
   quantity: number;
   fetchImpl?: FetchLike;
@@ -299,7 +391,7 @@ export async function updateWixInventory(params: {
 
 export async function searchWixOrders(params: {
   apiKey: string;
-  siteId: string;
+  siteId?: string | null;
   limit?: number;
   fetchImpl?: FetchLike;
 }): Promise<WixApiResult<WixOrderRecord[]>> {

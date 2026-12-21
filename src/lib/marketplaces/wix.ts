@@ -4,6 +4,31 @@ import {
 } from "@/lib/marketplaces/listing-templates";
 
 export const WIX_API_BASE_URL = "https://www.wixapis.com";
+export const WIX_INSTALLER_URL = "https://www.wix.com/installer/install";
+
+export interface WixConfig {
+  appId: string | null;
+  appSecret: string | null;
+  appUrl: string;
+  redirectUri: string;
+  isConfigured: boolean;
+}
+
+export function getWixConfig(): WixConfig {
+  const appId = process.env.WIX_APP_ID?.trim() || null;
+  const appSecret = process.env.WIX_APP_SECRET?.trim() || null;
+  const appUrl = (
+    process.env.NEXT_PUBLIC_APP_URL?.trim() || "http://localhost:3000"
+  ).replace(/\/+$/, "");
+
+  return {
+    appId,
+    appSecret,
+    appUrl,
+    redirectUri: `${appUrl}/api/marketplaces/wix/oauth/callback`,
+    isConfigured: Boolean(appId && appSecret),
+  };
+}
 
 export interface DeckLedgerCardForWix {
   id: string;
