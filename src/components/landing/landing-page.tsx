@@ -4,6 +4,7 @@ import { SUPPORTED_GAMES } from "@/lib/config/games";
 import { LandingNavbar } from "@/components/landing/landing-navbar";
 import { VaultSpecShowcase } from "@/components/landing/vault-spec-showcase";
 import { MarketplacesSection } from "@/components/landing/marketplaces-section";
+import { GameIcon } from "@/components/landing/game-icon";
 
 interface LandingPageProps {
   isAuthenticated: boolean;
@@ -202,23 +203,29 @@ export function LandingPage({ isAuthenticated }: LandingPageProps) {
               </p>
             </div>
 
-            <div className="mt-14 grid grid-cols-2 gap-px overflow-hidden rounded-2xl border border-white/[0.08] bg-white/[0.08] sm:grid-cols-3 lg:grid-cols-4">
+            <div className="mt-14 grid grid-cols-1 gap-px overflow-hidden rounded-2xl border border-white/[0.08] bg-white/[0.08] sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
               {SUPPORTED_GAMES.map((game) => (
                 <div
                   key={game.slug}
-                  className="bg-[#050608] px-5 py-5 transition-colors hover:bg-[#0B0D13]"
+                  className="group flex items-center gap-3.5 bg-[#050608] px-5 py-5 transition-colors hover:bg-[#0B0D13]"
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-sm font-medium text-white">
-                      {game.name}
-                    </span>
-                    <span className="font-mono text-[10px] uppercase tracking-widest text-zinc-600">
-                      {game.category}
-                    </span>
+                  <GameIcon
+                    slug={game.slug}
+                    className="transition-transform duration-300 group-hover:scale-105"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-sm font-medium text-white">
+                        {game.name}
+                      </span>
+                      <span className="shrink-0 font-mono text-[10px] uppercase tracking-widest text-zinc-600">
+                        {game.category}
+                      </span>
+                    </div>
+                    <p className="mt-1 truncate font-mono text-[11px] text-zinc-500">
+                      {game.catalogProviderHint}
+                    </p>
                   </div>
-                  <p className="mt-2 truncate font-mono text-[11px] text-zinc-500">
-                    {game.catalogProviderHint}
-                  </p>
                 </div>
               ))}
             </div>

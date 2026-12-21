@@ -14,6 +14,14 @@ const FILTER_OPTIONS: readonly { id: ChannelFilter; label: string }[] = [
   { id: "csv", label: "CSV Export" },
 ];
 
+const MARQUEE_ROW_TOP = [...MARKETPLACE_REGISTRY, ...MARKETPLACE_REGISTRY];
+const MARQUEE_ROW_BOTTOM = [
+  ...MARKETPLACE_REGISTRY.slice(4),
+  ...MARKETPLACE_REGISTRY.slice(0, 4),
+  ...MARKETPLACE_REGISTRY.slice(4),
+  ...MARKETPLACE_REGISTRY.slice(0, 4),
+];
+
 export function MarketplacesSection() {
   const [filter, setFilter] = useState<ChannelFilter>("all");
 
@@ -44,23 +52,99 @@ export function MarketplacesSection() {
             every channel.
           </p>
         </div>
+      </div>
 
-        {/* Real Marketplaces Workspace Screenshot */}
-        <div className="relative mx-auto mt-14 max-w-6xl">
-          <div className="overflow-hidden rounded-2xl border border-white/[0.14] bg-[#0B0D12] p-1.5 shadow-[0_32px_90px_-20px_rgba(0,0,0,0.9)] sm:rounded-[24px] sm:p-2">
-            <div className="overflow-hidden rounded-xl border border-white/[0.08] sm:rounded-[18px]">
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img
-                src="/landing/app-marketplaces.png"
-                alt="DeckLedger Marketplaces directory showing OAuth 2.0 and CSV integrations for eBay, Shopify, Square, Wix, WooCommerce, and TCGplayer"
-                className="block w-full h-auto"
-              />
-            </div>
-          </div>
+      {/* Dual-Row Opposing Marketplace Favicon Marquee */}
+      <div
+        aria-label="Supported marketplaces marquee"
+        className="group relative mx-auto mt-14 max-w-[1440px] space-y-4 overflow-hidden py-4"
+      >
+        {/* Left & Right Seamless Black Vignette Masks */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-y-0 left-0 z-10 w-24 bg-gradient-to-r from-black via-black/85 to-transparent sm:w-44"
+        />
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-y-0 right-0 z-10 w-24 bg-gradient-to-l from-black via-black/85 to-transparent sm:w-44"
+        />
+
+        {/* Top Track — Scrolls Left */}
+        <div className="flex w-max gap-4 animate-marquee-left group-hover:[animation-play-state:paused]">
+          {MARQUEE_ROW_TOP.map((channel, index) => {
+            const isLive = channel.capabilities.productListing;
+            return (
+              <div
+                key={`top-${channel.provider}-${index}`}
+                className="flex items-center gap-4 rounded-2xl border border-white/[0.1] bg-white/[0.03] px-5 py-3.5 backdrop-blur-md transition-all duration-300 hover:border-white/[0.22] hover:bg-white/[0.06]"
+              >
+                <MarketplaceIcon
+                  provider={channel.provider}
+                  size="lg"
+                  className="h-12 w-12 rounded-xl shadow-md ring-1 ring-white/15"
+                />
+                <div className="pr-2">
+                  <p className="text-sm font-semibold tracking-tight text-white">
+                    {channel.name}
+                  </p>
+                  <p className="mt-0.5 flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-zinc-400">
+                    <span
+                      className={cn(
+                        "h-1.5 w-1.5 rounded-full",
+                        isLive ? "bg-emerald-400" : "bg-sky-400"
+                      )}
+                    />
+                    {channel.capabilities.authentication === "oauth"
+                      ? "OAuth 2.0 Sync"
+                      : channel.capabilities.authentication === "api_key"
+                        ? "Seller API"
+                        : "Seller CSV"}
+                  </p>
+                </div>
+              </div>
+            );
+          })}
         </div>
 
+        {/* Bottom Track — Scrolls Right */}
+        <div className="flex w-max gap-4 animate-marquee-right group-hover:[animation-play-state:paused]">
+          {MARQUEE_ROW_BOTTOM.map((channel, index) => {
+            const isLive = channel.capabilities.productListing;
+            return (
+              <div
+                key={`bottom-${channel.provider}-${index}`}
+                className="flex items-center gap-4 rounded-2xl border border-white/[0.08] bg-[#07090E] px-5 py-3.5 transition-all duration-300 hover:border-white/[0.2] hover:bg-white/[0.05]"
+              >
+                <MarketplaceIcon
+                  provider={channel.provider}
+                  size="lg"
+                  className="h-12 w-12 rounded-xl shadow-md ring-1 ring-white/15"
+                />
+                <div className="pr-2">
+                  <p className="text-sm font-semibold tracking-tight text-white">
+                    {channel.name}
+                  </p>
+                  <p className="mt-0.5 flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-zinc-400">
+                    <span
+                      className={cn(
+                        "h-1.5 w-1.5 rounded-full",
+                        isLive ? "bg-emerald-400" : "bg-sky-400"
+                      )}
+                    />
+                    {channel.supportedRegions.length > 1
+                      ? `${channel.supportedRegions.length} Regions`
+                      : "US Channel"}
+                  </p>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="mx-auto max-w-7xl px-5 sm:px-8">
         {/* Minimal Filter Bar */}
-        <div className="mt-14 flex justify-center">
+        <div className="mt-12 flex justify-center">
           <div
             role="tablist"
             aria-label="Filter marketplace connections"
