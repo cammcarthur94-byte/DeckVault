@@ -7,6 +7,7 @@ import {
   refreshEbayAccessToken,
   type FetchLike,
 } from "@/lib/marketplaces/ebay-api";
+import { refreshSquareAccessToken } from "@/lib/marketplaces/square-api";
 
 export interface SaveCredentialsInput {
   businessId: string;
@@ -198,6 +199,131 @@ export async function getValidEbayAccessToken(
     scopes: cred.scopes ?? [],
     accessTokenExpiresInSec: refreshed.data.expires_in,
     refreshTokenExpiresInSec: refreshed.data.refresh_token_expires_in,
+  });
+
+  return {
+    ok: true,
+    accessToken: refreshed.data.access_token,
+    refreshed: true,
+  };
+}
+
+/**
+ * Retrieves a valid decrypted Square access token for a connection.
+ * Automatically refreshes using the encrypted refresh token when within 5 minutes of expiry.
+ */
+export async function getValidSquareAccessToken(
+  supabase: SupabaseClient,
+  businessId: string,
+  connectionId: string,
+  fetchImpl?: FetchLike
+): Promise<{
+  ok: boolean;
+  accessToken?: string;
+  refreshed?: boolean;
+  error?: string;
+  needsReconnect?: boolean;
+}> {
+  const { data: cred, error: fetchErr } = await supabase
+    .from("marketplace_credentials")
+    .select("*")
+    .eq("connection_id", connectionId)
+    .eq("business_id", businessId)
+    .maybeSingle();
+
+  if (fetchErr || !cred) {
+    return {
+      ok: false,
+      needsReconnect: true,
+      error:
+        "No Square OAuth credentials stored for this connection. Click Reconnect to authorize with Square.",
+    };
+  }
+
+  let accessToken: string;
+  try {
+    accessToken = decryptMarketplaceToken(cred.encrypted_access_token);
+  } catch {
+    return {
+      ok: false,
+      needsReconnect: true,
+      error:
+        "Stored Square credentials could not be decrypted. Please reconnect your Square account.",
+    };
+  }
+
+  const expiresAtMs = cred.access_token_expires_at
+    ? new Date(cred.access_token_expires_at).getTime()
+    : null;
+  const bufferMs = 300 * 1000;
+  const isExpired = expiresAtMs !== null && Date.now() >= expiresAtMs - bufferMs;
+
+  if (!isExpired) {
+    return { ok: true, accessToken, refreshed: false };
+  }
+
+  if (!cred.encrypted_refresh_token) {
+    const authErr =
+      "Square access token expired and no refresh token is available. Reconnect your Square account.";
+    await supabase
+      .from("marketplace_connections")
+      .update({ status: "error", auth_error: authErr, last_error: authErr })
+      .eq("id", connectionId)
+      .eq("business_id", businessId);
+    return { ok: false, needsReconnect: true, error: authErr };
+  }
+
+  let refreshToken: string;
+  try {
+    refreshToken = decryptMarketplaceToken(cred.encrypted_refresh_token);
+  } catch {
+    return {
+      ok: false,
+      needsReconnect: true,
+      error:
+        "Stored Square refresh token could not be decrypted. Please reconnect your Square account.",
+    };
+  }
+
+  const refreshed = await refreshSquareAccessToken(refreshToken, fetchImpl);
+  if (!refreshed.ok || !refreshed.data?.access_token) {
+    const authErr = refreshed.error?.isAuthRevoked
+      ? "Square authorization was revoked or expired. Click Reconnect to re-authorize DeckLedger."
+      : `Failed to refresh Square token: ${refreshed.error?.message || "Unknown error"}`;
+    await supabase
+      .from("marketplace_connections")
+      .update({
+        status: "error",
+        auth_error: authErr,
+        last_error: authErr,
+      })
+      .eq("id", connectionId)
+      .eq("business_id", businessId);
+    return {
+      ok: false,
+      needsReconnect: Boolean(refreshed.error?.isAuthRevoked),
+      error: authErr,
+    };
+  }
+
+  const expiresInSec = refreshed.data.expires_at
+    ? Math.max(
+        60,
+        Math.floor(
+          (new Date(refreshed.data.expires_at).getTime() - Date.now()) / 1000
+        )
+      )
+    : 30 * 24 * 3600;
+
+  await saveEncryptedCredentials(supabase, {
+    businessId,
+    connectionId,
+    provider: "square",
+    accessToken: refreshed.data.access_token,
+    refreshToken: refreshed.data.refresh_token ?? refreshToken,
+    tokenType: refreshed.data.token_type || "Bearer",
+    scopes: cred.scopes ?? [],
+    accessTokenExpiresInSec: expiresInSec,
   });
 
   return {

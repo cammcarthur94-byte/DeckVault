@@ -32,6 +32,7 @@ import {
 } from "@/lib/marketplaces/listing-limits";
 import { EbaySettingsPanel } from "@/components/marketplaces/ebay-settings-panel";
 import { ShopifySettingsPanel } from "@/components/marketplaces/shopify-settings-panel";
+import { SquareSettingsPanel } from "@/components/marketplaces/square-settings-panel";
 import { MarketplaceIcon } from "@/components/marketplaces/marketplace-icon";
 import { MarketplaceIntegrationPanel } from "@/components/marketplaces/marketplace-integration-panel";
 import {
@@ -78,15 +79,21 @@ interface MarketplacesWorkspaceProps {
   shopifyOAuthReady: boolean;
   shopifyWebhookUrl: string;
   shopifyRedirectUri: string;
+  squareOAuthReady: boolean;
+  squareEnvironment: "sandbox" | "production";
+  squareRedirectUri: string;
   businessName: string;
 }
 
 type ChannelCategoryFilter = "all" | "direct" | "storefronts" | "marketplaces";
 type ConnectionStatusFilter = "all" | "active" | "inactive";
 
-const DIRECT_OAUTH_PROVIDERS: MarketplaceProvider[] = ["ebay", "shopify"];
-const STORE_PLATFORM_PROVIDERS: MarketplaceProvider[] = [
+const DIRECT_OAUTH_PROVIDERS: MarketplaceProvider[] = [
+  "ebay",
+  "shopify",
   "square",
+];
+const STORE_PLATFORM_PROVIDERS: MarketplaceProvider[] = [
   "wix",
   "woocommerce",
 ];
@@ -119,13 +126,17 @@ function getConnectionDisplayName(
 function getReconnectHref(
   conn: MarketplaceConnectionRecord,
   ebayOAuthReady: boolean,
-  shopifyOAuthReady: boolean
+  shopifyOAuthReady: boolean,
+  squareOAuthReady: boolean
 ): string | null {
   if (conn.provider === "ebay" && ebayOAuthReady) {
     return `/api/marketplaces/ebay/oauth/start?region=${conn.region}&connectionId=${conn.id}`;
   }
   if (conn.provider === "shopify" && shopifyOAuthReady && conn.shop_domain) {
     return `/api/marketplaces/shopify/oauth/start?shop=${encodeURIComponent(conn.shop_domain)}&connectionId=${conn.id}`;
+  }
+  if (conn.provider === "square" && squareOAuthReady) {
+    return `/api/marketplaces/square/oauth/start?region=${conn.region || "US"}&connectionId=${conn.id}`;
   }
   return null;
 }
@@ -166,7 +177,9 @@ function ConnectionTileCard({
     connection.status === "disconnected" || connection.status === "error";
   const canRefresh =
     Boolean(onRefresh) &&
-    (connection.provider === "ebay" || connection.provider === "shopify") &&
+    (connection.provider === "ebay" ||
+      connection.provider === "shopify" ||
+      connection.provider === "square") &&
     connection.status === "connected";
   const csvHref = `/api/listings/export?provider=${connection.provider}`;
 
@@ -495,15 +508,21 @@ export function MarketplacesWorkspace({
   shopifyOAuthReady,
   shopifyWebhookUrl,
   shopifyRedirectUri,
+  squareOAuthReady,
+  squareEnvironment,
+  squareRedirectUri,
   businessName,
 }: MarketplacesWorkspaceProps) {
   const [connections, setConnections] =
     useState<MarketplaceConnectionRecord[]>(initialConnections);
   const [selectedEbayRegion, setSelectedEbayRegion] = useState("US");
   const [shopifyDomainInput, setShopifyDomainInput] = useState("");
-  const [connectModal, setConnectModal] = useState<"ebay" | "shopify" | null>(
-    null
-  );
+  const [squareTokenInput, setSquareTokenInput] = useState("");
+  const [squareConnectingToken, setSquareConnectingToken] = useState(false);
+  const [squareModalError, setSquareModalError] = useState<string | null>(null);
+  const [connectModal, setConnectModal] = useState<
+    "ebay" | "shopify" | "square" | null
+  >(null);
   const [managingConnectionId, setManagingConnectionId] = useState<
     string | null
   >(null);
@@ -561,10 +580,19 @@ export function MarketplacesWorkspace({
           "Shopify store connected, OAuth access token encrypted, and store locations synced."
         );
         if (connId) setManagingConnectionId(connId);
+      } else if (connected === "square") {
+        await refreshConnections();
+        if (cancelled) return;
+        setInfo(
+          "Square account connected, OAuth tokens encrypted, and locations synced."
+        );
+        if (connId) setManagingConnectionId(connId);
       } else if (oauthErr) {
         const providerLabel = oauthErr.startsWith("shopify")
           ? "Shopify"
-          : "eBay";
+          : oauthErr.startsWith("square")
+            ? "Square"
+            : "eBay";
         setError(
           detail
             ? `${providerLabel} OAuth error (${oauthErr}): ${detail}`
@@ -593,6 +621,18 @@ export function MarketplacesWorkspace({
           setError(json.error || "Shopify connection check failed.");
         } else {
           setInfo("Shopify connection verified and healthy.");
+        }
+      } else if (conn.provider === "square") {
+        const res = await fetch("/api/marketplaces/square/sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ connectionId: conn.id, syncType: "metadata" }),
+        });
+        const json = await res.json();
+        if (!res.ok || !json.ok) {
+          setError(json.error || "Square connection check failed.");
+        } else {
+          setInfo("Square connection verified and locations refreshed.");
         }
       } else {
         const res = await fetch(`/api/marketplaces/${conn.id}`, {
@@ -729,6 +769,18 @@ export function MarketplacesWorkspace({
     );
   }
 
+  if (managingConnection && managingConnection.provider === "square") {
+    return (
+      <SquareSettingsPanel
+        connection={managingConnection}
+        squareOAuthReady={squareOAuthReady}
+        squareRedirectUri={squareRedirectUri}
+        onBack={() => setManagingConnectionId(null)}
+        onConnectionChanged={refreshConnections}
+      />
+    );
+  }
+
   if (managingConnection) {
     return (
       <MarketplaceIntegrationPanel
@@ -842,6 +894,10 @@ export function MarketplacesWorkspace({
                   <MarketplaceIcon provider="shopify" size="sm" className="h-5 w-5 rounded" />
                   Connect Shopify Store
                 </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => setConnectModal("square")}>
+                  <MarketplaceIcon provider="square" size="sm" className="h-5 w-5 rounded" />
+                  Connect Square Account
+                </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
           </div>
@@ -909,7 +965,8 @@ export function MarketplacesWorkspace({
                 reconnectHref={getReconnectHref(
                   conn,
                   ebayOAuthReady,
-                  shopifyOAuthReady
+                  shopifyOAuthReady,
+                  squareOAuthReady
                 )}
                 onManage={() => setManagingConnectionId(conn.id)}
                 onRefresh={() => handleRefreshConnection(conn)}
@@ -1014,6 +1071,8 @@ export function MarketplacesWorkspace({
                     setConnectModal("ebay");
                   } else if (def.provider === "shopify") {
                     setConnectModal("shopify");
+                  } else if (def.provider === "square") {
+                    setConnectModal("square");
                   } else {
                     void handleEnableAdapter(def);
                   }
@@ -1215,6 +1274,180 @@ export function MarketplacesWorkspace({
             >
               <ExternalLink className="mr-1.5 h-3.5 w-3.5" />
               Continue to Shopify
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Connect Square Dialog */}
+      <Dialog
+        open={connectModal === "square"}
+        onOpenChange={(open) => {
+          if (!open) {
+            setConnectModal(null);
+            setSquareTokenInput("");
+            setSquareModalError(null);
+          }
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <div className="flex items-center gap-3">
+              <MarketplaceIcon provider="square" size="md" />
+              <div>
+                <DialogTitle className="flex items-center gap-2 text-base">
+                  Connect Square Account
+                  <Badge variant="outline" className="text-[10px] uppercase">
+                    {squareEnvironment}
+                  </Badge>
+                </DialogTitle>
+                <DialogDescription className="text-xs">
+                  Authorize via Square OAuth 2.0 or connect directly with your
+                  Square Access Token.
+                </DialogDescription>
+              </div>
+            </div>
+          </DialogHeader>
+
+          {squareModalError && (
+            <Alert variant="destructive">
+              <AlertTriangle className="h-4 w-4" />
+              <AlertDescription className="text-xs break-words">
+                {squareModalError}
+              </AlertDescription>
+            </Alert>
+          )}
+
+          <div className="space-y-4 py-1">
+            {/* Direct Access Token (fastest for Sandbox testing) */}
+            <form
+              id="connect-square-token-form"
+              className="space-y-2 rounded-lg border bg-muted/20 p-3"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!squareTokenInput.trim()) return;
+                setSquareConnectingToken(true);
+                setSquareModalError(null);
+                setError(null);
+                setInfo(null);
+                try {
+                  const res = await fetch(
+                    "/api/marketplaces/square/connect-token",
+                    {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({
+                        accessToken: squareTokenInput.trim(),
+                      }),
+                    }
+                  );
+                  const json = await res.json().catch(() => ({}));
+                  if (!res.ok) {
+                    setSquareModalError(
+                      json.error || `Could not connect Square token (HTTP ${res.status}).`
+                    );
+                    return;
+                  }
+                  setConnectModal(null);
+                  setSquareTokenInput("");
+                  setSquareModalError(null);
+                  setInfo(
+                    `Connected ${json.merchantName || "Square"} (${json.locationsCount ?? 0} location(s) synced).`
+                  );
+                  await refreshConnections();
+                  if (json.connectionId) {
+                    setManagingConnectionId(json.connectionId);
+                  }
+                } catch {
+                  setSquareModalError("Network error while connecting Square.");
+                } finally {
+                  setSquareConnectingToken(false);
+                }
+              }}
+            >
+              <Label htmlFor="square-token-input" className="text-xs font-medium">
+                Option 1: {squareEnvironment === "sandbox" ? "Sandbox" : "Personal"} Access Token (Recommended for testing)
+              </Label>
+              <div className="flex gap-2">
+                <Input
+                  id="square-token-input"
+                  type="password"
+                  value={squareTokenInput}
+                  onChange={(e) => setSquareTokenInput(e.target.value)}
+                  placeholder="EAAAl..."
+                  className="h-8 flex-1 font-mono text-xs"
+                />
+                <Button
+                  type="submit"
+                  size="sm"
+                  className="h-8"
+                  disabled={squareConnectingToken || !squareTokenInput.trim()}
+                >
+                  {squareConnectingToken && (
+                    <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                  )}
+                  Connect
+                </Button>
+              </div>
+              <p className="text-[11px] text-muted-foreground">
+                Copy from{" "}
+                <strong className="text-foreground">
+                  Square Developer Console → Credentials →{" "}
+                  {squareEnvironment === "sandbox" ? "Sandbox" : "Production"}{" "}
+                  Access Token
+                </strong>
+                .
+              </p>
+            </form>
+
+            {/* OAuth 2.0 Flow */}
+            <div className="space-y-2 rounded-lg border p-3">
+              <p className="text-xs font-medium">Option 2: Square OAuth 2.0</p>
+              {!squareOAuthReady ? (
+                <p className="text-[11px] text-muted-foreground">
+                  Set <code className="font-mono">SQUARE_APP_ID</code> and{" "}
+                  <code className="font-mono">SQUARE_APP_SECRET</code> to enable
+                  OAuth.
+                </p>
+              ) : (
+                <>
+                  <p className="text-[11px] text-muted-foreground">
+                    Requires an active Sandbox Test Account tab open in your
+                    browser and this Redirect URL saved in Square OAuth settings:
+                  </p>
+                  <code className="block break-all rounded border bg-muted/40 px-2 py-1.5 font-mono text-[10px] text-foreground">
+                    {squareRedirectUri}
+                  </code>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="w-full"
+                    onClick={() => {
+                      window.location.assign(
+                        "/api/marketplaces/square/oauth/start"
+                      );
+                    }}
+                  >
+                    <ExternalLink className="mr-1.5 h-3.5 w-3.5" />
+                    Continue to Square OAuth
+                  </Button>
+                </>
+              )}
+            </div>
+          </div>
+
+          <DialogFooter>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                setConnectModal(null);
+                setSquareTokenInput("");
+              }}
+            >
+              Close
             </Button>
           </DialogFooter>
         </DialogContent>
