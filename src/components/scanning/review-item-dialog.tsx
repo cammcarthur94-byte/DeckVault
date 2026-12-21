@@ -39,6 +39,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { CardMagnifier } from "@/components/scanning/card-magnifier";
 
 interface ReviewItemDialogProps {
   item: ScanItemRecord | null;
@@ -635,13 +636,13 @@ export function ReviewItemDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-5xl max-h-[92vh] overflow-y-auto">
+      <DialogContent className="sm:max-w-6xl max-h-[92vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>Card Review &amp; Image Comparison</DialogTitle>
           <DialogDescription>
-            Compare the scanned card side-by-side against verified catalog
-            candidates, override condition, or search the full official card
-            database by name, set, number, rarity, finish, and language.
+            Hover over any card image to magnify fine details (set symbol,
+            collector #, rarity star) or click to open full-screen zoom. Compare
+            side-by-side against catalog candidates or search the full database.
           </DialogDescription>
         </DialogHeader>
 
@@ -661,27 +662,39 @@ export function ReviewItemDialog({
         )}
 
         <div className="grid gap-6 md:grid-cols-12">
-          {/* Left: Scanned Image(s) & Condition Override */}
-          <div className="md:col-span-4 space-y-4">
-            <div className="grid grid-cols-2 gap-2">
+          {/* Left: Scanned Image(s) with Magnifier & Condition Override */}
+          <div className="md:col-span-5 space-y-4">
+            <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1">
                 <p className="text-xs font-medium text-muted-foreground">
                   Scanned Front
                 </p>
-                <div className="aspect-[2.5/3.5] overflow-hidden rounded-md border bg-muted flex items-center justify-center">
-                  {item.front_signed_url ? (
-                    // eslint-disable-next-line @next/next/no-img-element
-                    <img
-                      src={item.front_signed_url}
-                      alt="Scanned card front"
-                      className="h-full w-full object-contain"
-                    />
-                  ) : (
+                {item.front_signed_url ? (
+                  <CardMagnifier
+                    src={item.front_signed_url}
+                    alt="Scanned card front"
+                    label="Scanned Front"
+                    compareSrc={
+                      previewCard?.imageUrl ||
+                      item.matched_card?.image_url ||
+                      item.back_signed_url ||
+                      null
+                    }
+                    compareLabel={
+                      previewCard
+                        ? `Catalog: ${previewCard.cardName}`
+                        : item.matched_card?.image_url
+                          ? `Matched: ${item.matched_card.card_name}`
+                          : "Scanned Back"
+                    }
+                  />
+                ) : (
+                  <div className="aspect-[2.5/3.5] overflow-hidden rounded-md border bg-muted flex items-center justify-center">
                     <span className="text-xs text-muted-foreground">
                       No preview
                     </span>
-                  )}
-                </div>
+                  </div>
+                )}
               </div>
 
               <div className="space-y-1">
@@ -703,34 +716,37 @@ export function ReviewItemDialog({
                     </button>
                   )}
                 </div>
-                <div className="aspect-[2.5/3.5] overflow-hidden rounded-md border bg-muted flex items-center justify-center">
-                  {previewCard?.imageUrl ? (
-                    // eslint-disable-next-line @next/next/no-img-element
-                    <img
-                      src={previewCard.imageUrl}
-                      alt={previewCard.cardName}
-                      className="h-full w-full object-contain"
-                    />
-                  ) : item.matched_card?.image_url ? (
-                    // eslint-disable-next-line @next/next/no-img-element
-                    <img
-                      src={item.matched_card.image_url}
-                      alt={item.matched_card.card_name}
-                      className="h-full w-full object-contain"
-                    />
-                  ) : item.back_signed_url ? (
-                    // eslint-disable-next-line @next/next/no-img-element
-                    <img
-                      src={item.back_signed_url}
-                      alt="Scanned card back"
-                      className="h-full w-full object-contain"
-                    />
-                  ) : (
+                {previewCard?.imageUrl ? (
+                  <CardMagnifier
+                    src={previewCard.imageUrl}
+                    alt={previewCard.cardName}
+                    label={`Catalog: ${previewCard.cardName}`}
+                    compareSrc={item.front_signed_url}
+                    compareLabel="Scanned Front"
+                  />
+                ) : item.matched_card?.image_url ? (
+                  <CardMagnifier
+                    src={item.matched_card.image_url}
+                    alt={item.matched_card.card_name}
+                    label={`Matched: ${item.matched_card.card_name}`}
+                    compareSrc={item.front_signed_url}
+                    compareLabel="Scanned Front"
+                  />
+                ) : item.back_signed_url ? (
+                  <CardMagnifier
+                    src={item.back_signed_url}
+                    alt="Scanned card back"
+                    label="Scanned Back"
+                    compareSrc={item.front_signed_url}
+                    compareLabel="Scanned Front"
+                  />
+                ) : (
+                  <div className="aspect-[2.5/3.5] overflow-hidden rounded-md border bg-muted flex items-center justify-center">
                     <span className="text-xs text-muted-foreground px-2 text-center">
                       No back/catalog image
                     </span>
-                  )}
-                </div>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -845,7 +861,7 @@ export function ReviewItemDialog({
           </div>
 
           {/* Right: Top Candidates + Full Manual Catalog Search */}
-          <div className="md:col-span-8 space-y-5">
+          <div className="md:col-span-7 space-y-5">
             <div className="space-y-2">
               <h4 className="text-sm font-semibold">
                 Top Catalog Candidates ({sortedCandidates.length})
@@ -1227,7 +1243,41 @@ export function ReviewItemDialog({
               )}
 
               {searchMessage && (
-                <p className="text-xs text-muted-foreground">{searchMessage}</p>
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-dashed bg-muted/20 px-3 py-2">
+                  <p className="text-xs text-muted-foreground">{searchMessage}</p>
+                  {searchResults.length === 0 &&
+                    searchQuery.trim() &&
+                    (searchSet.trim() ||
+                      searchNumber.trim() ||
+                      searchRarity !== "all" ||
+                      searchFinish !== "all" ||
+                      searchYear.trim()) && (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={searching}
+                        onClick={() => {
+                          setSearchSet("");
+                          setSearchNumber("");
+                          setSearchRarity("all");
+                          setSearchFinish("all");
+                          setSearchPrinting("all");
+                          setSearchYear("");
+                          void runCatalogSearch(1, {
+                            set: "",
+                            number: "",
+                            rarity: "all",
+                            finish: "all",
+                            printing: "all",
+                            year: "",
+                          });
+                        }}
+                      >
+                        Search &ldquo;{searchQuery.trim()}&rdquo; across all sets
+                      </Button>
+                    )}
+                </div>
               )}
 
               {searchResults.length > 0 && (

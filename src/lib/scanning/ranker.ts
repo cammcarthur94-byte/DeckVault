@@ -273,7 +273,7 @@ export function scoreCandidate(
       setPoints += setMatched ? 0.03 : 0.15;
       setMatched = true;
       matchedSignals.push(`Set symbol (${extraction.setSymbolDescription})`);
-    } else {
+    } else if (!setMatched) {
       const symbolResolved = resolveSetFromSymbols({
         gameSlug: card.gameSlug,
         setSymbolDescription: extraction.setSymbolDescription,

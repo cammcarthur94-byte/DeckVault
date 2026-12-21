@@ -200,7 +200,7 @@ const POKEMON_SET_CATALOG: readonly SetSymbolEntry[] = [
     printedCodes: ["LM"],
     setName: "Legend Maker",
     aliases: ["EX Legend Maker"],
-    symbolKeywords: ["egg", "mew", "ancient tablet", "legend maker"],
+    symbolKeywords: ["egg", "mew egg", "ancient tablet", "legend maker"],
   },
   {
     apiCode: "EX13",
@@ -339,6 +339,16 @@ function findPokemonSetByCode(code: string | null | undefined): SetSymbolEntry |
   for (const entry of POKEMON_SET_CATALOG) {
     if (cleanCode(entry.apiCode) === c) return entry;
     if (entry.printedCodes.some((pc) => cleanCode(pc) === c)) return entry;
+  }
+  // Handle modern Pokémon regulation mark prefix glued onto 3-letter set code
+  // (e.g. "HASC" -> "ASC", "GSVI" -> "SVI", "HSSP" -> "SSP", "GPAL" -> "PAL").
+  if (c.length === 4 && /^[D-J][A-Z]{3}$/.test(c)) {
+    const stripped = c.slice(1);
+    for (const entry of POKEMON_SET_CATALOG) {
+      if (entry.printedCodes.some((pc) => cleanCode(pc) === stripped)) {
+        return entry;
+      }
+    }
   }
   return null;
 }

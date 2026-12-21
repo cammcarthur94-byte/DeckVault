@@ -27,6 +27,120 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 
+const LANGUAGE_OPTIONS = [
+  { value: "en", label: "English (EN)" },
+  { value: "ja", label: "Japanese (JA)" },
+  { value: "fr", label: "French (FR)" },
+  { value: "de", label: "German (DE)" },
+  { value: "es", label: "Spanish (ES)" },
+  { value: "it", label: "Italian (IT)" },
+  { value: "pt", label: "Portuguese (PT)" },
+  { value: "ko", label: "Korean (KO)" },
+  { value: "zh", label: "Chinese (ZH)" },
+];
+
+const CONDITION_OPTIONS = [
+  { value: "near_mint", label: "Near Mint" },
+  { value: "lightly_played", label: "Lightly Played" },
+  { value: "moderately_played", label: "Moderately Played" },
+  { value: "heavily_played", label: "Heavily Played" },
+  { value: "damaged", label: "Damaged" },
+];
+
+const FINISH_OPTIONS = [
+  { value: "normal", label: "Normal / Non-Foil" },
+  { value: "holofoil", label: "Holofoil" },
+  { value: "reverseHolofoil", label: "Reverse Holofoil" },
+  { value: "foil", label: "Foil" },
+  { value: "etched", label: "Etched Foil" },
+  { value: "1stEditionHolofoil", label: "1st Edition Holofoil" },
+  { value: "1stEditionNormal", label: "1st Edition Normal" },
+  { value: "unlimitedHolofoil", label: "Unlimited Holofoil" },
+];
+
+const RARITY_OPTIONS_BY_GAME: Record<string, string[]> = {
+  pokemon: [
+    "Common",
+    "Uncommon",
+    "Rare",
+    "Holo Rare",
+    "Rare Holo",
+    "Double Rare",
+    "Ultra Rare",
+    "Illustration Rare",
+    "Special Illustration Rare",
+    "Hyper Rare",
+    "Ace Spec Rare",
+    "Shiny Rare",
+    "Shiny Ultra Rare",
+    "Secret Rare",
+    "Holo Rare V",
+    "Rare Holo V",
+    "Rare Holo VMAX",
+    "Rare Holo VSTAR",
+    "Rare Holo EX",
+    "Rare Holo GX",
+    "Black Star Promo",
+    "Promo",
+  ],
+  mtg: ["Common", "Uncommon", "Rare", "Mythic Rare", "Special", "Bonus"],
+  yugioh: [
+    "Common",
+    "Rare",
+    "Super Rare",
+    "Ultra Rare",
+    "Secret Rare",
+    "Ultimate Rare",
+    "Ghost Rare",
+    "Starlight Rare",
+    "Quarter Century Secret Rare",
+  ],
+  lorcana: [
+    "Common",
+    "Uncommon",
+    "Rare",
+    "Super Rare",
+    "Legendary",
+    "Enchanted",
+    "Promo",
+  ],
+  "one-piece": [
+    "Common (C)",
+    "Uncommon (UC)",
+    "Rare (R)",
+    "Super Rare (SR)",
+    "Secret Rare (SEC)",
+    "Leader (L)",
+    "Special (SP)",
+    "Promo",
+  ],
+};
+
+const DEFAULT_RARITY_OPTIONS = [
+  "Common",
+  "Uncommon",
+  "Rare",
+  "Super Rare",
+  "Ultra Rare",
+  "Secret Rare",
+  "Promo",
+];
+
+function normalizeFinishValue(raw: string | null | undefined): string {
+  const s = (raw ?? "").trim();
+  if (!s) return "";
+  const norm = s.toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (norm === "normal" || norm === "nonfoil" || norm === "standard") return "normal";
+  if (norm.includes("reverse")) return "reverseHolofoil";
+  if (norm.includes("etched")) return "etched";
+  if (norm.includes("1stedition") && norm.includes("holo")) return "1stEditionHolofoil";
+  if (norm.includes("1stedition")) return "1stEditionNormal";
+  if (norm.includes("unlimited") && norm.includes("holo")) return "unlimitedHolofoil";
+  if (norm === "holo" || norm === "holofoil") return "holofoil";
+  if (norm === "foil") return "foil";
+  return s;
+}
+
 interface InlineEditDialogProps {
   item: ScanItemRecord | null;
   open: boolean;
@@ -52,7 +166,7 @@ export function InlineEditDialog({
   const [cardNumber, setCardNumber] = useState(initial?.cardNumber ?? "");
   const [language, setLanguage] = useState(initial?.language || "en");
   const [rarity, setRarity] = useState(initial?.rarity ?? "");
-  const [finish, setFinish] = useState(initial?.finish ?? "");
+  const [finish, setFinish] = useState(normalizeFinishValue(initial?.finish));
   const [condition, setCondition] = useState(
     item?.condition_override ||
       (item?.condition_estimate && item.condition_estimate !== "review_required"
@@ -64,6 +178,30 @@ export function InlineEditDialog({
   const [error, setError] = useState<string | null>(null);
 
   if (!item || !initial) return null;
+
+  const baseRarityList =
+    RARITY_OPTIONS_BY_GAME[gameSlug] ?? DEFAULT_RARITY_OPTIONS;
+  const rarityList =
+    rarity && !baseRarityList.some((r) => r.toLowerCase() === rarity.toLowerCase())
+      ? [rarity, ...baseRarityList]
+      : baseRarityList;
+  const matchedRarityValue =
+    rarityList.find((r) => r.toLowerCase() === rarity.toLowerCase()) ?? "";
+
+  const finishList =
+    finish && !FINISH_OPTIONS.some((f) => f.value === finish)
+      ? [{ value: finish, label: finish }, ...FINISH_OPTIONS]
+      : FINISH_OPTIONS;
+
+  const activeGameLabel =
+    SUPPORTED_GAMES.find((g) => g.slug === gameSlug)?.name ?? gameSlug;
+  const activeLanguageLabel =
+    LANGUAGE_OPTIONS.find((l) => l.value === language)?.label ??
+    language.toUpperCase();
+  const activeConditionLabel =
+    CONDITION_OPTIONS.find((c) => c.value === condition)?.label ?? condition;
+  const activeFinishLabel =
+    finishList.find((f) => f.value === finish)?.label ?? "Select finish...";
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
@@ -213,8 +351,8 @@ export function InlineEditDialog({
                 value={gameSlug}
                 onValueChange={(v) => v && setGameSlug(v)}
               >
-                <SelectTrigger className="h-8 text-xs">
-                  <SelectValue />
+                <SelectTrigger className="h-8 text-xs w-full">
+                  <SelectValue>{activeGameLabel}</SelectValue>
                 </SelectTrigger>
                 <SelectContent>
                   {SUPPORTED_GAMES.map((g) => (
@@ -267,18 +405,15 @@ export function InlineEditDialog({
                 value={language}
                 onValueChange={(v) => v && setLanguage(v)}
               >
-                <SelectTrigger className="h-8 text-xs">
-                  <SelectValue />
+                <SelectTrigger className="h-8 text-xs w-full">
+                  <SelectValue>{activeLanguageLabel}</SelectValue>
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="en">EN (English)</SelectItem>
-                  <SelectItem value="ja">JA (Japanese)</SelectItem>
-                  <SelectItem value="fr">FR (French)</SelectItem>
-                  <SelectItem value="de">DE (German)</SelectItem>
-                  <SelectItem value="es">ES (Spanish)</SelectItem>
-                  <SelectItem value="it">IT (Italian)</SelectItem>
-                  <SelectItem value="ko">KO (Korean)</SelectItem>
-                  <SelectItem value="zh">ZH (Chinese)</SelectItem>
+                  {LANGUAGE_OPTIONS.map((l) => (
+                    <SelectItem key={l.value} value={l.value}>
+                      {l.label}
+                    </SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
             </div>
@@ -303,24 +438,46 @@ export function InlineEditDialog({
               <label className="text-[11px] font-medium text-muted-foreground">
                 Rarity
               </label>
-              <Input
-                className="h-8 text-xs"
-                value={rarity}
-                onChange={(e) => setRarity(e.target.value)}
-                placeholder="e.g. Rare Holo"
-              />
+              <Select
+                value={matchedRarityValue}
+                onValueChange={(v) => setRarity(v === "__clear__" ? "" : (v ?? ""))}
+              >
+                <SelectTrigger className="h-8 text-xs w-full">
+                  <SelectValue>
+                    {matchedRarityValue || "Select rarity..."}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="__clear__">Not Specified</SelectItem>
+                  {rarityList.map((r) => (
+                    <SelectItem key={r} value={r}>
+                      {r}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
 
             <div className="space-y-1">
               <label className="text-[11px] font-medium text-muted-foreground">
                 Finish
               </label>
-              <Input
-                className="h-8 text-xs"
+              <Select
                 value={finish}
-                onChange={(e) => setFinish(e.target.value)}
-                placeholder="e.g. Holo, Foil"
-              />
+                onValueChange={(v) => setFinish(v === "__clear__" ? "" : (v ?? ""))}
+              >
+                <SelectTrigger className="h-8 text-xs w-full">
+                  <SelectValue>{activeFinishLabel}</SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="__clear__">Not Specified</SelectItem>
+                  {finishList.map((f) => (
+                    <SelectItem key={f.value} value={f.value}>
+                      {f.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
 
             <div className="space-y-1">
@@ -331,17 +488,15 @@ export function InlineEditDialog({
                 value={condition}
                 onValueChange={(v) => v && setCondition(v)}
               >
-                <SelectTrigger className="h-8 text-xs">
-                  <SelectValue />
+                <SelectTrigger className="h-8 text-xs w-full">
+                  <SelectValue>{activeConditionLabel}</SelectValue>
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="near_mint">Near Mint</SelectItem>
-                  <SelectItem value="lightly_played">Lightly Played</SelectItem>
-                  <SelectItem value="moderately_played">
-                    Moderately Played
-                  </SelectItem>
-                  <SelectItem value="heavily_played">Heavily Played</SelectItem>
-                  <SelectItem value="damaged">Damaged</SelectItem>
+                  {CONDITION_OPTIONS.map((c) => (
+                    <SelectItem key={c.value} value={c.value}>
+                      {c.label}
+                    </SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
             </div>

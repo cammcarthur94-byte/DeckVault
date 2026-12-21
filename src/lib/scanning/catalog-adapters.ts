@@ -2,7 +2,10 @@ import type {
   CatalogCardResult,
   CatalogSearchResponse,
 } from "@/lib/scanning/types";
-import { areSetCodesEquivalent } from "@/lib/scanning/symbol-catalog";
+import {
+  areSetCodesEquivalent,
+  resolveSetFromSymbols,
+} from "@/lib/scanning/symbol-catalog";
 
 export interface CatalogSearchParams {
   gameSlug: string;
@@ -962,23 +965,52 @@ async function resolveTcgdexSet(
   const trimmed = setInput.trim();
   if (!trimmed) return null;
   const sets = await getTcgdexSets(lang);
-  const needle = trimmed.toLowerCase();
-  const canonical = canonicalTcgdexSetId(trimmed);
-  const normalizedNeedle = needle.replace(/[^a-z0-9]/g, "");
-  return (
-    sets.find((s) => s.id.toLowerCase() === needle) ??
-    sets.find((s) => s.id.toLowerCase() === canonical) ??
-    sets.find((s) => (s.abbreviation ?? "").toLowerCase() === needle) ??
-    sets.find((s) => s.name.toLowerCase() === needle) ??
-    sets.find(
-      (s) =>
-        s.id.toLowerCase().replace(/[^a-z0-9]/g, "") === normalizedNeedle ||
-        (s.abbreviation ?? "").toLowerCase().replace(/[^a-z0-9]/g, "") ===
-          normalizedNeedle
-    ) ??
-    sets.find((s) => s.name.toLowerCase().includes(needle)) ??
-    null
+
+  // Also resolve printed set codes / aliases (e.g. "EX Sandstorm" -> "EX2"/"Sandstorm",
+  // "Pokémon 151" -> "SV3PT5"/"151", "HASC"/"ASC" -> "ME025"/"Ascended Heroes").
+  const symbolResolved = resolveSetFromSymbols({
+    gameSlug: "pokemon",
+    setCode: trimmed,
+    setName: trimmed,
+  });
+
+  const strippedPrefix = trimmed
+    .replace(/^(ex|pok[eé]mon|scarlet\s*&\s*violet[—\-:\s]*|sword\s*&\s*shield[—\-:\s]*)\s+/i, "")
+    .trim();
+
+  const needles = Array.from(
+    new Set(
+      [
+        trimmed,
+        strippedPrefix,
+        symbolResolved.canonicalSetCode,
+        symbolResolved.canonicalSetName,
+      ]
+        .filter((v): v is string => Boolean(v && v.trim()))
+        .map((v) => v.trim())
+    )
   );
+
+  for (const candidate of needles) {
+    const needle = candidate.toLowerCase();
+    const canonical = canonicalTcgdexSetId(candidate);
+    const normalizedNeedle = needle.replace(/[^a-z0-9]/g, "");
+    const found =
+      sets.find((s) => s.id.toLowerCase() === needle) ??
+      sets.find((s) => s.id.toLowerCase() === canonical) ??
+      sets.find((s) => (s.abbreviation ?? "").toLowerCase() === needle) ??
+      sets.find((s) => s.name.toLowerCase() === needle) ??
+      sets.find(
+        (s) =>
+          s.id.toLowerCase().replace(/[^a-z0-9]/g, "") === normalizedNeedle ||
+          (s.abbreviation ?? "").toLowerCase().replace(/[^a-z0-9]/g, "") ===
+            normalizedNeedle
+      ) ??
+      sets.find((s) => s.name.toLowerCase().includes(needle)) ??
+      null;
+    if (found) return found;
+  }
+  return null;
 }
 
 async function getTcgdexSetDetail(
@@ -1351,7 +1383,9 @@ async function searchPokemonTcg(
 
   if (!process.env.POKEMON_TCG_API_KEY) {
     const dex = await searchPokemonTcgdex(params);
-    if (dex.providerStatus === "ok" && dex.cards.length > 0) {
+    if (dex.providerStatus === "ok") {
+      // Do not fall through to keyless api.pokemontcg.io when TCGdex succeeded
+      // cleanly with 0 matches — keyless pokemontcg.io frequently returns HTTP 500.
       return dex;
     }
   }
