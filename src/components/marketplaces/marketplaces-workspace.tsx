@@ -33,6 +33,8 @@ import {
 import { EbaySettingsPanel } from "@/components/marketplaces/ebay-settings-panel";
 import { ShopifySettingsPanel } from "@/components/marketplaces/shopify-settings-panel";
 import { SquareSettingsPanel } from "@/components/marketplaces/square-settings-panel";
+import { WhatnotSettingsPanel } from "@/components/marketplaces/whatnot-settings-panel";
+import { WixSettingsPanel } from "@/components/marketplaces/wix-settings-panel";
 import { MarketplaceIcon } from "@/components/marketplaces/marketplace-icon";
 import { MarketplaceIntegrationPanel } from "@/components/marketplaces/marketplace-integration-panel";
 import {
@@ -179,7 +181,9 @@ function ConnectionTileCard({
     Boolean(onRefresh) &&
     (connection.provider === "ebay" ||
       connection.provider === "shopify" ||
-      connection.provider === "square") &&
+      connection.provider === "square" ||
+      connection.provider === "whatnot" ||
+      connection.provider === "wix") &&
     connection.status === "connected";
   const csvHref = `/api/listings/export?provider=${connection.provider}`;
 
@@ -520,8 +524,20 @@ export function MarketplacesWorkspace({
   const [squareTokenInput, setSquareTokenInput] = useState("");
   const [squareConnectingToken, setSquareConnectingToken] = useState(false);
   const [squareModalError, setSquareModalError] = useState<string | null>(null);
+  const [whatnotTokenInput, setWhatnotTokenInput] = useState("");
+  const [whatnotLabelInput, setWhatnotLabelInput] = useState("");
+  const [whatnotConnecting, setWhatnotConnecting] = useState(false);
+  const [whatnotModalError, setWhatnotModalError] = useState<string | null>(
+    null
+  );
+  const [wixApiKeyInput, setWixApiKeyInput] = useState("");
+  const [wixSiteIdInput, setWixSiteIdInput] = useState("");
+  const [wixLabelInput, setWixLabelInput] = useState("");
+  const [wixCurrencyInput, setWixCurrencyInput] = useState("CAD");
+  const [wixConnecting, setWixConnecting] = useState(false);
+  const [wixModalError, setWixModalError] = useState<string | null>(null);
   const [connectModal, setConnectModal] = useState<
-    "ebay" | "shopify" | "square" | null
+    "ebay" | "shopify" | "square" | "whatnot" | "wix" | null
   >(null);
   const [managingConnectionId, setManagingConnectionId] = useState<
     string | null
@@ -633,6 +649,30 @@ export function MarketplacesWorkspace({
           setError(json.error || "Square connection check failed.");
         } else {
           setInfo("Square connection verified and locations refreshed.");
+        }
+      } else if (conn.provider === "whatnot") {
+        const res = await fetch("/api/marketplaces/whatnot/sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ connectionId: conn.id, syncType: "health" }),
+        });
+        const json = await res.json();
+        if (!res.ok || !json.ok) {
+          setError(json.error || "Whatnot connection check failed.");
+        } else {
+          setInfo("Whatnot Seller API connection verified and healthy.");
+        }
+      } else if (conn.provider === "wix") {
+        const res = await fetch("/api/marketplaces/wix/sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ connectionId: conn.id, syncType: "health" }),
+        });
+        const json = await res.json();
+        if (!res.ok || !json.ok) {
+          setError(json.error || "Wix connection check failed.");
+        } else {
+          setInfo("Wix Stores API connection verified and healthy.");
         }
       } else {
         const res = await fetch(`/api/marketplaces/${conn.id}`, {
@@ -781,6 +821,26 @@ export function MarketplacesWorkspace({
     );
   }
 
+  if (managingConnection && managingConnection.provider === "whatnot") {
+    return (
+      <WhatnotSettingsPanel
+        connection={managingConnection}
+        onBack={() => setManagingConnectionId(null)}
+        onConnectionChanged={refreshConnections}
+      />
+    );
+  }
+
+  if (managingConnection && managingConnection.provider === "wix") {
+    return (
+      <WixSettingsPanel
+        connection={managingConnection}
+        onBack={() => setManagingConnectionId(null)}
+        onConnectionChanged={refreshConnections}
+      />
+    );
+  }
+
   if (managingConnection) {
     return (
       <MarketplaceIntegrationPanel
@@ -897,6 +957,14 @@ export function MarketplacesWorkspace({
                 <DropdownMenuItem onClick={() => setConnectModal("square")}>
                   <MarketplaceIcon provider="square" size="sm" className="h-5 w-5 rounded" />
                   Connect Square Account
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => setConnectModal("whatnot")}>
+                  <MarketplaceIcon provider="whatnot" size="sm" className="h-5 w-5 rounded" />
+                  Connect Whatnot Seller
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => setConnectModal("wix")}>
+                  <MarketplaceIcon provider="wix" size="sm" className="h-5 w-5 rounded" />
+                  Connect Wix Store
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
@@ -1073,6 +1141,10 @@ export function MarketplacesWorkspace({
                     setConnectModal("shopify");
                   } else if (def.provider === "square") {
                     setConnectModal("square");
+                  } else if (def.provider === "whatnot") {
+                    setConnectModal("whatnot");
+                  } else if (def.provider === "wix") {
+                    setConnectModal("wix");
                   } else {
                     void handleEnableAdapter(def);
                   }
@@ -1453,6 +1525,347 @@ export function MarketplacesWorkspace({
               }}
             >
               Close
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Connect Whatnot Dialog */}
+      <Dialog
+        open={connectModal === "whatnot"}
+        onOpenChange={(open) => {
+          if (!open) {
+            setConnectModal(null);
+            setWhatnotTokenInput("");
+            setWhatnotLabelInput("");
+            setWhatnotModalError(null);
+          }
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <div className="flex items-center gap-3">
+              <MarketplaceIcon provider="whatnot" size="md" />
+              <div>
+                <DialogTitle className="text-base">
+                  Connect Whatnot Seller API
+                </DialogTitle>
+                <DialogDescription className="text-xs">
+                  Connect your approved Whatnot Seller account via Personal
+                  Access Token (REST v2).
+                </DialogDescription>
+              </div>
+            </div>
+          </DialogHeader>
+
+          {whatnotModalError && (
+            <Alert variant="destructive">
+              <AlertTriangle className="h-4 w-4" />
+              <AlertDescription className="text-xs break-words">
+                {whatnotModalError}
+              </AlertDescription>
+            </Alert>
+          )}
+
+          <form
+            id="connect-whatnot-form"
+            className="space-y-3 py-1"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!whatnotTokenInput.trim()) return;
+              setWhatnotConnecting(true);
+              setWhatnotModalError(null);
+              setError(null);
+              setInfo(null);
+              try {
+                const res = await fetch("/api/marketplaces/whatnot/connect", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    accessToken: whatnotTokenInput.trim(),
+                    accountLabel: whatnotLabelInput.trim() || undefined,
+                  }),
+                });
+                const json = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                  setWhatnotModalError(
+                    json.error ||
+                      `Could not connect Whatnot (HTTP ${res.status}).`
+                  );
+                  return;
+                }
+                setConnectModal(null);
+                setWhatnotTokenInput("");
+                setWhatnotLabelInput("");
+                setWhatnotModalError(null);
+                setInfo(
+                  `Connected Whatnot (${json.accountLabel || "Whatnot Seller"}).`
+                );
+                await refreshConnections();
+                if (json.connectionId) {
+                  setManagingConnectionId(json.connectionId);
+                }
+              } catch {
+                setWhatnotModalError(
+                  "Network error while connecting Whatnot."
+                );
+              } finally {
+                setWhatnotConnecting(false);
+              }
+            }}
+          >
+            <div className="space-y-1">
+              <Label htmlFor="whatnot-modal-label" className="text-xs">
+                Seller Handle / Store Label (optional)
+              </Label>
+              <Input
+                id="whatnot-modal-label"
+                value={whatnotLabelInput}
+                onChange={(e) => setWhatnotLabelInput(e.target.value)}
+                placeholder="e.g. @lighthousetcg"
+                className="h-9 text-xs"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <Label htmlFor="whatnot-modal-token" className="text-xs">
+                Personal Access Token
+              </Label>
+              <Input
+                id="whatnot-modal-token"
+                type="password"
+                value={whatnotTokenInput}
+                onChange={(e) => setWhatnotTokenInput(e.target.value)}
+                placeholder="wn_pat_tk_..."
+                className="h-9 font-mono text-xs"
+                autoFocus
+              />
+              <p className="text-[11px] text-muted-foreground">
+                Generate one in{" "}
+                <strong className="text-foreground">
+                  Whatnot Seller Hub → Seller API → Personal access tokens
+                </strong>
+                .
+              </p>
+            </div>
+          </form>
+
+          <DialogFooter>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                setConnectModal(null);
+                setWhatnotTokenInput("");
+                setWhatnotLabelInput("");
+                setWhatnotModalError(null);
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              form="connect-whatnot-form"
+              size="sm"
+              disabled={whatnotConnecting || !whatnotTokenInput.trim()}
+            >
+              {whatnotConnecting && (
+                <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+              )}
+              Verify &amp; Connect
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Connect Wix Dialog */}
+      <Dialog
+        open={connectModal === "wix"}
+        onOpenChange={(open) => {
+          if (!open) {
+            setConnectModal(null);
+            setWixApiKeyInput("");
+            setWixSiteIdInput("");
+            setWixLabelInput("");
+            setWixModalError(null);
+          }
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <div className="flex items-center gap-3">
+              <MarketplaceIcon provider="wix" size="md" />
+              <div>
+                <DialogTitle className="text-base">
+                  Connect Wix Store
+                </DialogTitle>
+                <DialogDescription className="text-xs">
+                  Connect via Wix API Key + Site ID to publish products, sync
+                  inventory, and import orders.
+                </DialogDescription>
+              </div>
+            </div>
+          </DialogHeader>
+
+          {wixModalError && (
+            <Alert variant="destructive">
+              <AlertTriangle className="h-4 w-4" />
+              <AlertDescription className="text-xs break-words">
+                {wixModalError}
+              </AlertDescription>
+            </Alert>
+          )}
+
+          <form
+            id="connect-wix-form"
+            className="space-y-3 py-1"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!wixApiKeyInput.trim() || !wixSiteIdInput.trim()) return;
+              setWixConnecting(true);
+              setWixModalError(null);
+              setError(null);
+              setInfo(null);
+              try {
+                const res = await fetch("/api/marketplaces/wix/connect", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    apiKey: wixApiKeyInput.trim(),
+                    siteId: wixSiteIdInput.trim(),
+                    storeLabel: wixLabelInput.trim() || undefined,
+                    currency: wixCurrencyInput.trim().toUpperCase() || "USD",
+                  }),
+                });
+                const json = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                  setWixModalError(
+                    json.error || `Could not connect Wix (HTTP ${res.status}).`
+                  );
+                  return;
+                }
+                setConnectModal(null);
+                setWixApiKeyInput("");
+                setWixSiteIdInput("");
+                setWixLabelInput("");
+                setWixModalError(null);
+                setInfo(
+                  `Connected ${json.storeLabel || "Wix Store"} (${json.totalProducts ?? 0} product(s) found).`
+                );
+                await refreshConnections();
+                if (json.connectionId) {
+                  setManagingConnectionId(json.connectionId);
+                }
+              } catch {
+                setWixModalError("Network error while connecting Wix.");
+              } finally {
+                setWixConnecting(false);
+              }
+            }}
+          >
+            <div className="grid gap-2.5 sm:grid-cols-3">
+              <div className="space-y-1 sm:col-span-2">
+                <Label htmlFor="wix-modal-label" className="text-xs">
+                  Store Name (optional)
+                </Label>
+                <Input
+                  id="wix-modal-label"
+                  value={wixLabelInput}
+                  onChange={(e) => setWixLabelInput(e.target.value)}
+                  placeholder="e.g. Lighthouse TCG Wix"
+                  className="h-9 text-xs"
+                />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="wix-modal-currency" className="text-xs">
+                  Currency
+                </Label>
+                <Input
+                  id="wix-modal-currency"
+                  maxLength={3}
+                  value={wixCurrencyInput}
+                  onChange={(e) =>
+                    setWixCurrencyInput(e.target.value.toUpperCase())
+                  }
+                  placeholder="CAD"
+                  className="h-9 font-mono text-xs uppercase"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <Label htmlFor="wix-modal-site-id" className="text-xs">
+                Wix Site ID
+              </Label>
+              <Input
+                id="wix-modal-site-id"
+                value={wixSiteIdInput}
+                onChange={(e) => setWixSiteIdInput(e.target.value)}
+                placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+                className="h-9 font-mono text-xs"
+                autoFocus
+              />
+              <p className="text-[11px] text-muted-foreground">
+                Found in your Wix dashboard URL:{" "}
+                <code className="font-mono">
+                  manage.wix.com/dashboard/&lt;SITE_ID&gt;
+                </code>
+              </p>
+            </div>
+
+            <div className="space-y-1">
+              <Label htmlFor="wix-modal-api-key" className="text-xs">
+                Wix API Key
+              </Label>
+              <Input
+                id="wix-modal-api-key"
+                type="password"
+                value={wixApiKeyInput}
+                onChange={(e) => setWixApiKeyInput(e.target.value)}
+                placeholder="IST.eyJ..."
+                className="h-9 font-mono text-xs"
+              />
+              <p className="text-[11px] text-muted-foreground">
+                Generate in{" "}
+                <strong className="text-foreground">
+                  Wix Account Settings → API Keys
+                </strong>{" "}
+                with <strong>Wix Stores</strong> &amp;{" "}
+                <strong>Wix eCommerce</strong> permissions.
+              </p>
+            </div>
+          </form>
+
+          <DialogFooter>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                setConnectModal(null);
+                setWixApiKeyInput("");
+                setWixSiteIdInput("");
+                setWixLabelInput("");
+                setWixModalError(null);
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              form="connect-wix-form"
+              size="sm"
+              disabled={
+                wixConnecting ||
+                !wixApiKeyInput.trim() ||
+                !wixSiteIdInput.trim()
+              }
+            >
+              {wixConnecting && (
+                <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+              )}
+              Verify &amp; Connect
             </Button>
           </DialogFooter>
         </DialogContent>

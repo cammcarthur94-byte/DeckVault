@@ -105,7 +105,7 @@ export function SquareSettingsPanel({
       fetch(`/api/listings/limits?connectionId=${initialConnection.id}`).then(
         (r) => (r.ok ? r.json() : null)
       ),
-      fetch("/api/inventory?limit=50").then((r) => (r.ok ? r.json() : null)),
+      fetch("/api/inventory?pageSize=100").then((r) => (r.ok ? r.json() : null)),
     ])
       .then(([limJson, invJson]) => {
         if (cancelled) return;

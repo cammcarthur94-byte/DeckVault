@@ -332,3 +332,101 @@ export async function getValidSquareAccessToken(
     refreshed: true,
   };
 }
+
+/**
+ * Retrieves a decrypted Whatnot Seller API Personal Access Token (PAT) for a connection.
+ */
+export async function getValidWhatnotAccessToken(
+  supabase: SupabaseClient,
+  businessId: string,
+  connectionId: string
+): Promise<{
+  ok: boolean;
+  accessToken?: string;
+  error?: string;
+  needsReconnect?: boolean;
+}> {
+  const { data: cred, error: fetchErr } = await supabase
+    .from("marketplace_credentials")
+    .select("encrypted_access_token")
+    .eq("connection_id", connectionId)
+    .eq("business_id", businessId)
+    .maybeSingle();
+
+  if (fetchErr || !cred) {
+    return {
+      ok: false,
+      needsReconnect: true,
+      error:
+        "No Whatnot Seller API token stored for this connection. Add your Personal Access Token in Marketplaces.",
+    };
+  }
+
+  try {
+    const accessToken = decryptMarketplaceToken(cred.encrypted_access_token);
+    return { ok: true, accessToken };
+  } catch {
+    return {
+      ok: false,
+      needsReconnect: true,
+      error:
+        "Stored Whatnot token could not be decrypted. Please reconnect your Whatnot account.",
+    };
+  }
+}
+
+/**
+ * Retrieves decrypted Wix API Key + Site ID for a connection.
+ */
+export async function getValidWixCredentials(
+  supabase: SupabaseClient,
+  businessId: string,
+  connectionId: string,
+  settings?: Record<string, unknown> | null
+): Promise<{
+  ok: boolean;
+  apiKey?: string;
+  siteId?: string;
+  error?: string;
+  needsReconnect?: boolean;
+}> {
+  const { data: cred, error: fetchErr } = await supabase
+    .from("marketplace_credentials")
+    .select("encrypted_access_token")
+    .eq("connection_id", connectionId)
+    .eq("business_id", businessId)
+    .maybeSingle();
+
+  if (fetchErr || !cred) {
+    return {
+      ok: false,
+      needsReconnect: true,
+      error:
+        "No Wix API Key stored for this connection. Add your Wix API Key and Site ID in Marketplaces.",
+    };
+  }
+
+  const siteId =
+    typeof settings?.wixSiteId === "string" && settings.wixSiteId.trim()
+      ? settings.wixSiteId.trim()
+      : null;
+  if (!siteId) {
+    return {
+      ok: false,
+      needsReconnect: true,
+      error: "Wix Site ID is missing. Reconnect your Wix store with your Site ID.",
+    };
+  }
+
+  try {
+    const apiKey = decryptMarketplaceToken(cred.encrypted_access_token);
+    return { ok: true, apiKey, siteId };
+  } catch {
+    return {
+      ok: false,
+      needsReconnect: true,
+      error:
+        "Stored Wix API Key could not be decrypted. Please reconnect your Wix store.",
+    };
+  }
+}
