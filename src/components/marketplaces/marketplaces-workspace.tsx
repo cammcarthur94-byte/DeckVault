@@ -1318,123 +1318,128 @@ export function MarketplacesWorkspace({
             </Alert>
           )}
 
-          <div className="space-y-4 py-1">
-            {/* Direct Access Token (fastest for Sandbox testing) */}
-            <form
-              id="connect-square-token-form"
-              className="space-y-2 rounded-lg border bg-muted/20 p-3"
-              onSubmit={async (e) => {
-                e.preventDefault();
-                if (!squareTokenInput.trim()) return;
-                setSquareConnectingToken(true);
-                setSquareModalError(null);
-                setError(null);
-                setInfo(null);
-                try {
-                  const res = await fetch(
-                    "/api/marketplaces/square/connect-token",
-                    {
-                      method: "POST",
-                      headers: { "Content-Type": "application/json" },
-                      body: JSON.stringify({
-                        accessToken: squareTokenInput.trim(),
-                      }),
-                    }
-                  );
-                  const json = await res.json().catch(() => ({}));
-                  if (!res.ok) {
-                    setSquareModalError(
-                      json.error || `Could not connect Square token (HTTP ${res.status}).`
-                    );
-                    return;
-                  }
-                  setConnectModal(null);
-                  setSquareTokenInput("");
-                  setSquareModalError(null);
-                  setInfo(
-                    `Connected ${json.merchantName || "Square"} (${json.locationsCount ?? 0} location(s) synced).`
-                  );
-                  await refreshConnections();
-                  if (json.connectionId) {
-                    setManagingConnectionId(json.connectionId);
-                  }
-                } catch {
-                  setSquareModalError("Network error while connecting Square.");
-                } finally {
-                  setSquareConnectingToken(false);
-                }
-              }}
-            >
-              <Label htmlFor="square-token-input" className="text-xs font-medium">
-                Option 1: {squareEnvironment === "sandbox" ? "Sandbox" : "Personal"} Access Token (Recommended for testing)
-              </Label>
-              <div className="flex gap-2">
-                <Input
-                  id="square-token-input"
-                  type="password"
-                  value={squareTokenInput}
-                  onChange={(e) => setSquareTokenInput(e.target.value)}
-                  placeholder="EAAAl..."
-                  className="h-8 flex-1 font-mono text-xs"
-                />
+          <div className="space-y-3 py-1">
+            {/* Primary: OAuth 2.0 Flow (for all DeckLedger merchants) */}
+            {!squareOAuthReady ? (
+              <Alert>
+                <AlertTriangle className="h-4 w-4" />
+                <AlertTitle className="text-xs">
+                  Square OAuth credentials needed
+                </AlertTitle>
+                <AlertDescription className="text-[11px]">
+                  Set <code className="font-mono">SQUARE_APP_ID</code> and{" "}
+                  <code className="font-mono">SQUARE_APP_SECRET</code> in your
+                  environment variables.
+                </AlertDescription>
+              </Alert>
+            ) : (
+              <div className="space-y-2.5 rounded-lg border bg-muted/20 p-3.5">
+                <p className="text-xs text-muted-foreground">
+                  Sign in with your Square account to authorize DeckLedger to
+                  publish cards to your Square Item Library, sync stock per
+                  location, and import orders.
+                </p>
                 <Button
-                  type="submit"
+                  type="button"
                   size="sm"
-                  className="h-8"
-                  disabled={squareConnectingToken || !squareTokenInput.trim()}
+                  className="w-full"
+                  onClick={() => {
+                    window.location.assign(
+                      "/api/marketplaces/square/oauth/start"
+                    );
+                  }}
                 >
-                  {squareConnectingToken && (
-                    <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-                  )}
-                  Connect
+                  <ExternalLink className="mr-1.5 h-3.5 w-3.5" />
+                  Continue to Square
                 </Button>
               </div>
-              <p className="text-[11px] text-muted-foreground">
-                Copy from{" "}
-                <strong className="text-foreground">
-                  Square Developer Console → Credentials →{" "}
-                  {squareEnvironment === "sandbox" ? "Sandbox" : "Production"}{" "}
-                  Access Token
-                </strong>
-                .
-              </p>
-            </form>
+            )}
 
-            {/* OAuth 2.0 Flow */}
-            <div className="space-y-2 rounded-lg border p-3">
-              <p className="text-xs font-medium">Option 2: Square OAuth 2.0</p>
-              {!squareOAuthReady ? (
-                <p className="text-[11px] text-muted-foreground">
-                  Set <code className="font-mono">SQUARE_APP_ID</code> and{" "}
-                  <code className="font-mono">SQUARE_APP_SECRET</code> to enable
-                  OAuth.
-                </p>
-              ) : (
-                <>
-                  <p className="text-[11px] text-muted-foreground">
-                    Requires an active Sandbox Test Account tab open in your
-                    browser and this Redirect URL saved in Square OAuth settings:
-                  </p>
-                  <code className="block break-all rounded border bg-muted/40 px-2 py-1.5 font-mono text-[10px] text-foreground">
-                    {squareRedirectUri}
-                  </code>
+            {/* Secondary: Direct Access Token (Sandbox / Developer fallback) */}
+            <details className="rounded-lg border p-3 text-xs">
+              <summary className="cursor-pointer select-none font-medium text-muted-foreground hover:text-foreground">
+                Advanced: Connect with a{" "}
+                {squareEnvironment === "sandbox" ? "Sandbox" : "Personal"}{" "}
+                Access Token
+              </summary>
+              <form
+                id="connect-square-token-form"
+                className="mt-2.5 space-y-2"
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (!squareTokenInput.trim()) return;
+                  setSquareConnectingToken(true);
+                  setSquareModalError(null);
+                  setError(null);
+                  setInfo(null);
+                  try {
+                    const res = await fetch(
+                      "/api/marketplaces/square/connect-token",
+                      {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                          accessToken: squareTokenInput.trim(),
+                        }),
+                      }
+                    );
+                    const json = await res.json().catch(() => ({}));
+                    if (!res.ok) {
+                      setSquareModalError(
+                        json.error ||
+                          `Could not connect Square token (HTTP ${res.status}).`
+                      );
+                      return;
+                    }
+                    setConnectModal(null);
+                    setSquareTokenInput("");
+                    setSquareModalError(null);
+                    setInfo(
+                      `Connected ${json.merchantName || "Square"} (${json.locationsCount ?? 0} location(s) synced).`
+                    );
+                    await refreshConnections();
+                    if (json.connectionId) {
+                      setManagingConnectionId(json.connectionId);
+                    }
+                  } catch {
+                    setSquareModalError(
+                      "Network error while connecting Square."
+                    );
+                  } finally {
+                    setSquareConnectingToken(false);
+                  }
+                }}
+              >
+                <div className="flex gap-2">
+                  <Input
+                    id="square-token-input"
+                    type="password"
+                    value={squareTokenInput}
+                    onChange={(e) => setSquareTokenInput(e.target.value)}
+                    placeholder="EAAAl..."
+                    className="h-8 flex-1 font-mono text-xs"
+                  />
                   <Button
-                    type="button"
+                    type="submit"
                     size="sm"
                     variant="outline"
-                    className="w-full"
-                    onClick={() => {
-                      window.location.assign(
-                        "/api/marketplaces/square/oauth/start"
-                      );
-                    }}
+                    className="h-8"
+                    disabled={squareConnectingToken || !squareTokenInput.trim()}
                   >
-                    <ExternalLink className="mr-1.5 h-3.5 w-3.5" />
-                    Continue to Square OAuth
+                    {squareConnectingToken && (
+                      <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                    )}
+                    Connect
                   </Button>
-                </>
-              )}
-            </div>
+                </div>
+                <p className="text-[11px] text-muted-foreground">
+                  OAuth Redirect URI:{" "}
+                  <code className="break-all font-mono text-[10px]">
+                    {squareRedirectUri}
+                  </code>
+                </p>
+              </form>
+            </details>
           </div>
 
           <DialogFooter>
