@@ -130,7 +130,7 @@ export async function runHybridRecognitionPipeline(input: {
   const extraction = await extractCardWithVision(input);
   if (scanSignature) extraction.imageSignature = scanSignature;
 
-  if (extraction.provider === "none" || !extraction.cardName) {
+  if (extraction.provider === "none" || (!extraction.cardName && !extraction.cardNumber)) {
     const decision = evaluateRecognitionDecision(extraction, [], "none");
     decision.processingTimeMs = Date.now() - startMs;
     return decision;
@@ -205,7 +205,7 @@ export async function runHybridRecognitionPipeline(input: {
   }
 
   // 4B: Trusted external free catalog lookup in required priority order.
-  const catalogResponse = await searchCatalogInPriorityOrder(
+  let catalogResponse = await searchCatalogInPriorityOrder(
     gameSlug,
     extraction,
     setCode,
@@ -218,6 +218,37 @@ export async function runHybridRecognitionPipeline(input: {
     catalogResponse.cards,
     catalogResponse.provider
   );
+
+  // 5B: If a narrow search (with set/number) returned cards that all failed ranking,
+  // retry once with a broader name-only search so the user still gets accurate candidates.
+  if (
+    decision.status !== "matched" &&
+    decision.candidates.length === 0 &&
+    catalogResponse.providerStatus === "ok" &&
+    extraction.cardName &&
+    (extraction.cardNumber || setCode || setName)
+  ) {
+    const broader = await searchCatalogByGame({
+      gameSlug,
+      query: extraction.cardName,
+      language: extraction.language ?? undefined,
+      limit: 12,
+    });
+    if (broader.providerStatus === "ok" && broader.cards.length > 0) {
+      const broaderDecision = evaluateRecognitionDecision(
+        extraction,
+        broader.cards,
+        broader.provider
+      );
+      if (
+        broaderDecision.status === "matched" ||
+        broaderDecision.candidates.length > decision.candidates.length
+      ) {
+        catalogResponse = broader;
+        decision = broaderDecision;
+      }
+    }
+  }
 
   // 6: Adaptive perceptual artwork comparison only when candidates need disambiguation.
   if (

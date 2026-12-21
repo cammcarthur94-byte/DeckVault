@@ -1222,6 +1222,15 @@ async function searchPokemonTcgdex(
   }
 
   // Filter set/number/name before fetching card details or applying the page limit.
+  const normalizeSearchName = (val: string) =>
+    val
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/[\u2018\u2019\u2032]/g, "'")
+      .toLowerCase()
+      .replace(/[^a-z0-9\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]+/g, " ")
+      .trim();
+
   let candidates = [...list];
   if (numOnly) {
     const exact = candidates.filter(
@@ -1235,9 +1244,23 @@ async function searchPokemonTcgdex(
     }
   }
   if (queryName && setSummary) {
-    candidates = candidates.filter((c) =>
-      c.name.toLowerCase().includes(queryName)
-    );
+    const normQuery = normalizeSearchName(queryName);
+    const queryTokens = normQuery.split(" ").filter((t) => t.length >= 2);
+    const nameMatched = candidates.filter((c) => {
+      const normCand = normalizeSearchName(c.name);
+      if (normCand.includes(normQuery) || normQuery.includes(normCand)) {
+        return true;
+      }
+      if (queryTokens.length > 0) {
+        const hits = queryTokens.filter((t) => normCand.includes(t)).length;
+        return hits / queryTokens.length >= 0.5;
+      }
+      return false;
+    });
+    // If collector number already narrowed the set to 1-2 cards, keep them even if Vision had a minor name typo
+    if (nameMatched.length > 0 || !numOnly || candidates.length > 2) {
+      candidates = nameMatched;
+    }
   }
   if (numOnly) {
     candidates.sort((a, b) => {

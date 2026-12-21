@@ -26,6 +26,8 @@ export const MIN_SUGGESTION_CONFIDENCE = 0.25;
 
 function normalizeText(value: string | null | undefined): string {
   return (value ?? "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
     .replace(/[^a-z0-9\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af/]+/g, " ")
     .trim();
@@ -119,8 +121,14 @@ export function scoreCandidate(
     extraction.ocrSetCodes?.[0] || localSignals.setCodes[0] || null;
   const extSetCodeRaw = visionSetCodeRaw || ocrSetCodeRaw;
 
-  // Independent OCR can act as an additional check on Vision collector numbers.
+  // Independent OCR can act as an additional check on Vision collector numbers,
+  // but ignore low-confidence Tesseract noise (< 65%) on glossy/angled card photos.
+  const ocrReliable =
+    extraction.ocrConfidence === null ||
+    extraction.ocrConfidence === undefined ||
+    extraction.ocrConfidence >= 65;
   if (
+    ocrReliable &&
     visionNum &&
     ocrNum &&
     visionNum !== ocrNum &&
@@ -183,7 +191,10 @@ export function scoreCandidate(
           : `Independent OCR collector #${card.cardNumber}`
       );
       numberMatched = true;
-      exactFullNumber = extNum.includes("/") && catNum.includes("/");
+      exactFullNumber =
+        (extNum.includes("/") && catNum.includes("/")) ||
+        card.gameSlug !== "pokemon" ||
+        /^[a-z]{2,}\d+/i.test(extNum);
     } else if (numberBase(extNum) && numberBase(extNum) === numberBase(catNum)) {
       score += 0.2;
       matchedSignals.push(`Base #${numberBase(catNum)}`);
@@ -340,7 +351,7 @@ export function scoreCandidate(
     }
   }
 
-  // Exact card identity: exact name + exact full collector number (num/total) + matching set.
+  // Exact card identity: exact name + exact full collector number + matching set.
   // In TCG sets, this triple uniquely identifies a single catalog card entry.
   const hasExactCardIdentity = nameExact && exactFullNumber && setMatched;
 
@@ -353,17 +364,25 @@ export function scoreCandidate(
     card.rarity || card.raritySymbol,
     card.language
   );
+  const adjacentHoloRarities = new Set([
+    "rare",
+    "double_rare",
+    "ultra_rare",
+    "illustration_rare",
+    "special_illustration_rare",
+    "super_rare",
+  ]);
   if (extRarity && catRarity) {
     if (areRaritiesCompatible(extRarity, catRarity)) {
       score += 0.07;
       matchedSignals.push(`Rarity ${card.rarity}`);
     } else if (
       hasExactCardIdentity &&
-      ((extRarity === "ultra_rare" && catRarity === "double_rare") ||
-        (extRarity === "double_rare" && catRarity === "ultra_rare"))
+      adjacentHoloRarities.has(extRarity) &&
+      adjacentHoloRarities.has(catRarity)
     ) {
-      // Modern Tera ex / sparkling double-rare cards can visually look like silver-star
-      // ultra rares under camera glare; exact name + full collector number + set is authoritative.
+      // Modern foil/star rarities frequently look alike under camera glare;
+      // exact name + full collector number + set is authoritative for adjacent star tiers.
       score += 0.04;
       matchedSignals.push(`Rarity ${card.rarity}`);
     } else {
@@ -427,7 +446,7 @@ export function scoreCandidate(
         `Finish conflict (${extraction.finishHint} vs ${card.finish})`
       );
     }
-  } else if (extFinish && !catFinish) {
+  } else if (extFinish && !catFinish && !hasExactCardIdentity) {
     uncertainties.push(
       `Catalog finish is missing; detected ${extraction.finishHint}`
     );
@@ -486,6 +505,11 @@ export function scoreCandidate(
         (extVariants.has("first_edition") ? "1st_edition" : "")
     );
     const isUnlimitedHint = extEd === "unlimited" || extEd === "standard";
+    const isPromoHint = extEd === "promo";
+    const isPromoCatalogRecord =
+      catPrinting.includes("promo") ||
+      catSetName.includes("promo") ||
+      (card.rarity ?? "").toLowerCase().includes("promo");
     const isFirstEdHint =
       extEd.includes("1st") || extEd.includes("first");
     const supportsFirstEd = availableFinishes.some((f) =>
@@ -510,6 +534,9 @@ export function scoreCandidate(
     } else if (extEd && !catEdition) {
       if (isUnlimitedHint) {
         // Standard unlimited printings are represented with edition = null in catalogs.
+      } else if (isPromoHint && isPromoCatalogRecord) {
+        // Promos are represented via printing/set/rarity rather than edition.
+        variantScore += 0.02;
       } else if (isFirstEdHint && supportsFirstEd) {
         variantScore += 0.03;
         matchedSignals.push("Edition 1st Edition");
@@ -539,6 +566,19 @@ export function scoreCandidate(
       score -= 0.15;
       conflicts.push(`Visual artwork mismatch (${Math.round(imgSim * 100)}%)`);
     }
+  }
+
+  // Reward verified conflict-free multi-signal identity so cards with null optional hints
+  // (e.g. raritySymbol=null or finishHint=null) still clear the auto-match threshold
+  // without boosting conflicting sibling printings.
+  if (
+    conflicts.length === 0 &&
+    nameExact &&
+    numberMatched &&
+    setMatched &&
+    (!extLang || !catLang || extLang === catLang)
+  ) {
+    score += 0.05;
   }
 
   const clamped = Math.max(0, Math.min(0.99, Number(score.toFixed(4))));
@@ -706,7 +746,9 @@ export function evaluateRecognitionDecision(
     conflict.startsWith("Finish conflict") ||
     conflict.startsWith("Rarity conflict") ||
     conflict.startsWith("Edition conflict") ||
-    conflict.startsWith("Artwork variant conflict");
+    conflict.startsWith("Artwork variant conflict") ||
+    conflict.startsWith("OCR/Vision collector number disagreement") ||
+    conflict.startsWith("Release year conflict");
 
   const legitimate = allRanked.filter(
     (c) =>

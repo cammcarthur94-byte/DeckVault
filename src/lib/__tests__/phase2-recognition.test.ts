@@ -249,4 +249,58 @@ describe("Phase 2: Hybrid Recognition Ranking & Safeguards", () => {
     expect(csv).toContain('"Niv-Mizzet, Parun"');
     expect(csv).toContain("Near Mint,Estimate,1.49,USD");
   });
+
+  it("auto-matches exact card identity even when finishHint and raritySymbol are null", () => {
+    const extraction = makeExtraction({
+      finishHint: null,
+      raritySymbol: null,
+    });
+    const decision = evaluateRecognitionDecision(
+      extraction,
+      [makeCard()],
+      "tcgdex"
+    );
+    expect(decision.status).toBe("matched");
+    expect(decision.bestMatch?.externalId).toBe("base1-4");
+  });
+
+  it("ignores low-confidence Tesseract OCR collector number noise when Vision read cleanly", () => {
+    const extraction = makeExtraction({
+      ocrConfidence: 38,
+      ocrCollectorNumbers: ["90/100"],
+      independentOcrLines: ["HP 120 90/100"],
+    });
+    const decision = evaluateRecognitionDecision(
+      extraction,
+      [makeCard()],
+      "tcgdex"
+    );
+    expect(decision.status).toBe("matched");
+    expect(decision.bestMatch?.externalId).toBe("base1-4");
+  });
+
+  it("matches accented card names cleanly (e.g. Flabebe vs Flabébé)", () => {
+    const extraction = makeExtraction({
+      cardName: "Flabebe",
+      cardNumber: "14/106",
+      setCode: "XY2",
+      setName: "Flashfire",
+      finishHint: null,
+    });
+    const catalogCard = makeCard({
+      externalId: "xy2-14",
+      cardName: "Flabébé",
+      cardNumber: "14/106",
+      setCode: "XY2",
+      setName: "Flashfire",
+      finish: "normal",
+    });
+    const decision = evaluateRecognitionDecision(
+      extraction,
+      [catalogCard],
+      "tcgdex"
+    );
+    expect(decision.status).toBe("matched");
+    expect(decision.bestMatch?.externalId).toBe("xy2-14");
+  });
 });

@@ -18,6 +18,8 @@ import {
 import { SUPPORTED_GAME_SLUGS } from "@/lib/config/games";
 import { getPreferencesForBusiness } from "@/lib/settings/preferences";
 
+export const maxDuration = 60;
+
 async function resolveMobileClient(token: string) {
   // Prefer passwordless QR-token pairing when SUPABASE_SECRET_KEY is configured
   // (qr_token is a 256-bit unguessable token scoped strictly to one active session).

@@ -18,6 +18,8 @@ import {
 } from "@/lib/scanning/session-policy";
 import { SUPPORTED_GAME_SLUGS } from "@/lib/config/games";
 
+export const maxDuration = 60;
+
 export async function POST(
   request: Request,
   context: { params: Promise<{ sessionId: string }> }

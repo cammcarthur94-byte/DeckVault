@@ -4,6 +4,8 @@ import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import { processQueuedScanJobs } from "@/lib/scanning/job-queue";
 
+export const maxDuration = 60;
+
 export async function POST(request: Request) {
   const tenant = await getTenantContext();
   if (tenant.status !== "ready" || !tenant.activeBusiness) {

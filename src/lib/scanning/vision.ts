@@ -72,7 +72,10 @@ Rules:
   * MTG: expansion icon color ("black symbol"=Common, "silver symbol"=Uncommon, "gold symbol"=Rare, "orange-red symbol"=Mythic) plus bottom-left letter (C/U/R/M).
   * Lorcana: bottom-center icon ("grey circle", "white book", "bronze triangle", "silver diamond", "gold pentagon", "rainbow hexagon").
 - Inspect stamps & frame cues for editionHint/variantHints: 1st_edition stamp, shadowless, e_reader bottom-left logo, reverse_holo (holo text box or set-logo art stamp), 25th_anniversary stamp, prerelease, promo, full_art, alt_art, borderless, showcase.
-- Read cardName, cardNumber (exact printed numerator/denominator e.g. "69/100", "062/193", "LOB-EN001"), and copyrightYear directly from the image.
+- Finish & edition hints (BE CONSERVATIVE — leave null if unsure!):
+  * Only set finishHint when clearly visible: set "reverse_holo" ONLY when the card body/text box (outside the art box) has a visible metallic/patterned sheen; set "holo"/"foil" when artwork/card clearly has holographic foil; set "non-foil" when clearly matte/flat. If lighting glare makes finish uncertain, set finishHint to null!
+  * Only set editionHint to "1st_edition" or "shadowless" when that literal stamp/layout is visibly present. For modern/standard cards or promos, leave editionHint as null (put "promo" in variantHints instead).
+- Read cardName (exact printed card title ONLY — never include HP, stage, or attack text; use straight ASCII apostrophe '), cardNumber (exact printed numerator/denominator e.g. "69/100", "062/193", "LOB-EN001", "SWSH039"), and copyrightYear directly from the image.
 - Keep identifierLines to at most 4 short strings (title, collector number, set code, copyright year ONLY — never rules/flavor text).
 - NEVER invent a market price. Leave unknown fields as null.
 - Set isAdequateForCondition=false and conditionEstimate="review_required" if blurry, glared, or cropped.`;
@@ -205,8 +208,15 @@ function parseVisionJson(
     setSymbolDescription: parsed.setSymbolDescription?.trim() || null,
   });
 
-  const resolvedCardName =
+  const rawCardName =
     parsed.cardName?.trim() || localOcr?.nameCandidate || null;
+  const resolvedCardName = rawCardName
+    ? rawCardName
+        .replace(/[\u2018\u2019\u2032]/g, "'")
+        .replace(/\s+\d{2,3}\s*HP\b/gi, "")
+        .replace(/\s+/g, " ")
+        .trim()
+    : null;
   const resolvedSetCode = setCode || resolvedSet.canonicalSetCode || null;
   const identifierRarity = inferRarityFromCardIdentifiers({
     gameSlug: resolvedGame,
@@ -308,20 +318,28 @@ async function callGeminiOnce(
     });
   }
 
-  const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [{ parts }],
-        generationConfig: {
-          responseMimeType: "application/json",
-          temperature: 0.1,
-        },
-      }),
-    }
-  );
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 14_000);
+  let res: Response;
+  try {
+    res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          contents: [{ parts }],
+          generationConfig: {
+            responseMimeType: "application/json",
+            temperature: 0.1,
+          },
+        }),
+      }
+    );
+  } finally {
+    clearTimeout(timeout);
+  }
 
   if (!res.ok) {
     const errBody = await res.text().catch(() => "");
@@ -383,22 +401,24 @@ export async function extractCardWithVision(input: {
     };
   }
 
-  // Independent local OCR runs in parallel with Vision so it adds little latency.
-  const localOcrPromise = runLocalOcr(
-    Buffer.from(input.frontImageBase64, "base64")
-  ).catch(() => null);
+  // Independent local OCR runs in parallel with Vision, capped at 3.5s so Tesseract WASM
+  // can never stall or time out a serverless scan job.
+  const localOcrPromise: Promise<LocalOcrResult | null> = Promise.race([
+    runLocalOcr(Buffer.from(input.frontImageBase64, "base64")).catch(() => null),
+    new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500)),
+  ]);
 
   try {
     if (provider === "gemini") {
       const apiKey = process.env.GEMINI_API_KEY!.trim();
       const primaryModel =
-        process.env.GEMINI_VISION_MODEL?.trim() || "gemini-3.5-flash-lite";
+        process.env.GEMINI_VISION_MODEL?.trim() || "gemini-3.5-flash";
       const fallbackModels = Array.from(
         new Set([
           primaryModel,
-          "gemini-3.5-flash",
-          "gemini-3.1-flash-lite",
+          "gemini-2.5-flash",
           "gemini-3-flash-preview",
+          "gemini-3.5-flash-lite",
         ])
       );
       const promptParts = [EXTRACTION_PROMPT];
@@ -451,14 +471,27 @@ export async function extractCardWithVision(input: {
         try {
           text = await withExponentialBackoff(() => runWithModel(model), {
             maxAttempts: 2,
-            baseDelayMs: 1200,
+            baseDelayMs: 600,
+            shouldRetry: (err) => {
+              const status = (err as { status?: number })?.status;
+              // Never retry 400/401/403/404 — immediately fall through to the next model
+              if (status && status >= 400 && status < 500 && status !== 429) {
+                return false;
+              }
+              return true;
+            },
           });
           break;
         } catch (err) {
           lastErr = err;
           const status = (err as { status?: number })?.status;
-          // On 429 (quota/RPM) or 404/503, immediately fall through to the next Gemini model bucket
-          if (status === 429 || status === 404 || status === 503) {
+          // On 429 (quota/RPM), 404, 500/503, or timeout/abort, fall through to the next Gemini model
+          if (
+            !status ||
+            status === 429 ||
+            status === 404 ||
+            status >= 500
+          ) {
             continue;
           }
           break;
