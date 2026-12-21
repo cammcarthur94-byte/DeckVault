@@ -227,12 +227,15 @@ export function ScanningWorkspace({
       if (closed) return;
       setRealtimeStatus(status);
       stopPolling();
-      if (status !== "connected") {
+      if (status !== "offline") {
+        // Keep a lightweight 8s safety poll even when Realtime reports connected
+        // so mobile uploads always appear in Session Progress without manual refresh.
+        const intervalMs = status === "connected" ? 8000 : 4000;
         pollTimer = setInterval(() => {
           if (document.visibilityState === "visible" && navigator.onLine) {
             loadSessionDetail(activeId);
           }
-        }, 4000);
+        }, intervalMs);
       }
     }
 

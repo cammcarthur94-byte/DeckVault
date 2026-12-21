@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "crypto";
 import { NextResponse, after } from "next/server";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import {
   enqueueScanRecognitionJob,
   processQueuedScanJobs,
@@ -17,20 +18,37 @@ import {
 import { SUPPORTED_GAME_SLUGS } from "@/lib/config/games";
 import { getPreferencesForBusiness } from "@/lib/settings/preferences";
 
+async function resolveMobileClient(token: string) {
+  // Prefer passwordless QR-token pairing when SUPABASE_SECRET_KEY is configured
+  // (qr_token is a 256-bit unguessable token scoped strictly to one active session).
+  if (token.trim().length >= 32) {
+    const admin = createSupabaseAdminClient();
+    if (admin) {
+      return { supabase: admin, user: null, viaQrToken: true as const };
+    }
+  }
+
+  const supabase = await createSupabaseServerClient();
+  if (!supabase) {
+    return { supabase: null, user: null, viaQrToken: false as const };
+  }
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  return { supabase, user, viaQrToken: false as const };
+}
+
 export async function GET(
   _request: Request,
   context: { params: Promise<{ token: string }> }
 ) {
   const { token } = await context.params;
-  const supabase = await createSupabaseServerClient();
+  const { supabase, user, viaQrToken } = await resolveMobileClient(token);
   if (!supabase) {
     return NextResponse.json({ error: "Supabase not configured." }, { status: 503 });
   }
 
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) {
+  if (!viaQrToken && !user) {
     return NextResponse.json(
       { error: "Sign in on your mobile device to pair with this scanning session." },
       { status: 401 }
@@ -70,15 +88,12 @@ export async function POST(
   context: { params: Promise<{ token: string }> }
 ) {
   const { token } = await context.params;
-  const supabase = await createSupabaseServerClient();
+  const { supabase, user, viaQrToken } = await resolveMobileClient(token);
   if (!supabase) {
     return NextResponse.json({ error: "Supabase not configured." }, { status: 503 });
   }
 
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) {
+  if (!viaQrToken && !user) {
     return NextResponse.json({ error: "Authentication required." }, { status: 401 });
   }
 
@@ -239,7 +254,7 @@ export async function POST(
   }
 
   const preferences = getPreferencesForBusiness(
-    user.user_metadata,
+    user?.user_metadata,
     session.business_id
   );
 
