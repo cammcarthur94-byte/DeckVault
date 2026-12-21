@@ -279,7 +279,11 @@ async function callGeminiOnce(
 
   if (!res.ok) {
     const errBody = await res.text().catch(() => "");
-    throw new Error(`Gemini Vision HTTP ${res.status}: ${errBody.slice(0, 180)}`);
+    const err = new Error(
+      `Gemini Vision HTTP ${res.status}: ${errBody.slice(0, 180)}`
+    ) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
   }
 
   const data = (await res.json()) as {
@@ -341,8 +345,16 @@ export async function extractCardWithVision(input: {
   try {
     if (provider === "gemini") {
       const apiKey = process.env.GEMINI_API_KEY!.trim();
-      const model =
+      const primaryModel =
         process.env.GEMINI_VISION_MODEL?.trim() || "gemini-3.5-flash-lite";
+      const fallbackModels = Array.from(
+        new Set([
+          primaryModel,
+          "gemini-3.5-flash",
+          "gemini-3.1-flash-lite",
+          "gemini-3-flash-preview",
+        ])
+      );
       const promptParts = [EXTRACTION_PROMPT];
       if (input.gameHint) {
         promptParts.push(`Game hint from user: ${input.gameHint}`);
@@ -352,42 +364,64 @@ export async function extractCardWithVision(input: {
       }
       const prompt = promptParts.join("\n");
 
-      const text = await withExponentialBackoff(
-        async () => {
-          const first = await callGeminiOnce(
+      const runWithModel = async (model: string): Promise<string> => {
+        const first = await callGeminiOnce(
+          apiKey,
+          model,
+          prompt,
+          input.frontImageBase64,
+          input.frontMimeType,
+          input.backImageBase64,
+          input.backMimeType
+        );
+
+        if (first.text) return first.text;
+
+        // If Gemini filtered due to RECITATION, retry once with an ultra-minimal metadata prompt
+        if (first.finishReason === "RECITATION") {
+          const minimalPrompt = `Classify this trading card by returning ONLY a compact JSON object with keys: gameSlug, cardName, cardNumber, setCode, setName, raritySymbol, language, finishHint, copyrightYear. Do not quote any card text.`;
+          const retry = await callGeminiOnce(
             apiKey,
             model,
-            prompt,
+            minimalPrompt,
             input.frontImageBase64,
-            input.frontMimeType,
-            input.backImageBase64,
-            input.backMimeType
+            input.frontMimeType
           );
-
-          if (first.text) return first.text;
-
-          // If Gemini filtered due to RECITATION, retry once with an ultra-minimal metadata prompt
-          if (first.finishReason === "RECITATION") {
-            const minimalPrompt = `Classify this trading card by returning ONLY a compact JSON object with keys: gameSlug, cardName, cardNumber, setCode, setName, raritySymbol, language, finishHint, copyrightYear. Do not quote any card text.`;
-            const retry = await callGeminiOnce(
-              apiKey,
-              model,
-              minimalPrompt,
-              input.frontImageBase64,
-              input.frontMimeType
-            );
-            if (retry.text) return retry.text;
-            throw new Error(
-              `Gemini Vision filtered response (${retry.finishReason || "RECITATION"})`
-            );
-          }
-
+          if (retry.text) return retry.text;
           throw new Error(
-            `Gemini Vision returned no content (${first.finishReason || "EMPTY"})`
+            `Gemini Vision filtered response (${retry.finishReason || "RECITATION"})`
           );
-        },
-        { maxAttempts: 2, baseDelayMs: 300 }
-      );
+        }
+
+        throw new Error(
+          `Gemini Vision returned no content (${first.finishReason || "EMPTY"})`
+        );
+      };
+
+      let text: string | null = null;
+      let lastErr: unknown = null;
+
+      for (const model of fallbackModels) {
+        try {
+          text = await withExponentialBackoff(() => runWithModel(model), {
+            maxAttempts: 2,
+            baseDelayMs: 1200,
+          });
+          break;
+        } catch (err) {
+          lastErr = err;
+          const status = (err as { status?: number })?.status;
+          // On 429 (quota/RPM) or 404/503, immediately fall through to the next Gemini model bucket
+          if (status === 429 || status === 404 || status === 503) {
+            continue;
+          }
+          break;
+        }
+      }
+
+      if (!text) {
+        throw lastErr ?? new Error("Gemini Vision failed across all models.");
+      }
 
       const localOcr = await localOcrPromise;
       return parseVisionJson(

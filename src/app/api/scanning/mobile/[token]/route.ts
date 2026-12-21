@@ -300,7 +300,7 @@ export async function POST(
       await processQueuedScanJobs(supabase, {
         businessId: session.business_id,
         limit: 4,
-        concurrency: 2,
+        concurrency: 1,
       });
     } catch (err) {
       console.error(
