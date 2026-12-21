@@ -550,10 +550,12 @@ export async function syncShopifyInventoryLevels(
       typeof meta.shopifyInventoryItemId === "string"
         ? meta.shopifyInventoryItemId
         : null;
+    // Always respect the connection's currently selected default Shopify location first
     const locId =
+      defaultLocationId ||
       (typeof meta.shopifyLocationId === "string"
         ? meta.shopifyLocationId
-        : null) || defaultLocationId;
+        : null);
 
     if (!invItemId || !locId) continue;
 
@@ -582,6 +584,10 @@ export async function syncShopifyInventoryLevels(
           quantity: available,
           last_synced_at: nowIso,
           last_error: null,
+          metadata: {
+            ...meta,
+            shopifyLocationId: locId,
+          },
         })
         .eq("id", row.id);
     } else {
