@@ -11,6 +11,7 @@ import {
   Loader2,
   RefreshCw,
   ShieldAlert,
+  Sparkles,
   Upload,
   Video,
   VideoOff,
@@ -23,7 +24,14 @@ import {
   orderGamesByPreference,
   type UserPreferences,
 } from "@/lib/settings/preferences";
-import { optimizeCardImageForUpload } from "@/lib/scanning/client-image";
+import {
+  analyzeSourceImageQuality,
+  hammingDistanceHex,
+  optimizeCardImageForUpload,
+  RECOGNITION_JPEG_QUALITY,
+  RECOGNITION_MAX_DIMENSION,
+  type ClientImageQualityReport,
+} from "@/lib/scanning/client-image";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -50,6 +58,20 @@ interface MobileSessionInfo {
   can_upload?: boolean;
 }
 
+interface ServerRecentItem {
+  id: string;
+  status: string;
+  cardName: string | null;
+  setName: string | null;
+  cardNumber: string | null;
+  rarity: string | null;
+  finish: string | null;
+  confidenceScore: number | null;
+  verificationTier: string | null;
+  reviewReason: string | null;
+  createdAt: string;
+}
+
 type MobileLoadState =
   | "loading"
   | "auth_required"
@@ -66,9 +88,24 @@ interface PendingFinishPrompt {
 
 interface RecentUpload {
   id: string;
+  scanItemId?: string;
   fileName: string;
-  status: "queued" | "uploading" | "done" | "duplicate" | "error";
+  captureMethod?: string;
+  captureDimensions?: string;
+  status:
+    | "queued"
+    | "uploading"
+    | "processing"
+    | "matched"
+    | "needs_review"
+    | "duplicate"
+    | "error";
   detail?: string;
+  cardName?: string | null;
+  setName?: string | null;
+  cardNumber?: string | null;
+  rarity?: string | null;
+  confidenceScore?: number | null;
 }
 
 interface QueuedUploadTask {
@@ -76,12 +113,99 @@ interface QueuedUploadTask {
   file: File;
   backFile: File | null;
   gameHint: string;
+  captureMethod: string;
+  captureDimensions?: string;
+  skipClientRecompression?: boolean;
 }
+
+interface RejectedCapture {
+  file: File;
+  message: string;
+  captureMethod: string;
+  captureDimensions?: string;
+}
+
+interface BrowserImageCapture {
+  takePhoto?: (photoSettings?: Record<string, unknown>) => Promise<Blob>;
+}
+
+const MAX_BOUNDED_QUEUE_SIZE = 25;
 
 let uploadEntryCounter = 0;
 function createUploadEntryId(): string {
   uploadEntryCounter += 1;
-  return `${Date.now()}-${uploadEntryCounter}-${Math.random().toString(36).slice(2, 6)}`;
+  return `mscan-${Date.now()}-${uploadEntryCounter}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+async function openHighResRearCameraStream(): Promise<MediaStream> {
+  const tiers: MediaStreamConstraints[] = [
+    {
+      video: {
+        facingMode: { ideal: "environment" },
+        width: { ideal: 2560, min: 1280 },
+        height: { ideal: 1920, min: 720 },
+      },
+      audio: false,
+    },
+    {
+      video: {
+        facingMode: { ideal: "environment" },
+        width: { ideal: 1920 },
+        height: { ideal: 1080 },
+      },
+      audio: false,
+    },
+    {
+      video: {
+        facingMode: { ideal: "environment" },
+      },
+      audio: false,
+    },
+  ];
+
+  let lastErr: unknown = null;
+  for (const constraints of tiers) {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      const track = stream.getVideoTracks()[0];
+      if (track?.applyConstraints) {
+        try {
+          const caps =
+            typeof track.getCapabilities === "function"
+              ? (track.getCapabilities() as Record<string, unknown>)
+              : {};
+          const advanced: Record<string, unknown> = {};
+          if (
+            Array.isArray(caps.focusMode) &&
+            caps.focusMode.includes("continuous")
+          ) {
+            advanced.focusMode = "continuous";
+          }
+          if (caps.zoom && typeof caps.zoom === "object") {
+            const z = caps.zoom as { min?: number; max?: number };
+            if (typeof z.min === "number" && z.min <= 1) {
+              advanced.zoom = 1;
+            }
+          }
+          if (Object.keys(advanced).length > 0) {
+            await track.applyConstraints({
+              advanced: [advanced as MediaTrackConstraintSet],
+            });
+          }
+        } catch {
+          // Optional capability constraint not supported on this browser
+        }
+      }
+      return stream;
+    } catch (err) {
+      lastErr = err;
+      const name = err instanceof Error ? err.name : "";
+      if (name === "NotAllowedError" || name === "SecurityError") {
+        throw err;
+      }
+    }
+  }
+  throw lastErr ?? new Error("Unable to start camera");
 }
 
 export function MobileScanner({ token }: { token: string }) {
@@ -102,6 +226,9 @@ export function MobileScanner({ token }: { token: string }) {
   const orderedGames = orderGamesByPreference(preferences.preferredGames);
   const [backFile, setBackFile] = useState<File | null>(null);
   const [recent, setRecent] = useState<RecentUpload[]>([]);
+  const [latestRecognized, setLatestRecognized] = useState<ServerRecentItem | null>(
+    null
+  );
   const [inFlightCount, setInFlightCount] = useState(0);
   const [pendingFinish, setPendingFinish] = useState<PendingFinishPrompt | null>(null);
   const [verifyingFinish, setVerifyingFinish] = useState(false);
@@ -112,13 +239,22 @@ export function MobileScanner({ token }: { token: string }) {
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraStarting, setCameraStarting] = useState(false);
   const [videoReady, setVideoReady] = useState(false);
+  const [streamResolution, setStreamResolution] = useState<string | null>(null);
   const [capturing, setCapturing] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
+  const [autoCaptureEnabled, setAutoCaptureEnabled] = useState(false);
+  const [liveQuality, setLiveQuality] = useState<ClientImageQualityReport | null>(null);
+  const [rejectedCapture, setRejectedCapture] = useState<RejectedCapture | null>(null);
+
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const capturingRef = useRef(false);
+  const prevProbeHashRef = useRef<string | null>(null);
+  const stableGoodFramesRef = useRef(0);
+  const lastAutoCapturedHashRef = useRef<string | null>(null);
+  const lastAutoCaptureAtRef = useRef(0);
 
-  // Non-blocking background upload queue (concurrency = 2) + dedup set
+  // Bounded non-blocking background upload queue (concurrency = 2) + dedup set
   const queueRef = useRef<QueuedUploadTask[]>([]);
   const activeWorkersRef = useRef(0);
   const seenFingerprintsRef = useRef<Set<string>>(new Set());
@@ -128,6 +264,69 @@ export function MobileScanner({ token }: { token: string }) {
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
   const backInputRef = useRef<HTMLInputElement | null>(null);
+
+  function syncServerRecentItems(serverItems: ServerRecentItem[] | undefined) {
+    if (!Array.isArray(serverItems) || serverItems.length === 0) return;
+
+    const latestCompleted = serverItems.find(
+      (item) => item.status === "matched" || item.status === "needs_review"
+    );
+    if (latestCompleted) {
+      setLatestRecognized(latestCompleted);
+    }
+
+    const byId = new Map(serverItems.map((item) => [item.id, item]));
+    setRecent((prev) =>
+      prev.map((entry) => {
+        if (!entry.scanItemId) return entry;
+        const srv = byId.get(entry.scanItemId);
+        if (!srv) return entry;
+        if (srv.status === "matched") {
+          return {
+            ...entry,
+            status: "matched",
+            cardName: srv.cardName,
+            setName: srv.setName,
+            cardNumber: srv.cardNumber,
+            rarity: srv.rarity,
+            confidenceScore: srv.confidenceScore,
+            detail: [srv.cardName, srv.setName, srv.cardNumber ? `#${srv.cardNumber}` : null]
+              .filter(Boolean)
+              .join(" · "),
+          };
+        }
+        if (srv.status === "needs_review") {
+          return {
+            ...entry,
+            status: "needs_review",
+            cardName: srv.cardName,
+            setName: srv.setName,
+            cardNumber: srv.cardNumber,
+            rarity: srv.rarity,
+            confidenceScore: srv.confidenceScore,
+            detail: srv.cardName
+              ? `Review: ${srv.cardName}`
+              : srv.reviewReason || "Needs review on desktop",
+          };
+        }
+        if (srv.status === "failed") {
+          return {
+            ...entry,
+            status: "error",
+            detail: srv.reviewReason || "Recognition failed",
+          };
+        }
+        if (srv.status === "processing" || srv.status === "queued") {
+          return {
+            ...entry,
+            status: "processing",
+            detail: "Identifying card...",
+          };
+        }
+        return entry;
+      })
+    );
+  }
 
   useEffect(() => {
     let active = true;
@@ -163,6 +362,7 @@ export function MobileScanner({ token }: { token: string }) {
           if (json.pendingFinishItem) {
             setPendingFinish(json.pendingFinishItem);
           }
+          syncServerRecentItems(json.recentItems);
           setLoadState("ready");
         }
       } catch {
@@ -225,11 +425,14 @@ export function MobileScanner({ token }: { token: string }) {
     };
   }, []);
 
-  // Keep session status current so paused/completed/expired sessions stop accepting photos.
+  const hasProcessingItems = recent.some((r) => r.status === "processing");
+
+  // Poll faster (3.5s) while cards are actively being identified so mobile shows live results
   useEffect(() => {
     const sessionId = session?.id;
     if (!sessionId || loadState !== "ready") return;
     let cancelled = false;
+    const pollMs = hasProcessingItems || inFlightCount > 0 ? 3500 : 15000;
     const timer = setInterval(async () => {
       if (document.visibilityState !== "visible") return;
       try {
@@ -249,17 +452,21 @@ export function MobileScanner({ token }: { token: string }) {
         }
         if (res.ok && json.session) {
           setSession(json.session);
+          if (json.pendingFinishItem) {
+            setPendingFinish((curr) => curr ?? json.pendingFinishItem);
+          }
+          syncServerRecentItems(json.recentItems);
           setOnline(true);
         }
       } catch {
         if (!cancelled) setOnline(false);
       }
-    }, 15000);
+    }, pollMs);
     return () => {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [token, session?.id, loadState]);
+  }, [token, session?.id, loadState, hasProcessingItems, inFlightCount]);
 
   // Attach the stream only after React has rendered the video element.
   useEffect(() => {
@@ -269,18 +476,76 @@ export function MobileScanner({ token }: { token: string }) {
 
     video.srcObject = stream;
     const markReady = () => {
-      setVideoReady(video.videoWidth > 0 && video.videoHeight > 0);
+      if (video.videoWidth > 0 && video.videoHeight > 0) {
+        setVideoReady(true);
+        setStreamResolution(`${video.videoWidth}×${video.videoHeight}`);
+      }
     };
     video.addEventListener("loadedmetadata", markReady);
     if (video.readyState >= 1) markReady();
     video.play().catch(() => {
-      setCameraError("Camera preview could not start. Tap Open Continuous Camera again.");
+      setCameraError(
+        "Camera preview could not start. Tap Open Continuous Camera again."
+      );
     });
 
     return () => {
       video.removeEventListener("loadedmetadata", markReady);
     };
   }, [cameraActive]);
+
+  // Live lightweight frame quality probe + optional steady auto-capture
+  useEffect(() => {
+    if (!cameraActive || !videoReady || session?.can_upload === false) {
+      return;
+    }
+    const timer = setInterval(() => {
+      const video = videoRef.current;
+      if (!video || video.videoWidth === 0 || capturingRef.current) return;
+      const probe = analyzeSourceImageQuality(
+        video,
+        video.videoWidth,
+        video.videoHeight
+      );
+      if (!probe) return;
+      setLiveQuality(probe.quality);
+
+      if (!autoCaptureEnabled) {
+        stableGoodFramesRef.current = 0;
+        prevProbeHashRef.current = probe.dhash;
+        return;
+      }
+
+      const movedDist = hammingDistanceHex(prevProbeHashRef.current, probe.dhash);
+      prevProbeHashRef.current = probe.dhash;
+
+      if (probe.quality.ok && movedDist <= 6) {
+        stableGoodFramesRef.current += 1;
+      } else {
+        stableGoodFramesRef.current = 0;
+      }
+
+      const now = Date.now();
+      const sameAsLastCaptured =
+        lastAutoCapturedHashRef.current &&
+        hammingDistanceHex(lastAutoCapturedHashRef.current, probe.dhash) <= 10;
+
+      if (
+        stableGoodFramesRef.current >= 2 &&
+        !sameAsLastCaptured &&
+        now - lastAutoCaptureAtRef.current >= 2200 &&
+        queueRef.current.length < MAX_BOUNDED_QUEUE_SIZE
+      ) {
+        stableGoodFramesRef.current = 0;
+        lastAutoCapturedHashRef.current = probe.dhash;
+        lastAutoCaptureAtRef.current = now;
+        void captureLiveFrame({ fromAutoCapture: true });
+      }
+    }, 450);
+
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cameraActive, videoReady, autoCaptureEnabled, session?.can_upload]);
 
   function drainQueue() {
     const MAX_WORKERS = 2;
@@ -294,12 +559,14 @@ export function MobileScanner({ token }: { token: string }) {
       (async () => {
         setRecent((prev) =>
           prev.map((r) =>
-            r.id === task.entryId ? { ...r, status: "uploading" } : r
+            r.id === task.entryId ? { ...r, status: "uploading", detail: "Uploading..." } : r
           )
         );
         let fingerprint: string | null = null;
         try {
-          const optimized = await optimizeCardImageForUpload(task.file);
+          const optimized = await optimizeCardImageForUpload(task.file, {
+            preserveOriginalIfAlreadySized: true,
+          });
           fingerprint = optimized.fingerprint;
 
           if (seenFingerprintsRef.current.has(optimized.fingerprint)) {
@@ -310,7 +577,7 @@ export function MobileScanner({ token }: { token: string }) {
                   ? {
                       ...r,
                       status: "duplicate",
-                      detail: "Accidental duplicate skipped instantly",
+                      detail: "Duplicate capture skipped",
                     }
                   : r
               )
@@ -322,8 +589,18 @@ export function MobileScanner({ token }: { token: string }) {
 
           const fd = new FormData();
           fd.append("front", optimized.file);
+          fd.append("clientScanId", task.entryId);
+          fd.append("captureMethod", task.captureMethod);
+          const dims =
+            task.captureDimensions ||
+            (optimized.outputWidth && optimized.outputHeight
+              ? `${optimized.outputWidth}x${optimized.outputHeight}`
+              : undefined);
+          if (dims) fd.append("captureDimensions", dims);
           if (task.backFile) {
-            const optBack = await optimizeCardImageForUpload(task.backFile);
+            const optBack = await optimizeCardImageForUpload(task.backFile, {
+              preserveOriginalIfAlreadySized: true,
+            });
             fd.append("back", optBack.file);
           }
           if (task.gameHint !== "auto") fd.append("gameHint", task.gameHint);
@@ -350,6 +627,7 @@ export function MobileScanner({ token }: { token: string }) {
                 r.id === task.entryId
                   ? {
                       ...r,
+                      scanItemId: json.scanItemId,
                       status: "duplicate",
                       detail: json.message || "Duplicate skipped",
                     }
@@ -363,10 +641,9 @@ export function MobileScanner({ token }: { token: string }) {
                 r.id === task.entryId
                   ? {
                       ...r,
-                      status: "done",
-                      detail: json.matchedName
-                        ? `Matched: ${json.matchedName}`
-                        : `Synced to desktop (${String(json.status).replace("_", " ")})`,
+                      scanItemId: json.scanItemId,
+                      status: "processing",
+                      detail: "Uploaded · Identifying card...",
                     }
                   : r
               )
@@ -394,19 +671,43 @@ export function MobileScanner({ token }: { token: string }) {
     }
   }
 
-  function enqueueFiles(files: File[]) {
+  function enqueueFiles(
+    files: File[],
+    meta?: { captureMethod?: string; captureDimensions?: string }
+  ) {
     if (session?.can_upload === false) return;
     const imageFiles = files.filter((f) => f.type.startsWith("image/"));
     if (imageFiles.length === 0) return;
 
-    const currentBack = imageFiles.length === 1 ? backFile : null;
+    const availableSlots = Math.max(
+      0,
+      MAX_BOUNDED_QUEUE_SIZE - queueRef.current.length
+    );
+    if (availableSlots === 0) {
+      setCameraError(
+        "Upload queue is full (25 cards). Wait a few seconds for pending uploads to finish."
+      );
+      return;
+    }
+
+    const accepted = imageFiles.slice(0, availableSlots);
+    const currentBack = accepted.length === 1 ? backFile : null;
     if (currentBack) setBackFile(null);
 
-    for (const file of imageFiles) {
+    const method = meta?.captureMethod ?? "gallery_upload";
+
+    for (const file of accepted) {
       const entryId = createUploadEntryId();
       queuedEntryIdsRef.current.add(entryId);
       setRecent((prev) => [
-        { id: entryId, fileName: file.name, status: "queued", detail: "Queued" },
+        {
+          id: entryId,
+          fileName: file.name,
+          captureMethod: method,
+          captureDimensions: meta?.captureDimensions,
+          status: "queued",
+          detail: "Queued for upload",
+        },
         ...prev,
       ]);
       queueRef.current.push({
@@ -414,6 +715,8 @@ export function MobileScanner({ token }: { token: string }) {
         file,
         backFile: currentBack,
         gameHint,
+        captureMethod: method,
+        captureDimensions: meta?.captureDimensions,
       });
     }
     setInFlightCount(activeWorkersRef.current + queueRef.current.length);
@@ -437,6 +740,7 @@ export function MobileScanner({ token }: { token: string }) {
   async function startLiveCamera() {
     if (cameraStarting || cameraActive) return;
     setCameraError(null);
+    setRejectedCapture(null);
 
     if (typeof window === "undefined" || !window.isSecureContext) {
       setCameraError(
@@ -456,16 +760,10 @@ export function MobileScanner({ token }: { token: string }) {
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((t) => t.stop());
       }
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: { ideal: "environment" },
-          width: { ideal: 1280 },
-          height: { ideal: 960 },
-        },
-        audio: false,
-      });
+      const stream = await openHighResRearCameraStream();
       streamRef.current = stream;
       setVideoReady(false);
+      setStreamResolution(null);
       setCameraActive(true);
     } catch (err) {
       const name = err instanceof Error ? err.name : "";
@@ -485,21 +783,6 @@ export function MobileScanner({ token }: { token: string }) {
     }
   }
 
-  async function checkPendingFinishConfirmation() {
-    try {
-      const res = await fetch(`/api/scanning/mobile/${token}`);
-      if (!res.ok) return;
-      const json = await res.json().catch(() => ({}));
-      if (json.pendingFinishItem) {
-        setPendingFinish(json.pendingFinishItem);
-        setShowManualFinishPicker(false);
-        setFinishVerifyMsg(null);
-      }
-    } catch {
-      // Non-blocking check
-    }
-  }
-
   async function runMultiAngleFinishVerification() {
     if (!pendingFinish || !videoRef.current || !videoReady || verifyingFinish) return;
     setVerifyingFinish(true);
@@ -507,7 +790,7 @@ export function MobileScanner({ token }: { token: string }) {
     try {
       const video = videoRef.current;
       const canvas = document.createElement("canvas");
-      const scale = Math.min(1, 720 / Math.max(1, video.videoWidth));
+      const scale = Math.min(1, 960 / Math.max(1, video.videoWidth));
       canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
       canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
       const ctx = canvas.getContext("2d");
@@ -517,7 +800,7 @@ export function MobileScanner({ token }: { token: string }) {
       for (let i = 0; i < 4; i += 1) {
         ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
         const blob = await new Promise<Blob | null>((resolve) =>
-          canvas.toBlob(resolve, "image/jpeg", 0.85)
+          canvas.toBlob(resolve, "image/jpeg", 0.9)
         );
         if (blob) blobs.push(blob);
         if (i < 3) await new Promise((r) => setTimeout(r, 300));
@@ -568,16 +851,6 @@ export function MobileScanner({ token }: { token: string }) {
     }
   }
 
-  useEffect(() => {
-    if (inFlightCount === 0 && recent.some((r) => r.status === "done")) {
-      const timer = setTimeout(() => {
-        checkPendingFinishConfirmation();
-      }, 4500);
-      return () => clearTimeout(timer);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [inFlightCount, recent.length]);
-
   function stopLiveCamera() {
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
@@ -587,6 +860,8 @@ export function MobileScanner({ token }: { token: string }) {
       videoRef.current.srcObject = null;
     }
     setVideoReady(false);
+    setStreamResolution(null);
+    setLiveQuality(null);
     setCameraActive(false);
   }
 
@@ -612,7 +887,7 @@ export function MobileScanner({ token }: { token: string }) {
     session?.can_upload,
   ]);
 
-  function captureLiveFrame() {
+  async function captureLiveFrame(options?: { fromAutoCapture?: boolean }) {
     const video = videoRef.current;
     if (
       !videoReady ||
@@ -626,36 +901,120 @@ export function MobileScanner({ token }: { token: string }) {
 
     capturingRef.current = true;
     setCapturing(true);
+    setRejectedCapture(null);
 
-    const canvas = document.createElement("canvas");
-    const maxDim = 1280;
-    const scale = Math.min(1, maxDim / Math.max(video.videoWidth, video.videoHeight));
-    canvas.width = Math.round(video.videoWidth * scale);
-    canvas.height = Math.round(video.videoHeight * scale);
-    const ctx = canvas.getContext("2d");
-    if (!ctx) {
-      capturingRef.current = false;
-      setCapturing(false);
-      return;
-    }
+    try {
+      const uniqueName = `card-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.jpg`;
+      let capturedBlob: Blob | null = null;
+      let captureMethod = "video_full_res";
+      let captureW = video.videoWidth;
+      let captureH = video.videoHeight;
 
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    canvas.toBlob(
-      (blob) => {
+      // 1. Prefer full-resolution still capture (ImageCapture.takePhoto) when supported
+      const track = streamRef.current?.getVideoTracks()[0];
+      const ImageCaptureCtor = (
+        window as unknown as {
+          ImageCapture?: new (t: MediaStreamTrack) => BrowserImageCapture;
+        }
+      ).ImageCapture;
+
+      if (track && ImageCaptureCtor) {
         try {
-          if (!blob) return;
-          const file = new File([blob], `card-${Date.now()}.jpg`, {
+          const ic = new ImageCaptureCtor(track);
+          if (typeof ic.takePhoto === "function") {
+            const photoBlob = await ic.takePhoto();
+            if (photoBlob && photoBlob.size > 0) {
+              capturedBlob = photoBlob;
+              captureMethod = "image_capture_still";
+              if (typeof createImageBitmap !== "undefined") {
+                try {
+                  const bm = await createImageBitmap(photoBlob, {
+                    imageOrientation: "from-image",
+                  });
+                  captureW = bm.width;
+                  captureH = bm.height;
+                  const probe = analyzeSourceImageQuality(bm, captureW, captureH);
+                  bm.close();
+                  if (probe && !probe.quality.ok) {
+                    const file = new File([photoBlob], uniqueName, {
+                      type: photoBlob.type || "image/jpeg",
+                    });
+                    if (!options?.fromAutoCapture) {
+                      setRejectedCapture({
+                        file,
+                        message: probe.quality.userMessage,
+                        captureMethod,
+                        captureDimensions: `${captureW}x${captureH}`,
+                      });
+                    }
+                    return;
+                  }
+                } catch {
+                  // Continue with full-res photo blob
+                }
+              }
+            }
+          }
+        } catch {
+          // Fall back cleanly to full-resolution video frame capture
+        }
+      }
+
+      // 2. Fallback: full-resolution video canvas (up to 2048px, 0.92 JPEG, never upscaled)
+      if (!capturedBlob) {
+        const probe = analyzeSourceImageQuality(
+          video,
+          video.videoWidth,
+          video.videoHeight
+        );
+        const scale = Math.min(
+          1,
+          RECOGNITION_MAX_DIMENSION / Math.max(video.videoWidth, video.videoHeight)
+        );
+        captureW = Math.max(1, Math.round(video.videoWidth * scale));
+        captureH = Math.max(1, Math.round(video.videoHeight * scale));
+
+        const canvas = document.createElement("canvas");
+        canvas.width = captureW;
+        canvas.height = captureH;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return;
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "high";
+        ctx.drawImage(video, 0, 0, captureW, captureH);
+
+        capturedBlob = await new Promise<Blob | null>((resolve) =>
+          canvas.toBlob(resolve, "image/jpeg", RECOGNITION_JPEG_QUALITY)
+        );
+        if (!capturedBlob) return;
+
+        if (probe && !probe.quality.ok) {
+          const file = new File([capturedBlob], uniqueName, {
             type: "image/jpeg",
           });
-          enqueueFiles([file]);
-        } finally {
-          capturingRef.current = false;
-          setCapturing(false);
+          if (!options?.fromAutoCapture) {
+            setRejectedCapture({
+              file,
+              message: probe.quality.userMessage,
+              captureMethod,
+              captureDimensions: `${captureW}x${captureH}`,
+            });
+          }
+          return;
         }
-      },
-      "image/jpeg",
-      0.84
-    );
+      }
+
+      const file = new File([capturedBlob], uniqueName, {
+        type: capturedBlob.type || "image/jpeg",
+      });
+      enqueueFiles([file], {
+        captureMethod,
+        captureDimensions: `${captureW}x${captureH}`,
+      });
+    } finally {
+      capturingRef.current = false;
+      setCapturing(false);
+    }
   }
 
   const uploadsDisabled = session?.can_upload === false;
@@ -702,9 +1061,9 @@ export function MobileScanner({ token }: { token: string }) {
         icon: <WifiOff className="h-3 w-3" />,
       };
     }
-    if (inFlightCount > 0) {
+    if (inFlightCount > 0 || hasProcessingItems) {
       return {
-        label: "Uploading",
+        label: inFlightCount > 0 ? "Uploading" : "Identifying",
         tone: "bg-sky-500/10 text-sky-700 border-sky-500/25 dark:text-sky-300",
         icon: <Loader2 className="h-3 w-3 animate-spin" />,
       };
@@ -727,7 +1086,7 @@ export function MobileScanner({ token }: { token: string }) {
             <div>
               <p className="text-sm font-semibold">DeckLedger Mobile Scan</p>
               <p className="text-[11px] text-muted-foreground">
-                Continuous capture · Live desktop sync
+                High-res capture · Live desktop sync
               </p>
             </div>
           </div>
@@ -746,7 +1105,9 @@ export function MobileScanner({ token }: { token: string }) {
           </div>
         </div>
 
-        <div className={`flex items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium ${pairedConnection.tone}`}>
+        <div
+          className={`flex items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium ${pairedConnection.tone}`}
+        >
           {pairedConnection.icon}
           <span>{pairedConnection.label}</span>
         </div>
@@ -789,14 +1150,12 @@ export function MobileScanner({ token }: { token: string }) {
               <Button
                 className="h-11 w-full"
                 nativeButton={false}
-                render={<Link href={`/login?next=${encodeURIComponent(`/scan/${token}`)}`} />}
+                render={
+                  <Link href={`/login?next=${encodeURIComponent(`/scan/${token}`)}`} />
+                }
               >
                 Sign In to Continue
               </Button>
-              <p className="text-[11px] text-muted-foreground">
-                If sign-in loops back here, confirm the QR link uses your public
-                HTTPS domain and that the domain is listed in Supabase redirect URLs.
-              </p>
             </CardContent>
           </Card>
         )}
@@ -813,23 +1172,15 @@ export function MobileScanner({ token }: { token: string }) {
             </AlertTitle>
             <AlertDescription className="space-y-2 text-xs">
               <p>{loadError}</p>
-              <div className="flex flex-wrap gap-2">
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  onClick={() => setReloadKey((v) => v + 1)}
-                >
-                  <RefreshCw className="mr-1 h-3 w-3" />
-                  Try Again
-                </Button>
-              </div>
-              {loadState === "session_expired" && (
-                <p className="text-[11px] text-muted-foreground">
-                  Ask the desktop operator to create a new session and show a new
-                  QR code.
-                </p>
-              )}
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                onClick={() => setReloadKey((v) => v + 1)}
+              >
+                <RefreshCw className="mr-1 h-3 w-3" />
+                Try Again
+              </Button>
             </AlertDescription>
           </Alert>
         )}
@@ -847,8 +1198,8 @@ export function MobileScanner({ token }: { token: string }) {
                   </Badge>
                 </div>
                 <CardDescription className="text-xs">
-                  Captures compress automatically (~150 KB) and upload in the
-                  background so you never wait between cards.
+                  Captures preserve high-resolution text &amp; symbols and upload
+                  in the background while you keep scanning.
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-3">
@@ -861,6 +1212,7 @@ export function MobileScanner({ token }: { token: string }) {
                     </AlertDescription>
                   </Alert>
                 )}
+
                 <Select
                   items={{
                     auto: "Auto-detect game",
@@ -889,21 +1241,59 @@ export function MobileScanner({ token }: { token: string }) {
                   <p className="text-xs text-destructive">{cameraError}</p>
                 )}
 
-                {pendingFinish && (
-                  <div className="rounded-lg border border-amber-300 bg-amber-50/90 dark:bg-amber-950/30 p-3 space-y-2">
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <p className="text-xs font-semibold">
-                          Finish Needs Confirmation
-                        </p>
+                {rejectedCapture && (
+                  <div className="rounded-lg border border-amber-400/50 bg-amber-500/10 p-3 space-y-2">
+                    <div className="flex items-start gap-2">
+                      <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400 mt-0.5" />
+                      <div className="space-y-0.5">
+                        <p className="text-xs font-semibold">Image Quality Warning</p>
                         <p className="text-[11px] text-muted-foreground">
-                          <span className="font-medium text-foreground">
-                            {pendingFinish.cardName}
-                          </span>{" "}
-                          may be {pendingFinish.availableFinishes.join(" or ")}. Move
-                          your phone slightly to capture the foil pattern.
+                          {rejectedCapture.message}
                         </p>
                       </div>
+                    </div>
+                    <div className="flex gap-2">
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        className="flex-1"
+                        onClick={() => setRejectedCapture(null)}
+                      >
+                        Retake Photo
+                      </Button>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="secondary"
+                        onClick={() => {
+                          const pending = rejectedCapture;
+                          setRejectedCapture(null);
+                          enqueueFiles([pending.file], {
+                            captureMethod: pending.captureMethod,
+                            captureDimensions: pending.captureDimensions,
+                          });
+                        }}
+                      >
+                        Upload Anyway
+                      </Button>
+                    </div>
+                  </div>
+                )}
+
+                {pendingFinish && (
+                  <div className="rounded-lg border border-amber-300 bg-amber-50/90 dark:bg-amber-950/30 p-3 space-y-2">
+                    <div>
+                      <p className="text-xs font-semibold">
+                        Finish Needs Confirmation
+                      </p>
+                      <p className="text-[11px] text-muted-foreground">
+                        <span className="font-medium text-foreground">
+                          {pendingFinish.cardName}
+                        </span>{" "}
+                        may be {pendingFinish.availableFinishes.join(" or ")}. Tilt
+                        your phone slightly to capture the foil pattern.
+                      </p>
                     </div>
                     {finishVerifyMsg && (
                       <p className="text-[11px] font-medium text-amber-800 dark:text-amber-200">
@@ -964,36 +1354,73 @@ export function MobileScanner({ token }: { token: string }) {
                 )}
 
                 {cameraActive ? (
-                  <div className="space-y-2">
-                    <div className="relative overflow-hidden rounded-lg border bg-black aspect-[3/4]">
+                  <div className="space-y-2.5">
+                    <div className="relative overflow-hidden rounded-xl border bg-black aspect-[3/4]">
                       <video
                         ref={videoRef}
                         autoPlay
                         playsInline
                         muted
-                        onLoadedMetadata={() => setVideoReady(true)}
+                        onLoadedMetadata={() => {
+                          const v = videoRef.current;
+                          if (v && v.videoWidth > 0) {
+                            setVideoReady(true);
+                            setStreamResolution(`${v.videoWidth}×${v.videoHeight}`);
+                          }
+                        }}
                         className="h-full w-full object-cover"
                       />
-                      <div className="pointer-events-none absolute inset-6 rounded-xl border-2 border-white/70 shadow-[0_0_0_9999px_rgba(0,0,0,0.18)]" />
+                      {/* Precision Card Alignment Frame */}
+                      <div
+                        className={`pointer-events-none absolute inset-5 rounded-xl border-2 transition-colors ${
+                          liveQuality?.ok
+                            ? "border-emerald-400/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.22)]"
+                            : "border-white/75 shadow-[0_0_0_9999px_rgba(0,0,0,0.28)]"
+                        }`}
+                      />
+                      {/* Top Quality & Resolution Bar */}
+                      {videoReady && (
+                        <div className="pointer-events-none absolute inset-x-2 top-2 flex items-center justify-between gap-2">
+                          <span
+                            className={`rounded-full px-2.5 py-0.5 text-[10px] font-medium backdrop-blur-sm ${
+                              liveQuality?.ok
+                                ? "bg-emerald-500/85 text-white"
+                                : "bg-black/70 text-amber-300"
+                            }`}
+                          >
+                            {liveQuality
+                              ? liveQuality.ok
+                                ? "Sharp · Ready"
+                                : liveQuality.userMessage
+                              : "Align full card inside frame"}
+                          </span>
+                          {streamResolution && (
+                            <span className="rounded-full bg-black/65 px-2 py-0.5 font-mono text-[10px] text-white/85">
+                              {streamResolution}
+                            </span>
+                          )}
+                        </div>
+                      )}
                       {videoReady && (
                         <div className="pointer-events-none absolute inset-x-0 bottom-2 text-center text-[11px] font-medium text-white/90">
-                          Hold one card inside the frame
+                          Fill frame · Keep collector # and set symbol visible
                         </div>
                       )}
                       {!videoReady && (
                         <div className="absolute inset-0 flex items-center justify-center bg-black/60 text-xs text-white">
                           <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                          Starting camera...
+                          Starting high-res camera...
                         </div>
                       )}
                     </div>
+
                     <div className="grid grid-cols-3 gap-2">
                       <Button
                         type="button"
                         size="lg"
                         className="col-span-2 h-12"
                         disabled={!videoReady || capturing || uploadsDisabled}
-                        onClick={captureLiveFrame}
+                        onClick={() => void captureLiveFrame()}
                       >
                         {capturing ? (
                           <Loader2 className="mr-2 h-5 w-5 animate-spin" />
@@ -1010,6 +1437,27 @@ export function MobileScanner({ token }: { token: string }) {
                         onClick={stopLiveCamera}
                       >
                         <VideoOff className="h-5 w-5" />
+                      </Button>
+                    </div>
+
+                    <div className="flex items-center justify-between rounded-lg border bg-background px-3 py-2">
+                      <div className="min-w-0 pr-2">
+                        <p className="text-xs font-medium flex items-center gap-1.5">
+                          <Sparkles className="h-3.5 w-3.5 text-primary" />
+                          Auto-Capture When Steady
+                        </p>
+                        <p className="text-[10px] text-muted-foreground">
+                          Captures automatically when card is sharp &amp; still
+                        </p>
+                      </div>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant={autoCaptureEnabled ? "default" : "outline"}
+                        disabled={uploadsDisabled}
+                        onClick={() => setAutoCaptureEnabled((v) => !v)}
+                      >
+                        {autoCaptureEnabled ? "ON" : "OFF"}
                       </Button>
                     </div>
                   </div>
@@ -1038,7 +1486,7 @@ export function MobileScanner({ token }: { token: string }) {
                       onClick={() => cameraInputRef.current?.click()}
                     >
                       <Camera className="mr-1.5 h-4 w-4" />
-                      Native Single Photo
+                      Native High-Res Photo (Recommended on iOS)
                     </Button>
                   </div>
                 )}
@@ -1075,7 +1523,9 @@ export function MobileScanner({ token }: { token: string }) {
                   disabled={uploadsDisabled}
                   onChange={(e) => {
                     if (e.target.files?.length)
-                      enqueueFiles(Array.from(e.target.files));
+                      enqueueFiles(Array.from(e.target.files), {
+                        captureMethod: "native_camera",
+                      });
                     e.target.value = "";
                   }}
                 />
@@ -1101,18 +1551,66 @@ export function MobileScanner({ token }: { token: string }) {
                   disabled={uploadsDisabled}
                   onChange={(e) => {
                     if (e.target.files?.length)
-                      enqueueFiles(Array.from(e.target.files));
+                      enqueueFiles(Array.from(e.target.files), {
+                        captureMethod: "gallery_upload",
+                      });
                     e.target.value = "";
                   }}
                 />
               </CardContent>
             </Card>
 
+            {/* Latest Recognized Card Summary */}
+            {latestRecognized && (
+              <Card className="border-primary/25">
+                <CardHeader className="pb-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <CardTitle className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                      Latest Recognized Card
+                    </CardTitle>
+                    <Badge
+                      variant={
+                        latestRecognized.status === "matched" ? "default" : "secondary"
+                      }
+                      className="text-[10px]"
+                    >
+                      {latestRecognized.status === "matched"
+                        ? "Verified Match"
+                        : "Needs Review"}
+                    </Badge>
+                  </div>
+                </CardHeader>
+                <CardContent className="space-y-1 text-xs">
+                  <p className="font-semibold text-sm">
+                    {latestRecognized.cardName || "Unidentified Card"}
+                  </p>
+                  <p className="text-muted-foreground">
+                    {[
+                      latestRecognized.setName,
+                      latestRecognized.cardNumber
+                        ? `#${latestRecognized.cardNumber}`
+                        : null,
+                      latestRecognized.rarity,
+                      latestRecognized.finish,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ") || "Confirm exact printing on desktop"}
+                  </p>
+                  {latestRecognized.status === "needs_review" &&
+                    latestRecognized.reviewReason && (
+                      <p className="text-[11px] text-amber-700 dark:text-amber-300 pt-1">
+                        {latestRecognized.reviewReason}
+                      </p>
+                    )}
+                </CardContent>
+              </Card>
+            )}
+
             {recent.length > 0 && (
               <Card>
                 <CardHeader className="pb-2">
                   <CardTitle className="text-sm">
-                    Live Recognition Feed ({recent.length})
+                    Scan Queue &amp; Recognition ({recent.length})
                   </CardTitle>
                 </CardHeader>
                 <CardContent className="space-y-2">
@@ -1122,17 +1620,23 @@ export function MobileScanner({ token }: { token: string }) {
                       className="flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs"
                     >
                       <div className="min-w-0">
-                        <p className="font-medium truncate">{item.fileName}</p>
+                        <p className="font-medium truncate">
+                          {item.cardName || item.fileName}
+                        </p>
                         {item.detail && (
                           <p className="text-[11px] text-muted-foreground truncate">
                             {item.detail}
                           </p>
                         )}
                       </div>
-                      {item.status === "uploading" || item.status === "queued" ? (
+                      {item.status === "uploading" ||
+                      item.status === "queued" ||
+                      item.status === "processing" ? (
                         <Loader2 className="h-4 w-4 animate-spin shrink-0 text-primary" />
-                      ) : item.status === "done" ? (
+                      ) : item.status === "matched" ? (
                         <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+                      ) : item.status === "needs_review" ? (
+                        <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
                       ) : item.status === "error" ? (
                         <Button
                           type="button"
@@ -1144,7 +1648,7 @@ export function MobileScanner({ token }: { token: string }) {
                           Retry
                         </Button>
                       ) : (
-                        <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+                        <AlertTriangle className="h-4 w-4 shrink-0 text-muted-foreground" />
                       )}
                     </div>
                   ))}

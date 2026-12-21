@@ -15,13 +15,20 @@ import {
   normalizeRaritySymbol,
   resolveSetFromSymbols,
 } from "@/lib/scanning/symbol-catalog";
+import {
+  extractYugiohLanguageFromSetCode,
+  GAME_RECOGNITION_PROFILES,
+  getGameRecognitionProfile,
+} from "@/lib/scanning/game-rules";
 import { withExponentialBackoff } from "@/lib/reliability/retry";
 
-// Phase 3 evidence-only prompt: Gemini extracts ONLY visibly printed text and symbols.
-// It must NEVER invent set names, collector numbers, rarities, or printings from memory.
-// Explicitly forbids transcribing rules/flavor text so RECITATION filters never trigger.
-const EXTRACTION_PROMPT = `Extract ONLY visibly printed cataloging identifiers and visual cues from this trading card.
-You may receive multiple images of the SAME card: (1) full card, (2) enlarged bottom identifier strip, (3) enlarged mid-right symbol strip, and optionally the back. Use the enlarged crops to read small collector numbers, set codes, and rarity icons accurately.
+// Phase 2 & 3 evidence-only base prompt: Gemini detects the game first and applies
+// ONLY that game's extraction rules. Never invents set names, collector numbers,
+// rarities, or printings from memory.
+const BASE_EXTRACTION_PROMPT = `Extract ONLY visibly printed cataloging identifiers and visual cues from this trading card.
+STEP 1 — DETECT THE GAME FIRST: Identify the exact trading card game ("pokemon", "mtg", "yugioh", "riftbound", "lorcana", "one-piece", etc.) from the card layout, frame, and printed identifiers. Apply ONLY the rules for that detected game — never apply Pokémon rules to other TCGs.
+You may receive multiple images of the SAME card: (1) full card, (2) enlarged top title strip, (3) enlarged bottom identifier strip, (4) enlarged mid-right symbol strip, and optionally the back. Use the enlarged crops to read small collector numbers, set codes, rarity icons, and subtitles accurately.
+PRESERVE ORIGINAL IDENTIFIER FORMATTING: Keep letters, numbers, prefixes, suffixes, hyphens, slashes, and special symbols (e.g. "LOB-EN001", "RA01-EN001", "256★", "0451a", "207/204", "OGN-001/298", "OP05-119", "P-001").
 DO NOT invent or guess set names, collector numbers, rarities, or printings from memory. If an attribute is not clearly visible or is obscured by glare/blur, return null and list its field name in "uncertainFields".
 DO NOT transcribe attack descriptions, rules text, or flavor text.
 Return ONLY valid JSON matching this schema:
@@ -42,7 +49,7 @@ Return ONLY valid JSON matching this schema:
     "texturedSurface": boolean | null,
     "specialFoilPattern": string | null
   },
-  "editionHint": "1st_edition" | "unlimited" | "shadowless" | "promo" | null,
+  "editionHint": "1st_edition" | "limited_edition" | "unlimited" | "shadowless" | "promo" | null,
   "variantHints": string[],
   "copyrightYear": number | null,
   "isGraded": boolean,
@@ -52,33 +59,45 @@ Return ONLY valid JSON matching this schema:
   "conditionEstimate": "near_mint" | "lightly_played" | "moderately_played" | "heavily_played" | "damaged" | "review_required",
   "qualityNotes": string[]
 }
-Strict Evidence Rules:
-- setName: Leave NULL unless the expansion name is literally printed on the card. Do NOT guess a set name from artwork memory; report the printed setCode and/or visual setSymbolDescription instead.
-- setCode & setSymbolDescription:
-  * Pokémon: read bottom-left 3-letter code box (e.g. SVI, PAL, OBF, MEW, PAR, TEF, TWM, SCR, SSP, PRE, JTG, DRI, MEG, PFL, ASC) into setCode, OR describe the visible expansion icon in setSymbolDescription (e.g. "fossil hand", "vileplume flower", "bold R", "curved claw marks", "25th Pikachu head").
-  * MTG: read bottom-left 3-letter set code into setCode and describe the middle-right expansion icon in setSymbolDescription.
-  * Yu-Gi-Oh! / One Piece / Digimon: read the exact printed set-number code (e.g. LOB-EN001, RA01-EN001, OP01-001, BT1-084) into cardNumber and its set prefix (LOB, RA01, OP01, BT1) into setCode.
-  * Lorcana / Riftbound / SWU: read exact bottom collector number and set code if printed.
-- raritySymbol (report ONLY what is visibly present — never guess from memory!):
-  * Pokémon: report exact visible symbol shape, count, fill, and color ("black circle", "black diamond", "black star", "two black stars", "pink star", "one solid gold star", "two silver stars", "two solid gold stars", "three solid gold stars", "one hollow gold star", "two hollow gold stars", "black star promo") or visible JP code ("C", "U", "R", "RR", "ACE", "AR", "SR", "SAR", "UR", "S", "SSR", "PROMO"). If unreadable due to glare/blur, set raritySymbol to null and add "raritySymbol" to uncertainFields.
-  * MTG: report bottom-left rarity letter (C/U/R/M) and/or expansion icon color ("black symbol", "silver symbol", "gold symbol", "orange-red symbol").
-  * One Piece: report bottom-right rarity code ("C", "UC", "R", "SR", "SEC", "L", "SP", "TR", "P").
-  * Lorcana: report bottom-center icon ("grey circle", "white book", "bronze triangle", "silver diamond", "gold pentagon", "rainbow hexagon").
-  * Yu-Gi-Oh!: report visible foil/name-lettering rarity ONLY if unmistakably clear (e.g. gold name + foil art = "Ultra Rare", silver name = "Rare", diagonal holo + silver/secret name = "Secret Rare", 25th watermark = "Quarter Century Secret Rare"). If lighting makes foil tier uncertain, leave raritySymbol null and add "raritySymbol" to uncertainFields!
-  * Riftbound: report printed rarity text/icon if visible, else null.
-- Finish, regional foil cues & edition hints (BE CONSERVATIVE — leave null if unsure!):
-  * Inspect foil BY LOCATION in "foilRegions":
-    - artworkFoil: true ONLY if holographic shine/pattern is visibly inside the illustration box.
-    - bodyOrTextBoxFoil: true ONLY if metallic/holo sheen or energy/pattern foil is visibly on the card body or text box OUTSIDE the illustration (typical Pokémon Reverse Holo).
-    - fullCardFoil: true ONLY if foil covers both artwork and borders/body.
-    - texturedSurface: true ONLY if etched/fingerprint/embossed foil ridges are visibly present.
-    - specialFoilPattern: name any clearly visible pattern (e.g. "Poké Ball", "Master Ball", "Cosmos", "Shattered Ice", "Confetti", "Surge", "Etched"), else null.
+Universal Evidence Rules:
+- setName: Leave NULL unless the expansion name is literally printed on the card. Report the printed setCode and/or visual setSymbolDescription instead.
+- Finish & regional foil cues (BE CONSERVATIVE — leave null if unsure!):
+  * artworkFoil: true ONLY if holographic shine/pattern is visibly inside the illustration box.
+  * bodyOrTextBoxFoil: true ONLY if metallic/holo sheen or energy/pattern foil is visibly on the card body or text box OUTSIDE the illustration.
+  * fullCardFoil: true ONLY if foil covers both artwork and borders/body.
+  * texturedSurface: true ONLY if etched/fingerprint/embossed foil ridges are visibly present.
+  * specialFoilPattern: name any clearly visible pattern (e.g. "Poké Ball", "Master Ball", "Cosmos", "Shattered Ice", "Confetti", "Surge", "Etched", "Quarter Century", "Starlight", "Gold Stamped"), else null.
   * Do NOT treat flat white lamp glare as foil. If lighting makes any foilRegion or finishHint uncertain, return null and add "finishHint" to uncertainFields.
-  * Only set editionHint to "1st_edition" or "shadowless" when that literal stamp/layout is visibly present. For modern/standard cards or promos, leave editionHint as null (put "promo" in variantHints instead).
-- Read cardName (exact printed card title ONLY — never include HP, stage, or attack text; use straight ASCII apostrophe '), cardNumber (exact printed numerator/denominator e.g. "69/100", "062/193", "LOB-EN001", "SWSH039"), and copyrightYear directly from the image.
+- Read cardName (exact printed card title ONLY — use straight ASCII apostrophe ') and copyrightYear directly from the image.
 - Keep identifierLines to at most 4 short strings (title, collector number, set code, copyright year ONLY — never rules/flavor text).
 - NEVER invent a market price. Leave unknown fields as null.
 - Set isAdequateForCondition=false and conditionEstimate="review_required" if blurry, glared, or cropped.`;
+
+export function buildVisionExtractionPrompt(
+  gameHint?: string | null,
+  languageHint?: string | null
+): string {
+  const parts = [BASE_EXTRACTION_PROMPT];
+  const normalizedHint = normalizeGameSlug(gameHint);
+  const profile = getGameRecognitionProfile(normalizedHint);
+
+  if (profile) {
+    parts.push(`Active Game Adapter (${profile.displayName}):\n${profile.visionGuidance}`);
+  } else {
+    parts.push("Game-Specific Rules (apply ONLY the block matching your detected gameSlug):");
+    for (const p of Object.values(GAME_RECOGNITION_PROFILES)) {
+      parts.push(p.visionGuidance);
+    }
+  }
+
+  if (gameHint) {
+    parts.push(`Game hint from user: ${gameHint}`);
+  }
+  if (languageHint && languageHint !== "auto") {
+    parts.push(`Preferred card language from user: ${languageHint}`);
+  }
+  return parts.join("\n\n");
+}
 
 interface RawVisionJson {
   gameSlug?: string | null;
@@ -173,10 +192,14 @@ function parseVisionJson(
     ])
   );
 
-  // Script detection overrides Latin default when Kana/Hangul is definitively present
+  // Script & Yu-Gi-Oh! regional code detection overrides Latin default when definitively present
+  const ygoCodeLang = extractYugiohLanguageFromSetCode(
+    parsed.cardNumber || localSignals?.collectorNumbers[0] || det.collectorNumbers[0]
+  );
   const language =
     det.detectedScriptLanguage ||
     localSignals?.detectedScriptLanguage ||
+    ygoCodeLang ||
     parsed.language?.trim().toLowerCase() ||
     (languageHint && languageHint !== "auto" ? languageHint : "en");
 
@@ -450,6 +473,7 @@ export async function extractCardWithVision(input: {
   frontMimeType: string;
   backImageBase64?: string | null;
   backMimeType?: string | null;
+  headerCropBase64?: string | null;
   footerCropBase64?: string | null;
   midRightSymbolCropBase64?: string | null;
   preprocessQuality?: ImageQualityMetrics | null;
@@ -505,16 +529,16 @@ export async function extractCardWithVision(input: {
           "gemini-3.1-flash-lite",
         ])
       );
-      const promptParts = [EXTRACTION_PROMPT];
-      if (input.gameHint) {
-        promptParts.push(`Game hint from user: ${input.gameHint}`);
-      }
-      if (input.languageHint && input.languageHint !== "auto") {
-        promptParts.push(`Preferred card language from user: ${input.languageHint}`);
-      }
-      const prompt = promptParts.join("\n");
+      const prompt = buildVisionExtractionPrompt(input.gameHint, input.languageHint);
 
       const extraCrops: Array<{ label: string; base64: string; mimeType: string }> = [];
+      if (input.headerCropBase64) {
+        extraCrops.push({
+          label: "Enlarged top title strip (card name, subtitle/version, DFC icon):",
+          base64: input.headerCropBase64,
+          mimeType: "image/jpeg",
+        });
+      }
       if (input.footerCropBase64) {
         extraCrops.push({
           label: "Enlarged bottom identifier strip (collector number, set code, rarity symbol, copyright):",
@@ -625,13 +649,7 @@ export async function extractCardWithVision(input: {
     const content: Array<Record<string, unknown>> = [
       {
         type: "text",
-        text: [
-          EXTRACTION_PROMPT,
-          ...(input.gameHint ? [`Game hint from user: ${input.gameHint}`] : []),
-          ...(input.languageHint && input.languageHint !== "auto"
-            ? [`Preferred card language from user: ${input.languageHint}`]
-            : []),
-        ].join("\n"),
+        text: buildVisionExtractionPrompt(input.gameHint, input.languageHint),
       },
       {
         type: "image_url",

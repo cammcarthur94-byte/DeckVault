@@ -121,6 +121,8 @@ export interface VisionExtractionResult {
 export interface ConfidenceBreakdown {
   cardIdentityConfidence: number | null;
   setConfidence: number | null;
+  collectorNumberConfidence?: number | null;
+  rarityConfidence?: number | null;
   exactVariantConfidence: number | null;
   finishConfidence: number | null;
   conditionConfidence: number | null;

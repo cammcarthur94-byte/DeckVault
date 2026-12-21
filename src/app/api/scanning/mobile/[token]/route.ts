@@ -77,20 +77,36 @@ export async function GET(
     return NextResponse.json({ error: readBlock.message }, { status: readBlock.status });
   }
 
-  // Check if the most recently processed card needs multi-angle finish confirmation
+  // Return recent scan items with live recognition status + any pending finish prompt
   const { data: recentItems } = await supabase
     .from("scan_items")
-    .select("id, finish_override, vision_raw, card_catalog:matched_catalog_id(card_name)")
+    .select(
+      "id, status, confidence_score, review_reason, finish_override, vision_raw, created_at, card_catalog:matched_catalog_id(card_name, set_name, card_number, rarity, finish)"
+    )
     .eq("session_id", session.id)
-    .is("finish_override", null)
     .order("created_at", { ascending: false })
-    .limit(5);
+    .limit(15);
 
   let pendingFinishItem: {
     id: string;
     cardName: string;
     availableFinishes: string[];
   } | null = null;
+
+  const recentSummaries: Array<{
+    id: string;
+    status: string;
+    cardName: string | null;
+    setName: string | null;
+    cardNumber: string | null;
+    rarity: string | null;
+    finish: string | null;
+    confidenceScore: number | null;
+    verificationTier: string | null;
+    reviewReason: string | null;
+    createdAt: string;
+  }> = [];
+
   for (const row of recentItems ?? []) {
     const vr =
       row.vision_raw && typeof row.vision_raw === "object"
@@ -100,8 +116,15 @@ export async function GET(
       vr?.foilDetection && typeof vr.foilDetection === "object"
         ? (vr.foilDetection as Record<string, unknown>)
         : null;
-    if (fd?.requires_multi_angle_hint === true) {
-      const catObj = row.card_catalog as { card_name?: string } | null;
+    const catObj = row.card_catalog as {
+      card_name?: string;
+      set_name?: string;
+      card_number?: string;
+      rarity?: string;
+      finish?: string;
+    } | null;
+
+    if (!pendingFinishItem && !row.finish_override && fd?.requires_multi_angle_hint === true) {
       pendingFinishItem = {
         id: row.id,
         cardName:
@@ -111,8 +134,28 @@ export async function GET(
           ? (fd.available_finishes as string[])
           : ["normal", "holofoil", "reverseHolofoil"],
       };
-      break;
     }
+
+    recentSummaries.push({
+      id: row.id,
+      status: row.status,
+      cardName:
+        catObj?.card_name ||
+        (typeof vr?.cardName === "string" ? vr.cardName : null),
+      setName:
+        catObj?.set_name ||
+        (typeof vr?.setName === "string" ? vr.setName : null),
+      cardNumber:
+        catObj?.card_number ||
+        (typeof vr?.cardNumber === "string" ? vr.cardNumber : null),
+      rarity: catObj?.rarity ?? null,
+      finish: row.finish_override ?? catObj?.finish ?? null,
+      confidenceScore: row.confidence_score ?? null,
+      verificationTier:
+        typeof vr?.verificationTier === "string" ? vr.verificationTier : null,
+      reviewReason: row.review_reason ?? null,
+      createdAt: row.created_at,
+    });
   }
 
   return NextResponse.json({
@@ -121,6 +164,7 @@ export async function GET(
       can_upload: session.status === "active" || session.status === "processing",
     },
     pendingFinishItem,
+    recentItems: recentSummaries,
   });
 }
 
@@ -161,6 +205,15 @@ export async function POST(
   const backFile = formData.get("back");
   const gameHintRaw = formData.get("gameHint")
     ? String(formData.get("gameHint")).trim().toLowerCase()
+    : null;
+  const clientScanId = formData.get("clientScanId")
+    ? String(formData.get("clientScanId")).trim().slice(0, 80)
+    : null;
+  const captureMethod = formData.get("captureMethod")
+    ? String(formData.get("captureMethod")).trim().slice(0, 40)
+    : null;
+  const captureDimensions = formData.get("captureDimensions")
+    ? String(formData.get("captureDimensions")).trim().slice(0, 40)
     : null;
 
   if (!(frontFile instanceof File) || frontFile.size === 0) {
@@ -333,6 +386,19 @@ export async function POST(
   }
 
   await recomputeSessionCounters(supabase, session.id);
+
+  console.info(
+    JSON.stringify({
+      event: "mobile_scan_uploaded",
+      scanItemId: itemId,
+      clientScanId,
+      captureMethod,
+      captureDimensions,
+      uploadBytes: frontBuffer.length,
+      mimeType: frontMime,
+      reprocessed: Boolean(existing),
+    })
+  );
 
   // Respond immediately with the upload acknowledgment, then process the queue
   // after the response has been sent.

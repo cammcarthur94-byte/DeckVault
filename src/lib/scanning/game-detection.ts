@@ -7,6 +7,7 @@ const GAME_ALIASES: Record<string, string> = {
   mtg: "mtg",
   magic: "mtg",
   "magic-the-gathering": "mtg",
+  "magic: the gathering": "mtg",
   yugioh: "yugioh",
   "yu-gi-oh": "yugioh",
   "yu-gi-oh!": "yugioh",
@@ -14,9 +15,11 @@ const GAME_ALIASES: Record<string, string> = {
   "rift-bound": "riftbound",
   lorcana: "lorcana",
   "disney-lorcana": "lorcana",
+  "disney lorcana": "lorcana",
   "one-piece": "one-piece",
   onepiece: "one-piece",
   "one piece": "one-piece",
+  "one piece card game": "one-piece",
   naruto: "naruto",
   "star-wars-unlimited": "star-wars-unlimited",
   swu: "star-wars-unlimited",
@@ -44,7 +47,8 @@ const TEXT_SIGNALS: Array<{ gameSlug: string; patterns: RegExp[] }> = [
       /\bmagic(?::|\s)the\s+gathering\b/i,
       /\bplaneswalker\b/i,
       /\b(?:instant|sorcery|enchantment|artifact)\b/i,
-      /\b(?:power|toughness)\b/i,
+      /\b(?:legendary\s+creature|creature\s+[—-])\b/i,
+      /\bwizards\s+of\s+the\s+coast\b/i,
     ],
   },
   {
@@ -53,16 +57,27 @@ const TEXT_SIGNALS: Array<{ gameSlug: string; patterns: RegExp[] }> = [
       /\byu-?gi-?oh!?\b/i,
       /\b(?:ATK|DEF)\s*\/\s*\d+/i,
       /\b(?:fusion|synchro|xyz|link)\s+monster\b/i,
+      /\b(?:spell|trap)\s+card\b/i,
       /\btribute\s+summon\b/i,
+      /\b(?:kazuki\s+takahashi|studio\s+dice)\b/i,
     ],
   },
   {
     gameSlug: "lorcana",
-    patterns: [/\bdisney\s+lorcana\b/i, /\blore\b/i, /\b(?:inkwell|sing\s+together)\b/i],
+    patterns: [
+      /\bdisney\s+lorcana\b/i,
+      /\b(?:inkwell|sing\s+together|storyborn|dreamborn|floodborn)\b/i,
+      /\bravensburger\b/i,
+      /\b\d{1,3}\/\d{2,3}\s*[·•|]\s*(?:EN|FR|DE|IT)\s*[·•|]\s*\d{1,2}\b/i,
+    ],
   },
   {
     gameSlug: "one-piece",
-    patterns: [/\bone\s+piece\b/i, /\b(?:don!!|counter\s*\+\d+)\b/i],
+    patterns: [
+      /\bone\s+piece\b/i,
+      /\b(?:don!!|counter\s*\+\d+)\b/i,
+      /\b(?:eiichiro\s+oda|bandai)\b/i,
+    ],
   },
   {
     gameSlug: "digimon",
@@ -78,7 +93,12 @@ const TEXT_SIGNALS: Array<{ gameSlug: string; patterns: RegExp[] }> = [
   },
   {
     gameSlug: "riftbound",
-    patterns: [/\briftbound\b/i, /\bleague\s+of\s+legends\b/i],
+    patterns: [
+      /\briftbound\b/i,
+      /\bleague\s+of\s+legends\b/i,
+      /\briot\s+games\b/i,
+      /\b(?:champion\s+legend|battlefield|rune\s+deck)\b/i,
+    ],
   },
 ];
 
@@ -105,13 +125,34 @@ export function detectGameFromSignals(input: {
   if (hint) return hint;
 
   const num = (input.cardNumber ?? "").trim().toUpperCase();
-  if (/^[A-Z]{2,4}\d{2}-[A-Z]{0,3}\d{3}$/.test(num)) {
+  const code = (input.setCode ?? "").trim().toUpperCase();
+
+  // One Piece codes: OP01-001, OP05-119, ST01-001, EB01-012, PRB01-001, P-001
+  if (/^(?:OP|ST|EB|PRB)\d{2}-\d{3}$/.test(num)) return "one-piece";
+  if (/^P-\d{3}$/.test(num) && (code === "P" || /one\s*piece/i.test(input.text ?? ""))) {
+    return "one-piece";
+  }
+
+  // Riftbound codes: OGN-001/298, OGN-001a, SFD-042/220, PRO-001
+  if (/^(?:OGN|SFD|PRO)-\d{2,3}[A-Z]?(?:\/\d{2,3})?$/.test(num)) {
+    return "riftbound";
+  }
+  if (/^(?:OGN|SFD)$/.test(code)) return "riftbound";
+
+  // Yu-Gi-Oh! regional set codes: LOB-EN001, RA01-EN001, STBL-DE040, RC04-JP001
+  if (/^[A-Z0-9]{2,6}-(EN|DE|FR|IT|SP|ES|PT|JP|KR|AE|TC|SC)\d{2,4}$/.test(num)) {
+    return "yugioh";
+  }
+
+  // Digimon codes: BT1-084, BT15-001, EX01-001, RB01-001
+  if (/^(?:BT|EX|RB|LM)\d{1,2}-\d{3}$/.test(num)) return "digimon";
+
+  // Generic legacy Yu-Gi-Oh! (e.g. LOB-001, MRD-143) vs One Piece fallback
+  if (/^[A-Z]{2,4}\d{0,2}-[A-Z]{0,3}\d{3}$/.test(num)) {
     if (/^(?:OP|ST|EB|PRB)\d{2}-/.test(num)) return "one-piece";
     if (/^(?:BT|EX|ST|RB|LM|P)-?\d/.test(num)) return "digimon";
     return "yugioh";
   }
-  if (/^[A-Z]{3}-EN\d{3}$/.test(num)) return "yugioh";
-  if (/^[A-Z]{2,4}\d{2}-\d{3}$/.test(num)) return "one-piece";
 
   const text = [input.text, input.setCode].filter(Boolean).join(" ");
   if (!text.trim()) return null;

@@ -359,7 +359,10 @@ export function mapCatalogFinishToType(
     f.includes("pattern") ||
     f.includes("surge") ||
     f.includes("fracture") ||
-    f.includes("raised")
+    f.includes("raised") ||
+    f.includes("quartercentury") ||
+    f.includes("starlight") ||
+    f.includes("prismatic")
   ) {
     return "special_pattern_foil";
   }
@@ -446,14 +449,34 @@ export function classifyCardFinish(input: {
     const printingLower = (catalogCard.printing ?? "").toLowerCase();
     if (
       onlyType === "holo" &&
-      (printingLower === "alt_art" ||
-        printingLower === "full_art" ||
+      (printingLower.includes("alt_art") ||
+        printingLower.includes("full_art") ||
+        printingLower.includes("parallel") ||
+        printingLower.includes("manga") ||
+        printingLower.includes("showcase") ||
+        printingLower.includes("overnumbered") ||
         rarityLower.includes("illustration") ||
         rarityLower.includes("ultra") ||
         rarityLower.includes("hyper") ||
-        rarityLower.includes("enchanted"))
+        rarityLower.includes("enchanted") ||
+        rarityLower.includes("epic") ||
+        rarityLower.includes("iconic") ||
+        rarityLower.includes("showcase"))
     ) {
       onlyType = visionCues?.texturedSurface ? "textured_foil" : "full_foil";
+    }
+    if (
+      gameSlug === "yugioh" &&
+      (rarityLower.includes("quarter century") ||
+        rarityLower.includes("starlight") ||
+        rarityLower.includes("prismatic"))
+    ) {
+      onlyType = "special_pattern_foil";
+    } else if (
+      gameSlug === "yugioh" &&
+      (rarityLower.includes("ultimate") || rarityLower.includes("collector"))
+    ) {
+      onlyType = "textured_foil";
     }
     evidence.push(`Catalog confirms only one finish exists for this printing (${onlyLabel})`);
     return {

@@ -134,6 +134,7 @@ async function searchCatalogInPriorityOrder(
 }
 
 export async function runHybridRecognitionPipeline(input: {
+  scanItemId?: string | null;
   frontImageBase64: string;
   frontMimeType: string;
   backImageBase64?: string | null;
@@ -175,6 +176,7 @@ export async function runHybridRecognitionPipeline(input: {
       : input.frontMimeType,
     backImageBase64: input.backImageBase64,
     backMimeType: input.backMimeType,
+    headerCropBase64: preprocessed?.headerCropBase64 ?? null,
     footerCropBase64: preprocessed?.footerCropBase64 ?? null,
     midRightSymbolCropBase64: preprocessed?.midRightSymbolCropBase64 ?? null,
     preprocessQuality: preprocessed?.quality ?? null,
@@ -418,7 +420,9 @@ export async function runHybridRecognitionPipeline(input: {
   console.info(
     JSON.stringify({
       event: "scan_recognition_result",
+      scanItemId: input.scanItemId ?? null,
       status: decision.status,
+      verificationTier: decision.verificationTier ?? null,
       gameSlug,
       cardName: extraction.cardName,
       cardNumber: extraction.cardNumber,
@@ -431,6 +435,17 @@ export async function runHybridRecognitionPipeline(input: {
       candidateCount: decision.candidates.length,
       catalogProvider: decision.catalogProvider,
       reviewReason: decision.reviewReason,
+      originalDimensions: preprocessed
+        ? `${preprocessed.diagnostics.originalWidth}x${preprocessed.diagnostics.originalHeight}`
+        : null,
+      processedDimensions: preprocessed
+        ? `${preprocessed.diagnostics.processedWidth}x${preprocessed.diagnostics.processedHeight}`
+        : null,
+      originalBytes: preprocessed?.diagnostics.originalBytes ?? rawFrontBuffer.length,
+      processedBytes: preprocessed?.diagnostics.processedBytes ?? null,
+      jpegQuality: preprocessed?.diagnostics.jpegQuality ?? null,
+      sharpnessScore: preprocessed?.quality.sharpnessScore ?? null,
+      glareRatio: preprocessed?.quality.glareRatio ?? null,
       processingTimeMs: decision.processingTimeMs,
     })
   );

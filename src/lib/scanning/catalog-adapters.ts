@@ -6,6 +6,7 @@ import {
   areSetCodesEquivalent,
   resolveSetFromSymbols,
 } from "@/lib/scanning/symbol-catalog";
+import { extractYugiohLanguageFromSetCode } from "@/lib/scanning/game-rules";
 
 export interface CatalogSearchParams {
   gameSlug: string;
@@ -451,12 +452,18 @@ interface ScryfallCard {
   artist?: string;
   type_line?: string;
   finishes?: string[];
+  layout?: string;
   promo?: boolean;
+  promo_types?: string[];
   full_art?: boolean;
   border_color?: string;
   frame_effects?: string[];
   image_uris?: { normal?: string; small?: string };
-  card_faces?: Array<{ image_uris?: { normal?: string; small?: string } }>;
+  card_faces?: Array<{
+    name?: string;
+    printed_name?: string;
+    image_uris?: { normal?: string; small?: string };
+  }>;
   prices?: {
     usd?: string | null;
     usd_foil?: string | null;
@@ -520,12 +527,29 @@ function mapScryfallCard(
           ? usdEtched
           : null);
 
-  const printingTags = [
-    c.promo ? "promo" : null,
-    c.full_art ? "full_art" : null,
-    c.border_color === "borderless" ? "borderless" : null,
-    ...(c.frame_effects ?? []),
-  ].filter(Boolean);
+  const isDoubleFaced =
+    Boolean(c.card_faces && c.card_faces.length >= 2) ||
+    ["transform", "modal_dfc", "reversible_card", "double_faced_token"].includes(
+      (c.layout ?? "").toLowerCase()
+    );
+  const faceNames = (c.card_faces ?? [])
+    .map((f) => f.printed_name || f.name)
+    .filter((n): n is string => Boolean(n && n.trim()));
+
+  const printingTags = Array.from(
+    new Set(
+      [
+        c.promo ? "promo" : null,
+        c.full_art ? "full_art" : null,
+        c.border_color === "borderless" ? "borderless" : null,
+        isDoubleFaced ? "double_faced" : null,
+        ...(c.frame_effects ?? []).map((e) =>
+          e === "extendedart" ? "extended_art" : e
+        ),
+        ...(c.promo_types ?? []),
+      ].filter(Boolean)
+    )
+  );
 
   const releaseYear = c.released_at
     ? Number(c.released_at.slice(0, 4)) || null
@@ -558,8 +582,14 @@ function mapScryfallCard(
       finishPrices,
       artist: c.artist ?? null,
       typeLine: c.type_line ?? null,
+      layout: c.layout ?? null,
+      doubleFaced: isDoubleFaced,
+      faceNames,
       promo: Boolean(c.promo),
+      promoTypes: c.promo_types ?? [],
       fullArt: Boolean(c.full_art),
+      borderColor: c.border_color ?? null,
+      frameEffects: c.frame_effects ?? [],
     },
   };
 }
@@ -656,7 +686,9 @@ async function searchScryfall(
       .trim()
       .split("/")[0]
       .replace(/^0+(?=\d)/, "");
-    if (bareNum) parts.push(`cn:${bareNum}`);
+    if (bareNum) {
+      parts.push(/[^a-z0-9]/i.test(bareNum) ? `cn:"${bareNum}"` : `cn:${bareNum}`);
+    }
   }
 
   if (params.rarity?.trim() && params.rarity !== "all") {
@@ -1705,6 +1737,7 @@ interface YgoCard {
     set_name: string;
     set_code: string;
     set_rarity: string;
+    set_rarity_code?: string;
     set_price?: string;
   }>;
   card_images?: Array<{ image_url_small?: string; image_url?: string }>;
@@ -1824,11 +1857,20 @@ async function searchYugioh(
         /foil|ultra|secret|super|ultimate|ghost|starlight|collector|prismatic|quarter/i.test(
           s.set_rarity || ""
         );
-      const finish = isFoilRarity ? "foil" : "non-foil";
+      const isTexturedRarity = /ultimate|collector/i.test(s.set_rarity || "");
+      const finish = isTexturedRarity
+        ? "etched"
+        : isFoilRarity
+          ? "foil"
+          : "non-foil";
 
       if (params.finish && params.finish !== "all") {
         if (!matchesFinishFilter([finish], finish, params.finish)) continue;
       }
+
+      const detectedSetLang =
+        extractYugiohLanguageFromSetCode(s.set_code) ??
+        (params.language && params.language !== "all" ? params.language : "en");
 
       allResults.push({
         gameSlug: "yugioh",
@@ -1841,8 +1883,9 @@ async function searchYugioh(
         cardNumber: s.set_code ?? null,
         rarity: s.set_rarity || null,
         raritySymbol: null,
-        language: params.language && params.language !== "all" ? params.language : "en",
-        printing: "standard",
+        language: detectedSetLang,
+        printing:
+          (card.card_images?.length ?? 1) > 1 ? "multi_artwork" : "standard",
         finish,
         edition: null,
         imageUrl,
@@ -1853,6 +1896,8 @@ async function searchYugioh(
         metadata: {
           ygoId: card.id,
           typeLine: card.type ?? null,
+          setRarityCode: s.set_rarity_code ?? null,
+          artworkCount: card.card_images?.length ?? 1,
           availableFinishes: [finish],
           finishPrices: { [finish]: marketValue },
           sourceImageUrl,
@@ -2093,16 +2138,34 @@ async function searchLorcana(
     .map((c) => {
       const usd = c.prices?.usd ? Number(c.prices.usd) : null;
       const usdFoil = c.prices?.usd_foil ? Number(c.prices.usd_foil) : null;
-      const availableFinishes = ["non-foil", "foil"];
-      const finishPrices: Record<string, number | null> = {
-        "non-foil": usd !== null && !Number.isNaN(usd) ? usd : null,
-        foil: usdFoil !== null && !Number.isNaN(usdFoil) ? usdFoil : null,
-      };
+      const rarityLower = (c.rarity ?? "").toLowerCase();
+      const isFoilOnlyTier =
+        (rarityLower === "enchanted" ||
+          rarityLower === "epic" ||
+          rarityLower === "iconic") &&
+        usd === null;
+      const availableFinishes = isFoilOnlyTier ? ["foil"] : ["non-foil", "foil"];
+      const finishPrices: Record<string, number | null> = isFoilOnlyTier
+        ? { foil: usdFoil !== null && !Number.isNaN(usdFoil) ? usdFoil : null }
+        : {
+            "non-foil": usd !== null && !Number.isNaN(usd) ? usd : null,
+            foil: usdFoil !== null && !Number.isNaN(usdFoil) ? usdFoil : null,
+          };
+      const defaultFinish = isFoilOnlyTier ? "foil" : "non-foil";
       const finish =
-        matchesFinishFilter(availableFinishes, "non-foil", params.finish) ??
-        "non-foil";
-      const marketValue = finishPrices[finish] ?? finishPrices["non-foil"] ?? finishPrices.foil ?? null;
+        matchesFinishFilter(availableFinishes, defaultFinish, params.finish) ??
+        defaultFinish;
+      const marketValue =
+        finishPrices[finish] ?? finishPrices["non-foil"] ?? finishPrices.foil ?? null;
       const fullName = c.version ? `${c.name} - ${c.version}` : c.name;
+      const printing =
+        rarityLower === "enchanted" ||
+        rarityLower === "epic" ||
+        rarityLower === "iconic"
+          ? "alt_art"
+          : rarityLower === "promo"
+            ? "promo"
+            : "standard";
 
       return {
         gameSlug: "lorcana",
@@ -2116,7 +2179,7 @@ async function searchLorcana(
         rarity: c.rarity ? c.rarity.replace(/_/g, " ") : null,
         raritySymbol: null,
         language: c.lang ?? "en",
-        printing: c.rarity?.toLowerCase() === "enchanted" ? "alt_art" : "standard",
+        printing,
         finish,
         edition: null,
         imageUrl:
@@ -2127,6 +2190,8 @@ async function searchLorcana(
         priceSource: marketValue !== null ? "Lorcast (TCGplayer)" : null,
         priceRetrievedAt: marketValue !== null ? now : null,
         metadata: {
+          baseName: c.name,
+          version: c.version ?? null,
           availableFinishes,
           finishPrices,
           artist: c.illustrators?.join(", ") ?? null,
@@ -2344,8 +2409,8 @@ async function searchOnePieceOptcg(
     return initial;
   }
 
-  // Direct card_set_id lookup (e.g. OP01-024 or ST01-001) when available
-  if (/^[A-Z]{2,4}\d{2}-\d{3}$/i.test(cardNum)) {
+  // Direct card_set_id lookup (e.g. OP01-024, ST01-001, EB01-012, PRB01-001, P-001)
+  if (/^(?:[A-Z]{2,4}\d{2}-\d{3}|P-\d{3})$/i.test(cardNum)) {
     res = await fetchJsonWithTimeout<OptcgCard[]>(
       `https://optcgapi.com/api/sets/card/${encodeURIComponent(cardNum)}/`,
       {},
@@ -2427,11 +2492,28 @@ async function searchOnePieceOptcg(
   const cards: CatalogCardResult[] = filtered
     .slice(start, start + limit)
     .map((c) => {
+      const lowerName = (c.card_name ?? "").toLowerCase();
+      const lowerImageId = (c.card_image_id ?? "").toLowerCase();
+      const isManga = lowerName.includes("manga");
       const isParallel =
-        (c.card_name ?? "").toLowerCase().includes("parallel") ||
-        (c.card_image_id ?? "").toLowerCase().includes("_p");
+        isManga ||
+        lowerName.includes("parallel") ||
+        lowerName.includes("alternate art") ||
+        lowerImageId.includes("_p");
+      const isPromo =
+        (c.card_set_id ?? "").toUpperCase().startsWith("P-") ||
+        (c.rarity ?? "").toUpperCase() === "P" ||
+        lowerName.includes("promo");
+      const printing = isManga
+        ? "manga_rare"
+        : isParallel
+          ? "parallel"
+          : isPromo
+            ? "promo"
+            : "standard";
       const cleanName = (c.card_name || "Unknown One Piece Card")
         .replace(/\s*\(\d{3}\)\s*$/g, "")
+        .replace(/\s*\((?:Parallel|Alternate Art|Manga)\)\s*$/gi, "")
         .trim();
       const marketValue =
         typeof c.market_price === "number" &&
@@ -2439,6 +2521,9 @@ async function searchOnePieceOptcg(
         c.market_price > 0
           ? c.market_price
           : null;
+      const isFoilTier =
+        isParallel ||
+        ["SR", "SEC", "SP", "TR", "L"].includes((c.rarity || "").toUpperCase());
 
       return {
         gameSlug: "one-piece",
@@ -2452,10 +2537,8 @@ async function searchOnePieceOptcg(
         rarity: c.rarity || null,
         raritySymbol: c.rarity || null,
         language: "en",
-        printing: isParallel ? "alt_art" : "standard",
-        finish: isParallel || ["SR", "SEC", "SP", "L"].includes((c.rarity || "").toUpperCase())
-          ? "foil"
-          : "non-foil",
+        printing,
+        finish: isFoilTier ? "foil" : "non-foil",
         edition: null,
         imageUrl: c.card_image || null,
         marketValue,
@@ -2463,7 +2546,10 @@ async function searchOnePieceOptcg(
         priceSource: marketValue !== null ? "OPTCG API (Market)" : null,
         priceRetrievedAt: marketValue !== null ? (c.date_scraped || now) : null,
         metadata: {
-          availableFinishes: isParallel ? ["foil"] : ["non-foil", "foil"],
+          availableFinishes: isFoilTier ? ["foil"] : ["non-foil", "foil"],
+          isParallel,
+          isManga,
+          rawCardName: c.card_name ?? null,
           cardColor: c.card_color ?? null,
           cardType: c.card_type ?? null,
         },
@@ -2632,6 +2718,12 @@ async function searchRiftboundOpenRift(
       p.isOvernumbered ? "overnumbered" : null,
     ].filter(Boolean);
 
+    const resolvedFinish = p.finish || "non-foil";
+    const availableFinishes =
+      p.finish && p.finish !== "non-foil"
+        ? [resolvedFinish]
+        : ["non-foil", "foil"];
+
     resolved.push({
       gameSlug: "riftbound",
       externalProvider: "openrift",
@@ -2645,7 +2737,7 @@ async function searchRiftboundOpenRift(
       raritySymbol: null,
       language,
       printing: printingTags.length > 0 ? printingTags.join(", ") : "standard",
-      finish: p.finish || "non-foil",
+      finish: resolvedFinish,
       edition: null,
       imageUrl,
       releaseYear: p.printedYear ?? null,
@@ -2654,7 +2746,11 @@ async function searchRiftboundOpenRift(
       priceSource: null,
       priceRetrievedAt: null,
       metadata: {
+        availableFinishes,
         shortCode: p.shortCode ?? null,
+        artVariant: p.artVariant ?? null,
+        isSigned: Boolean(p.isSigned),
+        isOvernumbered: Boolean(p.isOvernumbered),
         artist: p.artist ?? null,
         domains: c?.domains ?? [],
         types: c?.types ?? [],

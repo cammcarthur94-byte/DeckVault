@@ -176,6 +176,7 @@ export async function processQueuedScanJobs(
         }
 
         const decision = await runHybridRecognitionPipeline({
+          scanItemId: payload.scanItemId,
           frontImageBase64: frontBuf.toString("base64"),
           frontMimeType: frontBlob.type || "image/jpeg",
           backImageBase64: backBuf ? backBuf.toString("base64") : null,

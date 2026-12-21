@@ -109,11 +109,25 @@ export async function persistRecognitionResult(
   const finishVerified =
     !decision.foilDetection ||
     decision.foilDetection.verification_status === "verified";
+  const setVerified =
+    decision.confidenceBreakdown?.setConfidence === null ||
+    decision.confidenceBreakdown?.setConfidence === undefined ||
+    decision.confidenceBreakdown.setConfidence >= 0.8;
+  const rarityVerified =
+    decision.confidenceBreakdown?.rarityConfidence === null ||
+    decision.confidenceBreakdown?.rarityConfidence === undefined ||
+    decision.confidenceBreakdown.rarityConfidence >= 0.7;
+  const hasCriticalUncertainField = (decision.uncertainFields ?? []).some((f) =>
+    ["set", "rarity", "printing"].includes(f.toLowerCase())
+  );
   const allowExactPrice =
     decision.status === "matched" &&
     decision.verificationTier !== "possible_match" &&
     decision.verificationTier !== "unidentified" &&
-    finishVerified;
+    finishVerified &&
+    setVerified &&
+    rarityVerified &&
+    !hasCriticalUncertainField;
 
   // Run scan_items update and candidate replacement in parallel
   await Promise.all([

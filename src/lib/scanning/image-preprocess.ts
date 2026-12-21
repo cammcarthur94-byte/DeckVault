@@ -18,7 +18,7 @@ export interface ImageQualityMetrics {
 }
 
 export interface PreprocessedCardImage {
-  /** Normalized upright full-card JPEG (trimmed + sharpened, max 1400px tall) */
+  /** Normalized upright full-card JPEG (conservatively trimmed + sharpened, max 2048px tall) */
   normalizedBuffer: Buffer;
   normalizedBase64: string;
   normalizedMimeType: "image/jpeg";
@@ -28,10 +28,21 @@ export interface PreprocessedCardImage {
   headerCropBase64: string | null;
   /** Enlarged right-mid strip (vintage Pokémon/MTG set symbol & Yu-Gi-Oh set code) */
   midRightSymbolCropBase64: string | null;
+  /** Diagnostic dimensions & byte metrics (PII-free) */
+  diagnostics: {
+    originalWidth: number;
+    originalHeight: number;
+    originalBytes: number;
+    processedWidth: number;
+    processedHeight: number;
+    processedBytes: number;
+    jpegQuality: number;
+  };
   quality: ImageQualityMetrics;
 }
 
-const MAX_NORMALIZED_HEIGHT = 1400;
+const MAX_NORMALIZED_HEIGHT = 2048;
+const NORMALIZED_JPEG_QUALITY = 92;
 const MIN_IDENTIFIABLE_EDGE = 260;
 
 /**
@@ -213,9 +224,13 @@ export async function preprocessCardImageForRecognition(
     .flatten({ background: "#ffffff" })
     .toBuffer({ resolveWithObject: true });
 
+  const originalWidth = oriented.info.width;
+  const originalHeight = oriented.info.height;
+  const originalBytes = inputBuffer.length;
+
   let workingBuf = oriented.data;
-  let workingW = oriented.info.width;
-  let workingH = oriented.info.height;
+  let workingW = originalWidth;
+  let workingH = originalHeight;
   let wasRotatedUpright = false;
 
   // If image is clearly landscape (card photographed sideways), rotate 90° clockwise to upright portrait
@@ -232,7 +247,7 @@ export async function preprocessCardImageForRecognition(
   // 2. Safe card boundary detection & background trimming
   const trimmed = await detectAndTrimCardBoundary(workingBuf, workingW, workingH);
 
-  // 3. Normalize resolution while preserving small text legibility
+  // 3. Preserve high-resolution detail (up to 2048px, 4:4:4 chroma subsampling for tiny colored icons)
   const normalized = await sharp(trimmed.buffer, { failOn: "none" })
     .resize({
       height: MAX_NORMALIZED_HEIGHT,
@@ -240,8 +255,8 @@ export async function preprocessCardImageForRecognition(
       fit: "inside",
       withoutEnlargement: true,
     })
-    .sharpen({ sigma: 0.8 })
-    .jpeg({ quality: 88 })
+    .sharpen({ sigma: 0.7 })
+    .jpeg({ quality: NORMALIZED_JPEG_QUALITY, chromaSubsampling: "4:4:4" })
     .toBuffer({ resolveWithObject: true });
 
   const normW = normalized.info.width;
@@ -298,6 +313,15 @@ export async function preprocessCardImageForRecognition(
     footerCropBase64,
     headerCropBase64,
     midRightSymbolCropBase64,
+    diagnostics: {
+      originalWidth,
+      originalHeight,
+      originalBytes,
+      processedWidth: normW,
+      processedHeight: normH,
+      processedBytes: normalized.data.length,
+      jpegQuality: NORMALIZED_JPEG_QUALITY,
+    },
     quality,
   };
 }

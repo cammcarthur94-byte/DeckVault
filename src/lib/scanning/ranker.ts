@@ -15,7 +15,9 @@ import {
 } from "@/lib/scanning/image-compare";
 import {
   areGameRaritiesCompatible,
+  detectIdenticalIdentifierMultiPrinting,
   detectIdenticalIdentifierMultiRarity,
+  isPremiumOrSpecialVariant,
   normalizeGameSpecificRarity,
 } from "@/lib/scanning/game-rules";
 import {
@@ -146,7 +148,7 @@ export function scoreCandidate(
     );
   }
 
-  // 1. Card Name (max 0.34)
+  // 1. Card Name (max 0.34) — supports MTG double-faced ("Front // Back") & Lorcana ("Name - Version")
   const extNameRaw = extraction.cardName || extraction.ocrNameCandidate || null;
   const extName = normalizeText(extNameRaw);
   const catName = normalizeText(card.cardName);
@@ -155,19 +157,48 @@ export function scoreCandidate(
       ? card.metadata.englishName
       : null
   );
+  const faceNameAliases: string[] = [];
+  if (card.cardName.includes("//")) {
+    for (const face of card.cardName.split("//")) {
+      const nf = normalizeText(face);
+      if (nf) faceNameAliases.push(nf);
+    }
+  }
+  if (Array.isArray(card.metadata?.faceNames)) {
+    for (const face of card.metadata.faceNames) {
+      if (typeof face === "string") {
+        const nf = normalizeText(face);
+        if (nf) faceNameAliases.push(nf);
+      }
+    }
+  }
+  const lorcanaBaseName =
+    card.gameSlug === "lorcana" && typeof card.metadata?.baseName === "string"
+      ? normalizeText(card.metadata.baseName)
+      : "";
 
   let nameStrong = false;
   let nameExact = false;
   if (extName && (catName || engAlias)) {
-    if (extName === catName || (engAlias && extName === engAlias)) {
+    if (
+      extName === catName ||
+      (engAlias && extName === engAlias) ||
+      faceNameAliases.includes(extName)
+    ) {
       score += 0.34;
       matchedSignals.push("Exact card name");
       nameStrong = true;
       nameExact = true;
+    } else if (lorcanaBaseName && extName === lorcanaBaseName) {
+      // Lorcana character name matched without version subtitle — strong identity but not full version match
+      score += 0.24;
+      matchedSignals.push("Close card name match");
+      nameStrong = true;
     } else {
       const overlap = Math.max(
         tokenOverlapScore(extName, catName),
-        engAlias ? tokenOverlapScore(extName, engAlias) : 0
+        engAlias ? tokenOverlapScore(extName, engAlias) : 0,
+        ...faceNameAliases.map((f) => tokenOverlapScore(extName, f))
       );
       if (overlap >= 0.75) {
         score += 0.26;
@@ -471,26 +502,39 @@ export function scoreCandidate(
   const catPrinting = normalizeText(card.printing);
   const catEdition = normalizeText(card.edition);
 
-  if (extVariants.has("alt_art") || extVariants.has("full_art")) {
+  if (
+    extVariants.has("alt_art") ||
+    extVariants.has("full_art") ||
+    extVariants.has("parallel") ||
+    extVariants.has("manga_rare") ||
+    extVariants.has("borderless") ||
+    extVariants.has("showcase") ||
+    extVariants.has("extended_art") ||
+    extVariants.has("overnumbered")
+  ) {
     if (
       catPrinting.includes("alt") ||
       catPrinting.includes("full") ||
+      catPrinting.includes("parallel") ||
+      catPrinting.includes("manga") ||
       catPrinting.includes("showcase") ||
-      catPrinting.includes("borderless")
+      catPrinting.includes("borderless") ||
+      catPrinting.includes("extended") ||
+      catPrinting.includes("overnumbered")
     ) {
-      variantScore += 0.03;
+      variantScore += 0.04;
       matchedSignals.push(`Variant ${card.printing}`);
-    } else if (hasExactCardIdentity) {
-      // Standard-numbered modern ex/V/GX cards often have full-bleed art that Vision tags as
+    } else if (hasExactCardIdentity && card.gameSlug === "pokemon") {
+      // Standard-numbered modern Pokémon ex/V/GX cards often have full-bleed art that Vision tags as
       // full_art; do not penalize when exact name + full collector number + set already match.
     } else if (!catPrinting) {
       uncertainties.push(
-        "Catalog has no artwork-variant metadata for the detected full/alt art"
+        "Catalog has no artwork-variant metadata for the detected special printing"
       );
     } else {
       score -= 0.18;
       conflicts.push(
-        `Artwork variant conflict (detected alt/full art vs catalog "${card.printing || "standard"}")`
+        `Artwork variant conflict (detected special printing vs catalog "${card.printing || "standard"}")`
       );
     }
   }
@@ -652,6 +696,31 @@ export function scoreCandidate(
     );
   }
 
+  const collectorNumberConfidence =
+    extNum && catNum
+      ? nullableConfidence(
+          extNum === catNum
+            ? 0.98
+            : numberBase(extNum) === numberBase(catNum)
+              ? 0.72
+              : 0.05
+        )
+      : null;
+
+  const rarityConfidence =
+    extRarity && catRarity
+      ? nullableConfidence(
+          areGameRaritiesCompatible(card.gameSlug, extRarity, catRarity, extLang)
+            ? 0.95
+            : hasExactCardIdentity &&
+                card.gameSlug !== "yugioh" &&
+                adjacentHoloRarities.has(extRarity) &&
+                adjacentHoloRarities.has(catRarity)
+              ? 0.78
+              : 0.08
+        )
+      : null;
+
   const finishConfidence =
     extFinish && catFinish ? (finishMatched ? 0.95 : 0.05) : null;
 
@@ -664,6 +733,8 @@ export function scoreCandidate(
   const breakdown: ConfidenceBreakdown = {
     cardIdentityConfidence,
     setConfidence,
+    collectorNumberConfidence,
+    rarityConfidence,
     exactVariantConfidence,
     finishConfidence,
     conditionConfidence,
@@ -804,8 +875,11 @@ export function evaluateRecognitionDecision(
   const top2 = ranked[1];
   const margin = top2 ? top1.confidenceScore - top2.confidenceScore : 1;
 
-  // Phase 6: Check if multiple catalog rarities share identical printed identifiers
-  // (e.g. Yu-Gi-Oh! Rarity Collection RA01-EN001 printed in Super/Ultra/Secret/QCSR).
+  // Phase 6 & 9: Check if multiple catalog rarities OR multiple distinct artwork printings
+  // share identical printed identifiers:
+  // - Yu-Gi-Oh! Rarity Collection (RA01-EN001 printed in Super/Ultra/Secret/Ultimate/Collector's/QCSR)
+  // - One Piece Parallel / Manga Rare (OP05-119 Standard vs Parallel vs Manga sharing same code)
+  // - MTG / Riftbound / Lorcana alternate printings sharing an identical collector code
   const multiRarityCheck = detectIdenticalIdentifierMultiRarity(
     top1.card,
     catalogCards
@@ -814,9 +888,38 @@ export function evaluateRecognitionDecision(
   const multiRarityUnresolved =
     multiRarityCheck.isAmbiguous && !hasExplicitRaritySignal;
 
+  const multiPrintingCheck = detectIdenticalIdentifierMultiPrinting(
+    top1.card,
+    catalogCards
+  );
+  const hasExplicitPrintingOrVisualEvidence =
+    (top1.visualBreakdown?.overall ?? 0) >= 0.78 ||
+    top1.matchedSignals.some(
+      (s) => s.startsWith("Visual match") || s.startsWith("Variant ")
+    );
+  const multiPrintingUnresolved =
+    multiPrintingCheck.isAmbiguous && !hasExplicitPrintingOrVisualEvidence;
+
+  // Safeguard: Never auto-accept a premium/expensive variant when set or rarity could not be verified.
+  const isPremiumTop = isPremiumOrSpecialVariant(
+    top1.card.gameSlug,
+    top1.card.rarity,
+    top1.card.printing
+  );
+  const premiumUnverifiedSet =
+    isPremiumTop && (top1.confidenceBreakdown?.setConfidence ?? 0) < 0.8;
+  const premiumUnverifiedRarity =
+    isPremiumTop &&
+    top1.card.gameSlug === "yugioh" &&
+    !hasExplicitRaritySignal;
+
   const hasConflicts = top1.conflicts.length > 0;
   const hasUncertainties =
-    (top1.uncertainties?.length ?? 0) > 0 || multiRarityUnresolved;
+    (top1.uncertainties?.length ?? 0) > 0 ||
+    multiRarityUnresolved ||
+    multiPrintingUnresolved ||
+    premiumUnverifiedSet ||
+    premiumUnverifiedRarity;
   const meetsThreshold = top1.confidenceScore >= AUTO_MATCH_CONFIDENCE_THRESHOLD;
   const meetsMargin = margin >= AUTO_MATCH_MIN_MARGIN;
 
@@ -874,6 +977,21 @@ export function evaluateRecognitionDecision(
       `Multiple rarities share identical printed identifiers (${multiRarityCheck.distinctRarities.join(", ")}) — confirm exact rarity`
     );
   }
+  if (multiPrintingUnresolved) {
+    reasons.push(
+      `Multiple artwork/printing variants share identical card code (${multiPrintingCheck.distinctPrintings.join(", ")}) — confirm exact artwork/parallel`
+    );
+  }
+  if (premiumUnverifiedSet) {
+    reasons.push(
+      "Set could not be verified for this premium/special variant — manual confirmation required before assigning market price"
+    );
+  }
+  if (premiumUnverifiedRarity) {
+    reasons.push(
+      "Premium Yu-Gi-Oh! rarity requires explicit foil/lettering verification — manual confirmation required"
+    );
+  }
   if (hasConflicts) {
     reasons.push(`Conflicting attributes: ${top1.conflicts.join(", ")}`);
   }
@@ -891,8 +1009,11 @@ export function evaluateRecognitionDecision(
   const uncertainFields = Array.from(
     new Set([
       ...(extraction.evidence?.uncertainFields ?? []),
-      ...(multiRarityUnresolved ? ["rarity"] : []),
-      ...((top1.confidenceBreakdown?.setConfidence ?? 1) < 0.8 ? ["set"] : []),
+      ...(multiRarityUnresolved || premiumUnverifiedRarity ? ["rarity"] : []),
+      ...(multiPrintingUnresolved ? ["printing"] : []),
+      ...((top1.confidenceBreakdown?.setConfidence ?? 1) < 0.8 || premiumUnverifiedSet
+        ? ["set"]
+        : []),
       ...((top1.confidenceBreakdown?.finishConfidence ?? 1) < 0.8 ? ["finish"] : []),
     ])
   );
