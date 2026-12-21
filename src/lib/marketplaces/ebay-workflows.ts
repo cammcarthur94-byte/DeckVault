@@ -10,11 +10,13 @@ import {
   mapConditionToEbayInventoryCondition,
 } from "@/lib/marketplaces/ebay";
 import {
+  createEbayItemDraft,
   createOrUpdateEbayOffer,
   fetchEbayOrders,
   fetchEbayPoliciesForMarketplace,
   publishEbayOffer,
   upsertEbayInventoryItem,
+  withdrawEbayOffer,
   type FetchLike,
 } from "@/lib/marketplaces/ebay-api";
 import type {
@@ -184,6 +186,8 @@ export interface InventoryItemForPublish {
   image_url?: string | null;
 }
 
+export type EbayPublishMode = "publish" | "stage_offer" | "seller_hub_draft";
+
 export function validateEbayListingBatch(params: {
   connection: MarketplaceConnectionRecord | null;
   hasValidCredentials: boolean;
@@ -192,7 +196,10 @@ export function validateEbayListingBatch(params: {
   cachedPolicies: EbayBusinessPolicyRecord[];
   items: InventoryItemForPublish[];
   overrideMerchantLocationKey?: string | null;
+  mode?: EbayPublishMode;
 }): EbayListingValidationItem[] {
+  const mode: EbayPublishMode = params.mode ?? "publish";
+  const requiresPoliciesAndLocation = mode !== "seller_hub_draft";
   const mpInfo = getEbayMarketplaceInfo(params.marketplaceId);
   const fulfillmentId =
     params.profile?.fulfillment_policy_id ||
@@ -280,32 +287,34 @@ export function validateEbayListingBatch(params: {
       missing.push("eBay listing category ID is required");
     }
 
-    if (!merchantLocationKey) {
-      missing.push("eBay merchant inventory location key is required");
-    }
+    if (requiresPoliciesAndLocation) {
+      if (!merchantLocationKey) {
+        missing.push("eBay merchant inventory location key is required");
+      }
 
-    if (!fulfillmentId) {
-      missing.push(`Fulfillment (shipping) policy required for ${mpInfo.marketplaceId}`);
-    } else if (mpPolicies.length > 0 && !hasFulfillmentInCache) {
-      missing.push(
-        `Fulfillment policy ${fulfillmentId} is not valid for ${mpInfo.marketplaceId}`
-      );
-    }
+      if (!fulfillmentId) {
+        missing.push(`Fulfillment (shipping) policy required for ${mpInfo.marketplaceId}`);
+      } else if (mpPolicies.length > 0 && !hasFulfillmentInCache) {
+        missing.push(
+          `Fulfillment policy ${fulfillmentId} is not valid for ${mpInfo.marketplaceId}`
+        );
+      }
 
-    if (!returnId) {
-      missing.push(`Return policy required for ${mpInfo.marketplaceId}`);
-    } else if (mpPolicies.length > 0 && !hasReturnInCache) {
-      missing.push(
-        `Return policy ${returnId} is not valid for ${mpInfo.marketplaceId}`
-      );
-    }
+      if (!returnId) {
+        missing.push(`Return policy required for ${mpInfo.marketplaceId}`);
+      } else if (mpPolicies.length > 0 && !hasReturnInCache) {
+        missing.push(
+          `Return policy ${returnId} is not valid for ${mpInfo.marketplaceId}`
+        );
+      }
 
-    if (!paymentId) {
-      missing.push(`Payment policy required for ${mpInfo.marketplaceId}`);
-    } else if (mpPolicies.length > 0 && !hasPaymentInCache) {
-      missing.push(
-        `Payment policy ${paymentId} is not valid for ${mpInfo.marketplaceId}`
-      );
+      if (!paymentId) {
+        missing.push(`Payment policy required for ${mpInfo.marketplaceId}`);
+      } else if (mpPolicies.length > 0 && !hasPaymentInCache) {
+        missing.push(
+          `Payment policy ${paymentId} is not valid for ${mpInfo.marketplaceId}`
+        );
+      }
     }
 
     if (!item.set_name) {
@@ -390,20 +399,27 @@ export async function publishValidatedEbayListings(
     profileId: string | null;
     validations: EbayListingValidationItem[];
     imageUrlByItemId?: Record<string, string | null>;
+    mode?: EbayPublishMode;
     fetchImpl?: FetchLike;
   }
 ): Promise<{
+  mode: EbayPublishMode;
   publishedCount: number;
+  stagedCount: number;
+  draftedCount: number;
   failedCount: number;
   results: Array<{
     inventoryItemId: string;
     sku: string;
-    status: "active" | "error";
+    status: "active" | "draft" | "error";
     offerId?: string;
     listingId?: string;
+    itemDraftId?: string;
+    sellFlowUrl?: string;
     error?: string;
   }>;
 }> {
+  const mode: EbayPublishMode = params.mode ?? "publish";
   const tokenRes = await getValidEbayAccessToken(
     supabase,
     params.businessId,
@@ -412,7 +428,10 @@ export async function publishValidatedEbayListings(
   );
   if (!tokenRes.ok || !tokenRes.accessToken) {
     return {
+      mode,
       publishedCount: 0,
+      stagedCount: 0,
+      draftedCount: 0,
       failedCount: params.validations.length,
       results: params.validations.map((v) => ({
         inventoryItemId: v.inventoryItemId,
@@ -427,13 +446,17 @@ export async function publishValidatedEbayListings(
   const results: Array<{
     inventoryItemId: string;
     sku: string;
-    status: "active" | "error";
+    status: "active" | "draft" | "error";
     offerId?: string;
     listingId?: string;
+    itemDraftId?: string;
+    sellFlowUrl?: string;
     error?: string;
   }> = [];
 
   let publishedCount = 0;
+  let stagedCount = 0;
+  let draftedCount = 0;
   let failedCount = 0;
 
   for (const item of params.validations) {
@@ -449,7 +472,7 @@ export async function publishValidatedEbayListings(
     }
 
     const p = item.preview;
-    // Check for an existing non-ended offer for this (connection, marketplace, sku) to prevent duplicate offers
+    // Check for an existing non-ended listing for this (connection, marketplace, sku) to prevent duplicates
     const { data: existingListing } = await supabase
       .from("marketplace_listings")
       .select("id, external_offer_id, external_listing_id")
@@ -462,7 +485,99 @@ export async function publishValidatedEbayListings(
 
     const imgUrl = params.imageUrlByItemId?.[item.inventoryItemId] ?? null;
 
-    // 1. Create or update Inventory Item
+    // Mode 3: eBay Sell Listing API (/sell/listing/v1_beta/item_draft) -> Seller Hub Drafts
+    if (mode === "seller_hub_draft") {
+      const draftRes = await createEbayItemDraft({
+        accessToken: tokenRes.accessToken,
+        marketplaceId: p.marketplaceId,
+        sku: item.sku,
+        title: p.title,
+        description: p.description,
+        categoryId: p.categoryId,
+        condition: p.condition,
+        price: p.price,
+        currency: p.currency,
+        aspects: p.itemSpecifics,
+        imageUrls: imgUrl ? [imgUrl] : undefined,
+        fetchImpl: params.fetchImpl,
+      });
+
+      if (!draftRes.ok || !draftRes.data?.itemDraftId) {
+        failedCount += 1;
+        const errMsg = draftRes.error?.message || "Could not create Seller Hub draft.";
+        results.push({
+          inventoryItemId: item.inventoryItemId,
+          sku: item.sku,
+          status: "error",
+          error: errMsg,
+        });
+        continue;
+      }
+
+      const { itemDraftId, sellFlowUrl } = draftRes.data;
+      const appliedPolicies = {
+        sellerAccount: params.connection.account_identifier,
+        draftKind: "seller_hub_draft",
+        itemDraftId,
+        ...(sellFlowUrl ? { sellFlowUrl } : {}),
+      };
+
+      if (existingListing?.id) {
+        await supabase
+          .from("marketplace_listings")
+          .update({
+            title: p.title,
+            listing_price: p.price,
+            currency: p.currency,
+            quantity: p.quantity,
+            status: "draft",
+            external_listing_id: itemDraftId,
+            selling_profile_id: params.profileId,
+            applied_policies: appliedPolicies,
+            validation_errors: [],
+            last_synced_at: nowIso,
+            last_error: null,
+          })
+          .eq("id", existingListing.id);
+      } else {
+        await supabase.from("marketplace_listings").insert({
+          business_id: params.businessId,
+          connection_id: params.connection.id,
+          inventory_item_id: item.inventoryItemId,
+          marketplace_id: p.marketplaceId,
+          external_listing_id: itemDraftId,
+          selling_profile_id: params.profileId,
+          sku: item.sku,
+          title: p.title,
+          listing_price: p.price,
+          currency: p.currency,
+          quantity: p.quantity,
+          status: "draft",
+          applied_policies: appliedPolicies,
+          validation_errors: [],
+          last_synced_at: nowIso,
+        });
+      }
+
+      await supabase
+        .from("inventory_items")
+        .update({ listing_status: "draft" })
+        .eq("id", item.inventoryItemId)
+        .eq("business_id", params.businessId)
+        .eq("listing_status", "unlisted");
+
+      draftedCount += 1;
+      results.push({
+        inventoryItemId: item.inventoryItemId,
+        sku: item.sku,
+        status: "draft",
+        itemDraftId,
+        sellFlowUrl,
+      });
+      continue;
+    }
+
+    // 1. Create or update Inventory Item (used by both "publish" and "stage_offer")
     const invRes = await upsertEbayInventoryItem({
       accessToken: tokenRes.accessToken,
       marketplaceId: p.marketplaceId,
@@ -520,7 +635,72 @@ export async function publishValidatedEbayListings(
 
     const offerId = offerRes.data.offerId;
 
-    // 3. Publish Offer (skip re-publish if already active with a listingId)
+    // Mode 2: Stage as unpublished eBay Inventory API offer (do not publish live yet)
+    if (mode === "stage_offer") {
+      const appliedPolicies = {
+        fulfillmentPolicyId: p.fulfillmentPolicyId,
+        returnPolicyId: p.returnPolicyId,
+        paymentPolicyId: p.paymentPolicyId,
+        merchantLocationKey: p.merchantLocationKey,
+        sellerAccount: params.connection.account_identifier,
+        draftKind: "staged_offer",
+      };
+
+      if (existingListing?.id) {
+        await supabase
+          .from("marketplace_listings")
+          .update({
+            title: p.title,
+            listing_price: p.price,
+            currency: p.currency,
+            quantity: p.quantity,
+            status: "draft",
+            external_offer_id: offerId,
+            selling_profile_id: params.profileId,
+            applied_policies: appliedPolicies,
+            validation_errors: [],
+            last_synced_at: nowIso,
+            last_error: null,
+          })
+          .eq("id", existingListing.id);
+      } else {
+        await supabase.from("marketplace_listings").insert({
+          business_id: params.businessId,
+          connection_id: params.connection.id,
+          inventory_item_id: item.inventoryItemId,
+          marketplace_id: p.marketplaceId,
+          external_offer_id: offerId,
+          selling_profile_id: params.profileId,
+          sku: item.sku,
+          title: p.title,
+          listing_price: p.price,
+          currency: p.currency,
+          quantity: p.quantity,
+          status: "draft",
+          applied_policies: appliedPolicies,
+          validation_errors: [],
+          last_synced_at: nowIso,
+        });
+      }
+
+      await supabase
+        .from("inventory_items")
+        .update({ listing_status: "draft" })
+        .eq("id", item.inventoryItemId)
+        .eq("business_id", params.businessId)
+        .eq("listing_status", "unlisted");
+
+      stagedCount += 1;
+      results.push({
+        inventoryItemId: item.inventoryItemId,
+        sku: item.sku,
+        status: "draft",
+        offerId,
+      });
+      continue;
+    }
+
+    // Mode 1: Publish Offer live (skip re-publish if already active with a listingId)
     let listingId = existingListing?.external_listing_id ?? null;
     if (!listingId) {
       const pubRes = await publishEbayOffer({
@@ -607,6 +787,7 @@ export async function publishValidatedEbayListings(
     });
   }
 
+  const processedTotal = publishedCount + stagedCount + draftedCount;
   await supabase.from("marketplace_sync_logs").insert({
     business_id: params.businessId,
     connection_id: params.connection.id,
@@ -615,11 +796,12 @@ export async function publishValidatedEbayListings(
     status:
       failedCount === 0
         ? "completed"
-        : publishedCount > 0
+        : processedTotal > 0
           ? "partial"
           : "failed",
-    items_processed: publishedCount,
+    items_processed: processedTotal,
     items_failed: failedCount,
+    details: { mode },
     error_message:
       failedCount > 0
         ? results.find((r) => r.status === "error")?.error ?? null
@@ -627,7 +809,256 @@ export async function publishValidatedEbayListings(
     completed_at: nowIso,
   });
 
-  return { publishedCount, failedCount, results };
+  return { mode, publishedCount, stagedCount, draftedCount, failedCount, results };
+}
+
+/**
+ * Publishes a single existing eBay listing row (local draft or staged offer)
+ * via the official eBay Sell Inventory API.
+ */
+export async function publishSingleEbayListingRow(
+  supabase: SupabaseClient,
+  params: {
+    businessId: string;
+    connection: MarketplaceConnectionRecord;
+    listing: {
+      id: string;
+      sku: string;
+      title: string;
+      listing_price: number;
+      currency: string;
+      quantity: number;
+      marketplace_id?: string | null;
+      external_offer_id?: string | null;
+      external_listing_id?: string | null;
+      selling_profile_id?: string | null;
+    };
+    inventoryItem: InventoryItemForPublish | null;
+    fetchImpl?: FetchLike;
+  }
+): Promise<{
+  ok: boolean;
+  offerId?: string;
+  listingId?: string;
+  marketplaceId?: string;
+  error?: string;
+}> {
+  const tokenRes = await getValidEbayAccessToken(
+    supabase,
+    params.businessId,
+    params.connection.id,
+    params.fetchImpl
+  );
+  if (!tokenRes.ok || !tokenRes.accessToken) {
+    return { ok: false, error: tokenRes.error || "eBay OAuth token unavailable." };
+  }
+
+  const [{ data: profile }, { data: cachedPolicies }] = await Promise.all([
+    params.listing.selling_profile_id
+      ? supabase
+          .from("ebay_selling_profiles")
+          .select("*")
+          .eq("id", params.listing.selling_profile_id)
+          .eq("business_id", params.businessId)
+          .maybeSingle()
+      : supabase
+          .from("ebay_selling_profiles")
+          .select("*")
+          .eq("connection_id", params.connection.id)
+          .eq("business_id", params.businessId)
+          .eq("is_default", true)
+          .maybeSingle(),
+    supabase
+      .from("ebay_business_policies")
+      .select("*")
+      .eq("connection_id", params.connection.id)
+      .eq("business_id", params.businessId),
+  ]);
+
+  const typedProfile = (profile as EbaySellingProfileRecord | null) ?? null;
+  const mpInfo = getEbayMarketplaceInfo(
+    params.listing.marketplace_id ||
+      typedProfile?.marketplace_id ||
+      params.connection.region
+  );
+
+  const fulfillmentId =
+    typedProfile?.fulfillment_policy_id ||
+    params.connection.policies?.shippingPolicyId ||
+    null;
+  const returnId =
+    typedProfile?.return_policy_id ||
+    params.connection.policies?.returnPolicyId ||
+    null;
+  const paymentId =
+    typedProfile?.payment_policy_id ||
+    params.connection.policies?.paymentPolicyId ||
+    null;
+  const merchantLocationKey =
+    typedProfile?.merchant_location_key ||
+    params.connection.policies?.merchantLocationKey ||
+    null;
+
+  if (!fulfillmentId || !returnId || !paymentId) {
+    return {
+      ok: false,
+      error: `Configure eBay Shipping, Return, and Payment Policy IDs for ${mpInfo.marketplaceId} in Marketplaces before publishing.`,
+    };
+  }
+  if (!merchantLocationKey) {
+    return {
+      ok: false,
+      error:
+        "Configure an eBay merchant inventory location key in Marketplaces before publishing.",
+    };
+  }
+
+  const inv = params.inventoryItem;
+  const condInfo = mapConditionToEbayInventoryCondition(
+    inv?.condition || "near_mint"
+  );
+  const categoryId =
+    typedProfile?.listing_category_id ||
+    getEbayCategoryId(inv?.game_slug || "pokemon");
+
+  const description = inv
+    ? generateEbayListingDescription({
+        sku: params.listing.sku,
+        cardName: inv.card_name,
+        gameSlug: inv.game_slug,
+        setName: inv.set_name,
+        cardNumber: inv.card_number,
+        rarity: inv.rarity,
+        finish: inv.finish,
+        condition: inv.condition,
+        language: inv.language,
+        quantity: params.listing.quantity,
+        listingPrice: Number(params.listing.listing_price),
+        currency: mpInfo.currency,
+      })
+    : params.listing.title;
+
+  const aspects: Record<string, string[]> = {
+    Game: [getEbayGameAspectName(inv?.game_slug || "pokemon")],
+    "Card Name": [inv?.card_name || params.listing.title],
+    Condition: [condInfo.descriptorLabel],
+  };
+  if (inv?.set_name) aspects["Set"] = [inv.set_name];
+  if (inv?.card_number) aspects["Card Number"] = [inv.card_number];
+  if (inv?.rarity) aspects["Rarity"] = [inv.rarity];
+  if (inv?.finish) aspects["Finish"] = [inv.finish];
+  if (inv?.language) aspects["Language"] = [inv.language.toUpperCase()];
+
+  // 1. Upsert Inventory Item with latest title/price/qty/image
+  const invRes = await upsertEbayInventoryItem({
+    accessToken: tokenRes.accessToken,
+    marketplaceId: mpInfo.marketplaceId,
+    sku: params.listing.sku,
+    title: params.listing.title,
+    description,
+    quantity: params.listing.quantity,
+    condition: condInfo.condition,
+    aspects,
+    imageUrls: inv?.image_url ? [inv.image_url] : undefined,
+    fetchImpl: params.fetchImpl,
+  });
+  if (!invRes.ok) {
+    return {
+      ok: false,
+      error: `eBay Inventory Item error: ${invRes.error?.message || "Unknown"}`,
+    };
+  }
+
+  // 2. Create or update Offer (reusing staged external_offer_id if present)
+  const offerRes = await createOrUpdateEbayOffer({
+    accessToken: tokenRes.accessToken,
+    existingOfferId: params.listing.external_offer_id ?? null,
+    sku: params.listing.sku,
+    marketplaceId: mpInfo.marketplaceId,
+    availableQuantity: params.listing.quantity,
+    categoryId,
+    listingDescription: description,
+    price: Number(params.listing.listing_price),
+    currency: mpInfo.currency,
+    fulfillmentPolicyId: fulfillmentId,
+    returnPolicyId: returnId,
+    paymentPolicyId: paymentId,
+    merchantLocationKey,
+    fetchImpl: params.fetchImpl,
+  });
+  if (!offerRes.ok || !offerRes.data?.offerId) {
+    return {
+      ok: false,
+      error: `eBay Offer error: ${offerRes.error?.message || "Unknown"}`,
+    };
+  }
+
+  const offerId = offerRes.data.offerId;
+
+  // 3. Publish Offer live on eBay
+  const pubRes = await publishEbayOffer({
+    accessToken: tokenRes.accessToken,
+    marketplaceId: mpInfo.marketplaceId,
+    offerId,
+    fetchImpl: params.fetchImpl,
+  });
+  if (!pubRes.ok || !pubRes.data?.listingId) {
+    return {
+      ok: false,
+      offerId,
+      error: `eBay Publish error: ${pubRes.error?.message || "Unknown"}`,
+    };
+  }
+
+  void cachedPolicies;
+
+  return {
+    ok: true,
+    offerId,
+    listingId: pubRes.data.listingId,
+    marketplaceId: mpInfo.marketplaceId,
+  };
+}
+
+/**
+ * Withdraws an active eBay offer when ending a listing from DeckLedger.
+ */
+export async function withdrawSingleEbayListingRow(
+  supabase: SupabaseClient,
+  params: {
+    businessId: string;
+    connection: MarketplaceConnectionRecord;
+    offerId: string;
+    marketplaceId?: string | null;
+    fetchImpl?: FetchLike;
+  }
+): Promise<{ ok: boolean; error?: string }> {
+  const tokenRes = await getValidEbayAccessToken(
+    supabase,
+    params.businessId,
+    params.connection.id,
+    params.fetchImpl
+  );
+  if (!tokenRes.ok || !tokenRes.accessToken) {
+    return { ok: false, error: tokenRes.error || "eBay OAuth token unavailable." };
+  }
+
+  const mpInfo = getEbayMarketplaceInfo(
+    params.marketplaceId || params.connection.region
+  );
+  const res = await withdrawEbayOffer({
+    accessToken: tokenRes.accessToken,
+    marketplaceId: mpInfo.marketplaceId,
+    offerId: params.offerId,
+    fetchImpl: params.fetchImpl,
+  });
+  if (!res.ok) {
+    return {
+      ok: false,
+      error: `eBay Withdraw error: ${res.error?.message || "Unknown"}`,
+    };
+  }
+  return { ok: true };
 }
 
 export async function syncEbayOrdersToDb(

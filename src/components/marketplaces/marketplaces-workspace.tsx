@@ -1,19 +1,20 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
   Download,
   ExternalLink,
   Gauge,
-  Layers,
   Loader2,
+  MoreHorizontal,
+  Plus,
   RefreshCw,
+  Search,
   Settings2,
-  ShieldCheck,
+  Trash2,
   Unplug,
-  Zap,
 } from "lucide-react";
 import {
   EBAY_MARKETPLACES,
@@ -33,17 +34,32 @@ import { EbaySettingsPanel } from "@/components/marketplaces/ebay-settings-panel
 import { ShopifySettingsPanel } from "@/components/marketplaces/shopify-settings-panel";
 import { MarketplaceIcon } from "@/components/marketplaces/marketplace-icon";
 import { MarketplaceIntegrationPanel } from "@/components/marketplaces/marketplace-integration-panel";
+import {
+  ConnectionStatusBadge,
+  formatFullDateTime,
+  formatRelativeSync,
+} from "@/components/marketplaces/connection-status-badge";
+import { RemoveConnectionDialog } from "@/components/marketplaces/remove-connection-dialog";
 import { PageHeader } from "@/components/shared/page-header";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import {
   Select,
   SelectContent,
@@ -52,6 +68,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { cn } from "@/lib/utils";
 
 interface MarketplacesWorkspaceProps {
   initialConnections: MarketplaceConnectionRecord[];
@@ -64,6 +81,10 @@ interface MarketplacesWorkspaceProps {
   businessName: string;
 }
 
+type ChannelCategoryFilter = "all" | "direct" | "storefronts" | "marketplaces";
+type ConnectionStatusFilter = "all" | "active" | "inactive";
+
+const DIRECT_OAUTH_PROVIDERS: MarketplaceProvider[] = ["ebay", "shopify"];
 const STORE_PLATFORM_PROVIDERS: MarketplaceProvider[] = [
   "square",
   "wix",
@@ -73,160 +94,396 @@ const STORE_PLATFORM_PROVIDERS: MarketplaceProvider[] = [
 const AUTH_LABELS: Record<string, string> = {
   oauth: "OAuth 2.0",
   api_key: "API key",
-  csv_only: "CSV workflow",
+  csv_only: "CSV export",
 };
 
-function formatSyncTime(iso: string | null | undefined): string {
-  if (!iso) return "Never synced";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "Never synced";
-  return d.toLocaleString();
-}
+const STATUS_SORT_ORDER: Record<MarketplaceConnectionRecord["status"], number> =
+  {
+    connected: 0,
+    csv_only: 1,
+    error: 2,
+    disconnected: 3,
+  };
 
-function formatConnectionStatus(
-  status: MarketplaceConnectionRecord["status"]
+function getConnectionDisplayName(
+  conn: MarketplaceConnectionRecord,
+  providerName: string
 ): string {
-  if (status === "csv_only") return "CSV Ready";
-  if (status === "connected") return "Connected";
-  if (status === "error") return "Error";
-  return "Disconnected";
+  if (conn.account_identifier) return conn.account_identifier;
+  if (conn.shop_domain) return conn.shop_domain;
+  if (conn.provider === "ebay") return `eBay (${conn.region})`;
+  if (conn.provider === "shopify") return "Shopify Store";
+  return `${providerName} (${conn.region})`;
 }
 
-function statusVariant(
-  status: MarketplaceConnectionRecord["status"]
-): "default" | "destructive" | "secondary" | "outline" {
-  if (status === "connected") return "default";
-  if (status === "error") return "destructive";
-  if (status === "csv_only") return "secondary";
-  return "outline";
+function getReconnectHref(
+  conn: MarketplaceConnectionRecord,
+  ebayOAuthReady: boolean,
+  shopifyOAuthReady: boolean
+): string | null {
+  if (conn.provider === "ebay" && ebayOAuthReady) {
+    return `/api/marketplaces/ebay/oauth/start?region=${conn.region}&connectionId=${conn.id}`;
+  }
+  if (conn.provider === "shopify" && shopifyOAuthReady && conn.shop_domain) {
+    return `/api/marketplaces/shopify/oauth/start?shop=${encodeURIComponent(conn.shop_domain)}&connectionId=${conn.id}`;
+  }
+  return null;
 }
 
-interface ChannelCardProps {
-  definition: MarketplaceDefinition;
-  connections: MarketplaceConnectionRecord[];
+interface ConnectionTileCardProps {
+  connection: MarketplaceConnectionRecord;
+  definition?: MarketplaceDefinition;
   busy: boolean;
-  onEnable: (definition: MarketplaceDefinition) => void;
-  onManage: (connection: MarketplaceConnectionRecord) => void;
+  reconnectHref: string | null;
+  onManage: () => void;
+  onRefresh?: () => void;
+  onDisconnect: () => void;
+  onRequestRemove: () => void;
 }
 
-function ChannelCard({
+function ConnectionTileCard({
+  connection,
   definition,
-  connections,
   busy,
-  onEnable,
+  reconnectHref,
   onManage,
-}: ChannelCardProps) {
-  const connection = connections[0];
-  const statusLabel = connection
-    ? formatConnectionStatus(connection.status)
-    : definition.capabilities.authentication === "csv_only"
-      ? "CSV Ready"
-      : "Available";
+  onRefresh,
+  onDisconnect,
+  onRequestRemove,
+}: ConnectionTileCardProps) {
+  const providerName =
+    definition?.name ?? connection.provider.replace(/_/g, " ");
+  const displayName = getConnectionDisplayName(connection, providerName);
+  const limits = parseListingLimits(connection.settings);
+  const hasLimits = hasListingLimits(limits);
+  const marketplaces = connection.enabled_marketplaces ?? [];
+  const visibleMarketplaces = marketplaces.slice(0, 3);
+  const hiddenMarketplaceCount = Math.max(
+    0,
+    marketplaces.length - visibleMarketplaces.length
+  );
+  const isInactive =
+    connection.status === "disconnected" || connection.status === "error";
+  const canRefresh =
+    Boolean(onRefresh) &&
+    (connection.provider === "ebay" || connection.provider === "shopify") &&
+    connection.status === "connected";
+  const csvHref = `/api/listings/export?provider=${connection.provider}`;
+
+  const subtitle =
+    connection.provider === "shopify" && connection.shop_domain
+      ? connection.shop_domain
+      : `${providerName} · Region ${connection.region || "US"}${connection.currency ? ` · ${connection.currency}` : ""}`;
 
   return (
-    <Card className="flex flex-col overflow-hidden shadow-xs transition-shadow hover:shadow-sm">
-      <CardHeader className="pb-3">
+    <div
+      className={cn(
+        "flex flex-col overflow-hidden rounded-xl border bg-card shadow-2xs transition-all",
+        isInactive
+          ? "border-border/80 bg-muted/15"
+          : "hover:border-primary/30 hover:shadow-xs"
+      )}
+    >
+      {/* Card Body */}
+      <div className="flex flex-1 flex-col gap-3 p-4">
         <div className="flex items-start justify-between gap-3">
-          <div className="flex min-w-0 items-center gap-3">
-            <MarketplaceIcon provider={definition.provider} size="lg" />
+          <div className="flex min-w-0 items-start gap-3">
+            <MarketplaceIcon
+              provider={connection.provider}
+              size="md"
+              className={cn("mt-0.5", isInactive && "opacity-70")}
+            />
             <div className="min-w-0">
-              <CardTitle className="truncate text-sm">
-                {definition.name}
-              </CardTitle>
-              <p className="mt-0.5 text-[11px] text-muted-foreground">
-                {AUTH_LABELS[definition.capabilities.authentication] ??
-                  definition.capabilities.authentication}
-                {connections.length > 1 ? ` · ${connections.length} stores` : ""}
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onManage}
+                  className="truncate text-left text-sm font-semibold text-foreground transition-colors hover:text-primary"
+                >
+                  {displayName}
+                </button>
+                <ConnectionStatusBadge status={connection.status} />
+              </div>
+              <p className="mt-0.5 truncate text-xs text-muted-foreground">
+                {subtitle}
               </p>
             </div>
           </div>
-          <Badge
-            variant={
-              connection ? statusVariant(connection.status) : "outline"
-            }
-            className="shrink-0 text-[10px] capitalize"
-          >
-            {statusLabel}
-          </Badge>
-        </div>
-        <CardDescription className="pt-1 text-xs leading-relaxed">
-          {definition.apiNotes}
-        </CardDescription>
-      </CardHeader>
-      <CardContent className="flex flex-1 flex-col justify-between gap-4 pt-0">
-        <div className="flex flex-wrap gap-1.5">
-          <Badge variant="outline" className="text-[10px]">
-            {definition.defaultRegion} ·{" "}
-            {definition.supportedRegions[0]?.currency ?? "USD"}
-          </Badge>
-          {connection?.account_identifier && (
-            <Badge variant="secondary" className="max-w-full truncate text-[10px]">
-              {connection.account_identifier}
-            </Badge>
-          )}
-          {definition.capabilities.csvExportFallback && (
-            <Badge variant="secondary" className="text-[10px]">
-              CSV export
-            </Badge>
-          )}
-          {connection &&
-            hasListingLimits(parseListingLimits(connection.settings)) && (
-              <Badge variant="outline" className="gap-1 text-[10px]">
-                <Gauge className="h-3 w-3" />
-                {formatListingLimitsSummary(
-                  parseListingLimits(connection.settings)
-                )}
-              </Badge>
-            )}
+
+          <DropdownMenu>
+            <DropdownMenuTrigger
+              disabled={busy}
+              aria-label={`More actions for ${displayName}`}
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
+            >
+              <MoreHorizontal className="h-4 w-4" />
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-48">
+              <DropdownMenuItem onClick={onManage}>
+                <Settings2 className="h-3.5 w-3.5" />
+                Manage settings
+              </DropdownMenuItem>
+              {canRefresh && onRefresh && (
+                <DropdownMenuItem onClick={onRefresh}>
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  Refresh connection
+                </DropdownMenuItem>
+              )}
+              {reconnectHref && (
+                <DropdownMenuItem render={<a href={reconnectHref} />}>
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  Reconnect OAuth
+                </DropdownMenuItem>
+              )}
+              <DropdownMenuItem render={<a href={csvHref} download />}>
+                <Download className="h-3.5 w-3.5" />
+                Export CSV
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              {connection.status === "connected" && (
+                <DropdownMenuItem onClick={onDisconnect}>
+                  <Unplug className="h-3.5 w-3.5" />
+                  Disconnect
+                </DropdownMenuItem>
+              )}
+              <DropdownMenuItem variant="destructive" onClick={onRequestRemove}>
+                <Trash2 className="h-3.5 w-3.5" />
+                Remove connection
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
         </div>
 
-        <div className="flex items-center gap-2">
-          {connection ? (
-            <Button
-              type="button"
-              size="sm"
+        {/* Metadata chips */}
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+          {connection.provider === "ebay" && connection.environment && (
+            <Badge
               variant="outline"
-              className="flex-1"
-              onClick={() => onManage(connection)}
+              className="h-5 px-1.5 text-[10px] font-medium uppercase tracking-wide"
             >
-              <Settings2 className="mr-1.5 h-3.5 w-3.5" />
-              Configure
-            </Button>
-          ) : (
+              {connection.environment}
+            </Badge>
+          )}
+          {connection.provider === "shopify" && connection.currency && (
+            <Badge variant="outline" className="h-5 px-1.5 text-[10px]">
+              {connection.currency}
+            </Badge>
+          )}
+          {visibleMarketplaces.map((mp) => (
+            <Badge
+              key={mp}
+              variant="secondary"
+              className="h-5 px-1.5 text-[10px] font-normal"
+            >
+              {mp}
+            </Badge>
+          ))}
+          {hiddenMarketplaceCount > 0 && (
+            <Badge
+              variant="outline"
+              className="h-5 px-1.5 text-[10px] font-normal text-muted-foreground"
+              title={marketplaces.slice(3).join(", ")}
+            >
+              +{hiddenMarketplaceCount}
+            </Badge>
+          )}
+          {hasLimits && (
+            <Badge variant="outline" className="h-5 gap-1 px-1.5 text-[10px]">
+              <Gauge className="h-2.5 w-2.5" />
+              {formatListingLimitsSummary(limits)}
+            </Badge>
+          )}
+        </div>
+
+        {(connection.auth_error || connection.last_error) && (
+          <div className="flex items-start gap-2 rounded-lg border border-destructive/25 bg-destructive/10 px-2.5 py-2 text-xs text-destructive">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span className="line-clamp-2">
+              {connection.auth_error || connection.last_error}
+            </span>
+          </div>
+        )}
+      </div>
+
+      {/* Card Footer */}
+      <div className="flex items-center justify-between gap-2 border-t bg-muted/20 px-4 py-2.5">
+        <span
+          className="truncate text-[11px] text-muted-foreground"
+          title={`Last synced: ${formatFullDateTime(connection.last_synced_at)}`}
+        >
+          {formatRelativeSync(connection.last_synced_at)}
+        </span>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          {isInactive && (
             <Button
               type="button"
-              size="sm"
-              className="flex-1"
+              size="xs"
+              variant="ghost"
               disabled={busy}
-              onClick={() => onEnable(definition)}
+              onClick={onRequestRemove}
+              className="text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
             >
-              {busy ? (
-                <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Zap className="mr-1.5 h-3.5 w-3.5" />
-              )}
-              Enable {definition.name}
+              <Trash2 className="mr-1 h-3 w-3" />
+              Remove
             </Button>
           )}
+
+          {canRefresh && onRefresh && (
+            <Button
+              type="button"
+              size="icon-xs"
+              variant="ghost"
+              disabled={busy}
+              onClick={onRefresh}
+              aria-label={`Refresh ${displayName}`}
+              title="Refresh connection"
+            >
+              {busy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" />
+              )}
+            </Button>
+          )}
+
+          {isInactive && reconnectHref ? (
+            <Button
+              size="xs"
+              nativeButton={false}
+              render={<a href={reconnectHref} />}
+            >
+              <ExternalLink className="mr-1 h-3 w-3" />
+              Reconnect
+            </Button>
+          ) : null}
+
           <Button
             type="button"
-            size="icon-sm"
-            variant="outline"
-            nativeButton={false}
-            aria-label={`Export ${definition.name} CSV`}
-            title={`Export ${definition.name} CSV`}
-            render={
-              <a
-                href={`/api/listings/export?provider=${definition.provider}`}
-                download
-              />
-            }
+            size="xs"
+            variant={isInactive && reconnectHref ? "outline" : "default"}
+            onClick={onManage}
           >
-            <Download className="h-3.5 w-3.5" />
+            <Settings2 className="mr-1 h-3 w-3" />
+            Manage
           </Button>
         </div>
-      </CardContent>
-    </Card>
+      </div>
+    </div>
+  );
+}
+
+interface DirectoryChannelCardProps {
+  definition: MarketplaceDefinition;
+  connections: MarketplaceConnectionRecord[];
+  busy: boolean;
+  onAction: () => void;
+  onManageExisting?: (conn: MarketplaceConnectionRecord) => void;
+}
+
+function DirectoryChannelCard({
+  definition,
+  connections,
+  busy,
+  onAction,
+  onManageExisting,
+}: DirectoryChannelCardProps) {
+  const isDirectOAuth = DIRECT_OAUTH_PROVIDERS.includes(definition.provider);
+  const existingConn = connections[0];
+  const connectedCount = connections.filter(
+    (c) => c.status === "connected" || c.status === "csv_only"
+  ).length;
+
+  return (
+    <div className="flex flex-col justify-between rounded-xl border bg-card p-4 shadow-2xs transition-all hover:border-primary/30 hover:shadow-xs">
+      <div className="space-y-2.5">
+        <div className="flex items-start justify-between gap-2.5">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <MarketplaceIcon provider={definition.provider} size="md" />
+            <div className="min-w-0">
+              <p className="truncate text-sm font-semibold text-foreground">
+                {definition.name}
+              </p>
+              <p className="text-[11px] text-muted-foreground">
+                {AUTH_LABELS[definition.capabilities.authentication] ??
+                  definition.capabilities.authentication}
+              </p>
+            </div>
+          </div>
+          {connectedCount > 0 ? (
+            <Badge
+              variant="secondary"
+              className="shrink-0 bg-emerald-500/10 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
+            >
+              {connectedCount > 1 ? `${connectedCount} active` : "Active"}
+            </Badge>
+          ) : (
+            <Badge
+              variant="outline"
+              className="shrink-0 text-[10px] font-normal text-muted-foreground"
+            >
+              {isDirectOAuth ? "Live Sync" : "CSV Ready"}
+            </Badge>
+          )}
+        </div>
+
+        <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">
+          {definition.apiNotes}
+        </p>
+      </div>
+
+      <div className="mt-4 flex items-center gap-1.5 pt-2">
+        {!isDirectOAuth && existingConn && onManageExisting ? (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="flex-1"
+            onClick={() => onManageExisting(existingConn)}
+          >
+            <Settings2 className="mr-1.5 h-3.5 w-3.5" />
+            Manage
+          </Button>
+        ) : (
+          <Button
+            type="button"
+            size="sm"
+            variant={isDirectOAuth && connectedCount === 0 ? "default" : "outline"}
+            className="flex-1"
+            disabled={busy}
+            onClick={onAction}
+          >
+            {busy ? (
+              <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Plus className="mr-1.5 h-3.5 w-3.5" />
+            )}
+            {isDirectOAuth
+              ? connectedCount > 0
+                ? "Add Account"
+                : "Connect"
+              : "Add Channel"}
+          </Button>
+        )}
+
+        <Button
+          type="button"
+          size="icon-sm"
+          variant="ghost"
+          nativeButton={false}
+          aria-label={`Export ${definition.name} CSV`}
+          title={`Export ${definition.name} CSV`}
+          render={
+            <a
+              href={`/api/listings/export?provider=${definition.provider}`}
+              download
+            />
+          }
+        >
+          <Download className="h-3.5 w-3.5" />
+        </Button>
+      </div>
+    </div>
   );
 }
 
@@ -244,12 +501,29 @@ export function MarketplacesWorkspace({
     useState<MarketplaceConnectionRecord[]>(initialConnections);
   const [selectedEbayRegion, setSelectedEbayRegion] = useState("US");
   const [shopifyDomainInput, setShopifyDomainInput] = useState("");
+  const [connectModal, setConnectModal] = useState<"ebay" | "shopify" | null>(
+    null
+  );
   const [managingConnectionId, setManagingConnectionId] = useState<
     string | null
   >(null);
+  const [connectionFilter, setConnectionFilter] =
+    useState<ConnectionStatusFilter>("all");
+  const [channelCategory, setChannelCategory] =
+    useState<ChannelCategoryFilter>("all");
+  const [channelSearch, setChannelSearch] = useState("");
+  const [removeTarget, setRemoveTarget] =
+    useState<MarketplaceConnectionRecord | null>(null);
+  const [removing, setRemoving] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
+
+  const registryByProvider = useMemo(() => {
+    const map = new Map<MarketplaceProvider, MarketplaceDefinition>();
+    for (const def of registry) map.set(def.provider, def);
+    return map;
+  }, [registry]);
 
   const refreshConnections = useCallback(async () => {
     const res = await fetch("/api/marketplaces");
@@ -288,7 +562,9 @@ export function MarketplacesWorkspace({
         );
         if (connId) setManagingConnectionId(connId);
       } else if (oauthErr) {
-        const providerLabel = oauthErr.startsWith("shopify") ? "Shopify" : "eBay";
+        const providerLabel = oauthErr.startsWith("shopify")
+          ? "Shopify"
+          : "eBay";
         setError(
           detail
             ? `${providerLabel} OAuth error (${oauthErr}): ${detail}`
@@ -306,20 +582,34 @@ export function MarketplacesWorkspace({
     setError(null);
     setInfo(null);
     try {
-      const res = await fetch(`/api/marketplaces/${conn.id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "refresh_health" }),
-      });
-      const json = await res.json();
-      if (!res.ok) {
-        setError(json.error || "Connection health check failed.");
+      if (conn.provider === "shopify") {
+        const res = await fetch("/api/marketplaces/shopify/sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ connectionId: conn.id, action: "health" }),
+        });
+        const json = await res.json();
+        if (!res.ok || !json.ok) {
+          setError(json.error || "Shopify connection check failed.");
+        } else {
+          setInfo("Shopify connection verified and healthy.");
+        }
       } else {
-        setInfo(
-          json.tokenRefreshed
-            ? "Connection verified and access token refreshed."
-            : "Connection verified and healthy."
-        );
+        const res = await fetch(`/api/marketplaces/${conn.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "refresh_health" }),
+        });
+        const json = await res.json();
+        if (!res.ok) {
+          setError(json.error || "Connection health check failed.");
+        } else {
+          setInfo(
+            json.tokenRefreshed
+              ? "Connection verified and access token refreshed."
+              : "Connection verified and healthy."
+          );
+        }
       }
       await refreshConnections();
     } finally {
@@ -342,12 +632,42 @@ export function MarketplacesWorkspace({
         setError(j.error || "Could not disconnect account.");
         return;
       }
-      setInfo(
-        `Disconnected ${conn.account_identifier || conn.provider} and removed stored tokens.`
+      const def = registryByProvider.get(conn.provider);
+      const label = getConnectionDisplayName(
+        conn,
+        def?.name ?? conn.provider.replace(/_/g, " ")
       );
+      setInfo(`Disconnected ${label} and removed stored tokens.`);
       await refreshConnections();
     } finally {
       setBusyId(null);
+    }
+  }
+
+  async function handleConfirmRemove() {
+    if (!removeTarget) return;
+    setRemoving(true);
+    setError(null);
+    setInfo(null);
+    try {
+      const res = await fetch(`/api/marketplaces/${removeTarget.id}`, {
+        method: "DELETE",
+      });
+      if (!res.ok) {
+        const j = await res.json().catch(() => ({}));
+        setError(j.error || "Could not remove connection.");
+        return;
+      }
+      const def = registryByProvider.get(removeTarget.provider);
+      const label = getConnectionDisplayName(
+        removeTarget,
+        def?.name ?? removeTarget.provider.replace(/_/g, " ")
+      );
+      setRemoveTarget(null);
+      setInfo(`Removed ${label} from DeckLedger.`);
+      await refreshConnections();
+    } finally {
+      setRemoving(false);
     }
   }
 
@@ -374,7 +694,7 @@ export function MarketplacesWorkspace({
         setManagingConnectionId(json.connection.id);
       } else {
         setInfo(
-          `Enabled ${def.name} (${def.capabilities.authentication === "csv_only" ? "Approved CSV Workflow" : "Ready to Connect"}).`
+          `Added ${def.name} (${def.capabilities.authentication === "csv_only" ? "CSV workflow" : "Ready to connect"}).`
         );
       }
     } finally {
@@ -414,46 +734,118 @@ export function MarketplacesWorkspace({
       <MarketplaceIntegrationPanel
         key={managingConnection.id}
         connection={managingConnection}
-        definition={registry.find(
-          (r) => r.provider === managingConnection.provider
-        )}
+        definition={registryByProvider.get(managingConnection.provider)}
         onBack={() => setManagingConnectionId(null)}
         onConnectionChanged={refreshConnections}
       />
     );
   }
 
-  const ebayConnections = connections.filter((c) => c.provider === "ebay");
-  const shopifyConnections = connections.filter((c) => c.provider === "shopify");
-  const storeDefs = registry.filter((r) =>
-    STORE_PLATFORM_PROVIDERS.includes(r.provider)
-  );
-  const otherDefs = registry.filter(
-    (r) =>
-      r.provider !== "ebay" &&
-      r.provider !== "shopify" &&
-      !STORE_PLATFORM_PROVIDERS.includes(r.provider)
-  );
-  const activeConnections = connections.filter(
+  const sortedConnections = [...connections].sort((a, b) => {
+    const orderDiff =
+      (STATUS_SORT_ORDER[a.status] ?? 9) - (STATUS_SORT_ORDER[b.status] ?? 9);
+    if (orderDiff !== 0) return orderDiff;
+    return a.provider.localeCompare(b.provider);
+  });
+
+  const activeCount = connections.filter(
     (c) => c.status === "connected" || c.status === "csv_only"
-  );
-  const activeProviders = new Set(activeConnections.map((c) => c.provider));
-  const csvReadyCount = registry.filter(
-    (r) => r.capabilities.csvExportFallback
   ).length;
+  const inactiveCount = connections.length - activeCount;
+
+  const filteredConnections = sortedConnections.filter((c) => {
+    if (connectionFilter === "active") {
+      return c.status === "connected" || c.status === "csv_only";
+    }
+    if (connectionFilter === "inactive") {
+      return c.status === "disconnected" || c.status === "error";
+    }
+    return true;
+  });
+
+  const orderedRegistry = [
+    ...registry.filter((r) => DIRECT_OAUTH_PROVIDERS.includes(r.provider)),
+    ...registry.filter((r) => STORE_PLATFORM_PROVIDERS.includes(r.provider)),
+    ...registry.filter(
+      (r) =>
+        !DIRECT_OAUTH_PROVIDERS.includes(r.provider) &&
+        !STORE_PLATFORM_PROVIDERS.includes(r.provider)
+    ),
+  ];
+
+  const q = channelSearch.trim().toLowerCase();
+  const visibleChannels = orderedRegistry.filter((def) => {
+    if (
+      channelCategory === "direct" &&
+      !DIRECT_OAUTH_PROVIDERS.includes(def.provider)
+    ) {
+      return false;
+    }
+    if (
+      channelCategory === "storefronts" &&
+      !STORE_PLATFORM_PROVIDERS.includes(def.provider)
+    ) {
+      return false;
+    }
+    if (
+      channelCategory === "marketplaces" &&
+      (DIRECT_OAUTH_PROVIDERS.includes(def.provider) ||
+        STORE_PLATFORM_PROVIDERS.includes(def.provider))
+    ) {
+      return false;
+    }
+    if (!q) return true;
+    return (
+      def.name.toLowerCase().includes(q) ||
+      def.apiNotes.toLowerCase().includes(q) ||
+      def.provider.toLowerCase().includes(q)
+    );
+  });
+
   const ebayRegionItems = Object.fromEntries(
     EBAY_MARKETPLACES.map((mp) => [mp.regionCode, mp.label])
   );
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       <PageHeader
         title="Marketplaces"
-        description={`${businessName} · Connect sales channels, manage storefront integrations, and export listings with channel-ready CSV files.`}
+        description={`${businessName} · Manage connected accounts, storefronts, and CSV export channels.`}
         breadcrumbs={[
           { label: "Dashboard", href: "/dashboard" },
           { label: "Marketplaces" },
         ]}
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-1 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+              {activeCount} active
+            </span>
+            {inactiveCount > 0 && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border bg-muted/60 px-2.5 py-1 text-xs font-medium text-muted-foreground">
+                <span className="h-1.5 w-1.5 rounded-full bg-muted-foreground/50" />
+                {inactiveCount} disconnected
+              </span>
+            )}
+
+            <DropdownMenu>
+              <DropdownMenuTrigger className="inline-flex h-8 items-center gap-1.5 rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground shadow-2xs transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                <Plus className="h-3.5 w-3.5" />
+                Connect Account
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="w-52">
+                <DropdownMenuItem onClick={() => setConnectModal("ebay")}>
+                  <MarketplaceIcon provider="ebay" size="sm" className="h-5 w-5 rounded" />
+                  Connect eBay Account
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => setConnectModal("shopify")}>
+                  <MarketplaceIcon provider="shopify" size="sm" className="h-5 w-5 rounded" />
+                  Connect Shopify Store
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+        }
       />
 
       {error && (
@@ -469,265 +861,221 @@ export function MarketplacesWorkspace({
         </Alert>
       )}
 
-      {/* Summary metrics */}
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <Card className="shadow-xs">
-          <CardContent className="flex items-center gap-3 p-4">
-            <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-primary/10 text-primary">
-              <Layers className="h-4 w-4" />
-            </span>
-            <div>
-              <p className="text-[11px] text-muted-foreground">
-                Active channels
-              </p>
-              <p className="text-lg font-semibold tabular-nums">
-                {activeProviders.size}
-                <span className="text-xs font-normal text-muted-foreground">
-                  {" "}
-                  / {registry.length}
-                </span>
-              </p>
-            </div>
-          </CardContent>
-        </Card>
-        <Card className="shadow-xs">
-          <CardContent className="flex items-center gap-3 p-4">
-            <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
-              <ShieldCheck className="h-4 w-4" />
-            </span>
-            <div>
-              <p className="text-[11px] text-muted-foreground">
-                Connected accounts
-              </p>
-              <p className="text-lg font-semibold tabular-nums">
-                {activeConnections.length}
-              </p>
-            </div>
-          </CardContent>
-        </Card>
-        <Card className="shadow-xs">
-          <CardContent className="flex items-center gap-3 p-4">
-            <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-sky-500/10 text-sky-600 dark:text-sky-400">
-              <Download className="h-4 w-4" />
-            </span>
-            <div>
-              <p className="text-[11px] text-muted-foreground">
-                CSV-ready channels
-              </p>
-              <p className="text-lg font-semibold tabular-nums">
-                {csvReadyCount}
-              </p>
-            </div>
-          </CardContent>
-        </Card>
-        <Card className="shadow-xs">
-          <CardContent className="flex items-center gap-3 p-4">
-            <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-amber-500/10 text-amber-600 dark:text-amber-400">
-              <ExternalLink className="h-4 w-4" />
-            </span>
-            <div>
-              <p className="text-[11px] text-muted-foreground">eBay OAuth</p>
-              <p className="text-sm font-semibold">
-                {ebayOAuthReady ? "Ready" : "Setup needed"}
-                <span className="ml-1.5 text-[10px] font-normal uppercase text-muted-foreground">
-                  {ebayEnvironment}
-                </span>
-              </p>
-            </div>
-          </CardContent>
-        </Card>
-      </div>
+      {/* 1. Your Connections */}
+      <section className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <h3 className="text-sm font-semibold">Your Connections</h3>
+            <Badge variant="secondary" className="text-[10px] tabular-nums">
+              {connections.length}
+            </Badge>
+          </div>
 
-      {/* Featured eBay Integration */}
-      <Card className="overflow-hidden shadow-xs">
-        <div className="border-b bg-gradient-to-r from-primary/10 via-card to-card p-4 sm:p-5">
-          <div className="flex flex-col gap-4 md:flex-row md:items-start md:justify-between">
-            <div className="flex min-w-0 items-start gap-3">
-              <MarketplaceIcon provider="ebay" size="lg" />
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <CardTitle className="text-base">eBay</CardTitle>
-                  <Badge
-                    variant="outline"
-                    className="uppercase text-[10px]"
-                  >
-                    {ebayEnvironment}
-                  </Badge>
-                  <Badge variant="secondary" className="text-[10px]">
-                    OAuth 2.0
-                  </Badge>
-                  {ebayConnections.length > 0 && (
-                    <Badge variant="outline" className="text-[10px]">
-                      {ebayConnections.length}{" "}
-                      {ebayConnections.length === 1 ? "account" : "accounts"}
-                    </Badge>
+          {activeCount > 0 && inactiveCount > 0 && (
+            <div className="inline-flex rounded-lg border bg-muted/40 p-0.5 text-xs">
+              {(
+                [
+                  { id: "all", label: `All (${connections.length})` },
+                  { id: "active", label: `Active (${activeCount})` },
+                  { id: "inactive", label: `Disconnected (${inactiveCount})` },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setConnectionFilter(opt.id)}
+                  className={cn(
+                    "rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors",
+                    connectionFilter === opt.id
+                      ? "bg-background text-foreground shadow-2xs"
+                      : "text-muted-foreground hover:text-foreground"
                   )}
-                </div>
-                <CardDescription className="mt-1 max-w-2xl text-xs leading-relaxed">
-                  Official OAuth 2.0, Account API Business Policies, reusable
-                  Selling Profiles, Inventory API publishing, and Fulfillment
-                  order sync.
-                </CardDescription>
-              </div>
+                >
+                  {opt.label}
+                </button>
+              ))}
             </div>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              nativeButton={false}
-              className="shrink-0"
-              render={
-                <a href={"/api/listings/export?provider=ebay"} download />
-              }
-            >
-              <Download className="mr-1.5 h-3.5 w-3.5" />
-              Export CSV
-            </Button>
+          )}
+        </div>
+
+        {filteredConnections.length > 0 ? (
+          <div className="grid gap-3.5 md:grid-cols-2">
+            {filteredConnections.map((conn) => (
+              <ConnectionTileCard
+                key={conn.id}
+                connection={conn}
+                definition={registryByProvider.get(conn.provider)}
+                busy={busyId === conn.id}
+                reconnectHref={getReconnectHref(
+                  conn,
+                  ebayOAuthReady,
+                  shopifyOAuthReady
+                )}
+                onManage={() => setManagingConnectionId(conn.id)}
+                onRefresh={() => handleRefreshConnection(conn)}
+                onDisconnect={() => handleDisconnect(conn)}
+                onRequestRemove={() => setRemoveTarget(conn)}
+              />
+            ))}
+          </div>
+        ) : (
+          <div className="flex flex-col items-center justify-center rounded-xl border border-dashed bg-muted/20 px-4 py-8 text-center">
+            <p className="text-sm font-medium text-foreground">
+              No connections yet
+            </p>
+            <p className="mt-1 max-w-md text-xs text-muted-foreground">
+              Connect an eBay account or Shopify store for live sync, or add a
+              CSV export channel from the directory below.
+            </p>
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => setConnectModal("ebay")}
+              >
+                <Plus className="mr-1.5 h-3.5 w-3.5" />
+                Connect eBay
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => setConnectModal("shopify")}
+              >
+                <Plus className="mr-1.5 h-3.5 w-3.5" />
+                Connect Shopify
+              </Button>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* 2. Channel Directory */}
+      <section className="space-y-3.5 pt-1">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+          <div>
+            <h3 className="text-sm font-semibold">Channel Directory</h3>
+            <p className="text-xs text-muted-foreground">
+              Connect a live OAuth storefront or enable a channel-ready CSV
+              export.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative w-full sm:w-52">
+              <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-muted-foreground" />
+              <Input
+                value={channelSearch}
+                onChange={(e) => setChannelSearch(e.target.value)}
+                placeholder="Search channels..."
+                className="h-8 pl-8 text-xs"
+              />
+            </div>
+
+            <div className="inline-flex rounded-lg border bg-muted/40 p-0.5 text-xs">
+              {(
+                [
+                  { id: "all", label: "All" },
+                  { id: "direct", label: "Direct Sync" },
+                  { id: "storefronts", label: "Stores" },
+                  { id: "marketplaces", label: "Marketplaces" },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setChannelCategory(opt.id)}
+                  className={cn(
+                    "rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors",
+                    channelCategory === opt.id
+                      ? "bg-background text-foreground shadow-2xs"
+                      : "text-muted-foreground hover:text-foreground"
+                  )}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
 
-        <CardContent className="grid gap-5 p-4 sm:p-5 lg:grid-cols-5">
-          <div className="space-y-3 lg:col-span-3">
-            {!ebayOAuthReady && (
-              <Alert>
-                <AlertTriangle className="h-4 w-4" />
-                <AlertTitle className="text-xs">
-                  eBay Developer Credentials Needed
-                </AlertTitle>
-                <AlertDescription className="text-[11px]">
-                  Add <code className="font-mono">EBAY_CLIENT_ID</code>,{" "}
-                  <code className="font-mono">EBAY_CLIENT_SECRET</code>,{" "}
-                  <code className="font-mono">EBAY_RU_NAME</code>,{" "}
-                  <code className="font-mono">EBAY_ENV=sandbox</code>, and{" "}
-                  <code className="font-mono">MARKETPLACE_ENCRYPTION_KEY</code>{" "}
-                  to <code className="font-mono">.env.local</code> to authorize
-                  via eBay OAuth.
-                </AlertDescription>
-              </Alert>
-            )}
+        {visibleChannels.length > 0 ? (
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {visibleChannels.map((def) => (
+              <DirectoryChannelCard
+                key={def.provider}
+                definition={def}
+                connections={connections.filter(
+                  (c) => c.provider === def.provider
+                )}
+                busy={busyId === def.provider}
+                onAction={() => {
+                  if (def.provider === "ebay") {
+                    setConnectModal("ebay");
+                  } else if (def.provider === "shopify") {
+                    setConnectModal("shopify");
+                  } else {
+                    void handleEnableAdapter(def);
+                  }
+                }}
+                onManageExisting={(conn) => setManagingConnectionId(conn.id)}
+              />
+            ))}
+          </div>
+        ) : (
+          <div className="rounded-xl border border-dashed bg-muted/20 py-8 text-center text-xs text-muted-foreground">
+            No channels match &ldquo;{channelSearch}&rdquo;.
+          </div>
+        )}
+      </section>
 
-            {ebayConnections.length > 0 ? (
-              <div className="space-y-2.5">
-                {ebayConnections.map((conn) => (
-                  <div
-                    key={conn.id}
-                    className="space-y-3 rounded-lg border bg-card p-3.5"
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <p className="truncate text-xs font-semibold">
-                          {conn.account_identifier || `eBay (${conn.region})`}
-                        </p>
-                        <p className="mt-0.5 text-[11px] text-muted-foreground">
-                          Region: {conn.region} · Last sync:{" "}
-                          {formatSyncTime(conn.last_synced_at)}
-                        </p>
-                        {hasListingLimits(parseListingLimits(conn.settings)) && (
-                          <p className="mt-0.5 flex items-center gap-1 text-[11px] text-muted-foreground">
-                            <Gauge className="h-3 w-3" />
-                            Limits:{" "}
-                            {formatListingLimitsSummary(
-                              parseListingLimits(conn.settings)
-                            )}
-                          </p>
-                        )}
-                        {(conn.enabled_marketplaces?.length ?? 0) > 0 && (
-                          <div className="mt-1.5 flex flex-wrap gap-1">
-                            {conn.enabled_marketplaces!.map((mp) => (
-                              <Badge
-                                key={mp}
-                                variant="outline"
-                                className="h-4 px-1.5 py-0 text-[9px]"
-                              >
-                                {mp}
-                              </Badge>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                      <Badge
-                        variant={statusVariant(conn.status)}
-                        className="shrink-0 text-[10px] capitalize"
-                      >
-                        {formatConnectionStatus(conn.status)}
-                      </Badge>
-                    </div>
-
-                    {(conn.auth_error || conn.last_error) && (
-                      <p className="rounded bg-destructive/10 px-2 py-1 text-[11px] text-destructive">
-                        {conn.auth_error || conn.last_error}
-                      </p>
-                    )}
-
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <Button
-                        type="button"
-                        size="xs"
-                        onClick={() => setManagingConnectionId(conn.id)}
-                      >
-                        <Settings2 className="mr-1 h-3 w-3" />
-                        Manage Settings
-                      </Button>
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="outline"
-                        disabled={busyId === conn.id}
-                        onClick={() => handleRefreshConnection(conn)}
-                      >
-                        {busyId === conn.id ? (
-                          <Loader2 className="mr-1 h-3 w-3 animate-spin" />
-                        ) : (
-                          <RefreshCw className="mr-1 h-3 w-3" />
-                        )}
-                        Refresh
-                      </Button>
-                      {ebayOAuthReady && (
-                        <Button
-                          size="xs"
-                          variant="outline"
-                          nativeButton={false}
-                          render={
-                            <a
-                              href={`/api/marketplaces/ebay/oauth/start?region=${conn.region}&connectionId=${conn.id}`}
-                            />
-                          }
-                        >
-                          <ExternalLink className="mr-1 h-3 w-3" />
-                          Reconnect
-                        </Button>
-                      )}
-                      {conn.status === "connected" && (
-                        <Button
-                          type="button"
-                          size="xs"
-                          variant="ghost"
-                          className="text-destructive hover:text-destructive"
-                          disabled={busyId === conn.id}
-                          onClick={() => handleDisconnect(conn)}
-                        >
-                          <Unplug className="mr-1 h-3 w-3" />
-                          Disconnect
-                        </Button>
-                      )}
-                    </div>
-                  </div>
-                ))}
+      {/* Connect eBay Dialog */}
+      <Dialog
+        open={connectModal === "ebay"}
+        onOpenChange={(open) => !open && setConnectModal(null)}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <div className="flex items-center gap-3">
+              <MarketplaceIcon provider="ebay" size="md" />
+              <div>
+                <DialogTitle className="flex items-center gap-2 text-base">
+                  Connect eBay Account
+                  <Badge variant="outline" className="text-[10px] uppercase">
+                    {ebayEnvironment}
+                  </Badge>
+                </DialogTitle>
+                <DialogDescription className="text-xs">
+                  Authorize via eBay OAuth 2.0 to sync policies, profiles,
+                  inventory, and orders.
+                </DialogDescription>
               </div>
-            ) : (
-              <div className="rounded-lg border border-dashed bg-muted/20 p-4 text-xs text-muted-foreground">
-                No eBay account is connected yet. Choose your marketplace and
-                connect with OAuth to sync policies and orders.
-              </div>
-            )}
+            </div>
+          </DialogHeader>
 
-            <div className="flex flex-col gap-2 border-t pt-3 sm:flex-row sm:items-center">
+          {!ebayOAuthReady ? (
+            <Alert>
+              <AlertTriangle className="h-4 w-4" />
+              <AlertTitle className="text-xs">
+                eBay OAuth credentials needed
+              </AlertTitle>
+              <AlertDescription className="text-[11px]">
+                Add <code className="font-mono">EBAY_CLIENT_ID</code>,{" "}
+                <code className="font-mono">EBAY_CLIENT_SECRET</code>,{" "}
+                <code className="font-mono">EBAY_RU_NAME</code>, and{" "}
+                <code className="font-mono">MARKETPLACE_ENCRYPTION_KEY</code> to
+                your environment variables.
+              </AlertDescription>
+            </Alert>
+          ) : (
+            <div className="space-y-2 py-1">
+              <Label className="text-xs">Primary eBay Marketplace</Label>
               <Select
                 items={ebayRegionItems}
                 value={selectedEbayRegion}
                 onValueChange={(v) => v && setSelectedEbayRegion(v)}
               >
-                <SelectTrigger className="h-9 w-full text-xs sm:w-64">
+                <SelectTrigger className="h-9 w-full text-xs">
                   <SelectValue>
                     {getEbayMarketplaceInfo(selectedEbayRegion).label}
                   </SelectValue>
@@ -740,217 +1088,88 @@ export function MarketplacesWorkspace({
                   ))}
                 </SelectContent>
               </Select>
-              {ebayOAuthReady ? (
-                <Button
-                  size="sm"
-                  nativeButton={false}
-                  render={
-                    <a
-                      href={`/api/marketplaces/ebay/oauth/start?region=${selectedEbayRegion}`}
-                    />
-                  }
-                >
-                  <ExternalLink className="mr-1.5 h-3.5 w-3.5" />
-                  Connect eBay Account
-                </Button>
-              ) : (
-                <Button type="button" size="sm" disabled>
-                  <ExternalLink className="mr-1.5 h-3.5 w-3.5" />
-                  Connect eBay Account
-                </Button>
-              )}
+              <p className="text-[11px] text-muted-foreground">
+                You can enable additional regional marketplaces after
+                connecting.
+              </p>
             </div>
-          </div>
+          )}
 
-          <div className="space-y-3 rounded-lg border bg-muted/20 p-4 lg:col-span-2">
-            <p className="text-xs font-semibold">Included with eBay</p>
-            <ul className="space-y-2 text-xs text-muted-foreground">
-              <li className="flex items-start gap-2">
-                <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
-                OAuth account connection and encrypted token refresh
-              </li>
-              <li className="flex items-start gap-2">
-                <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
-                Business Policy import and reusable Selling Profiles
-              </li>
-              <li className="flex items-start gap-2">
-                <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
-                Inventory API publishing with validation preview
-              </li>
-              <li className="flex items-start gap-2">
-                <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
-                Order sync, inventory locations, and Seller Hub CSV export
-              </li>
-            </ul>
-            {ebayConnections.length > 0 && (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="w-full"
-                onClick={() => setManagingConnectionId(ebayConnections[0].id)}
-              >
-                <Settings2 className="mr-1.5 h-3.5 w-3.5" />
-                Open Integration Settings
-              </Button>
-            )}
-          </div>
-        </CardContent>
-      </Card>
-
-      {/* Primary Shopify Store Integration Card */}
-      <Card className="overflow-hidden shadow-xs">
-        <CardHeader className="border-b bg-muted/20 pb-4">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <MarketplaceIcon provider="shopify" size="lg" />
-              <div>
-                <div className="flex items-center gap-2">
-                  <CardTitle className="text-base">Shopify</CardTitle>
-                  <Badge variant="outline" className="text-[10px]">
-                    Admin GraphQL 2026-04
-                  </Badge>
-                  <Badge
-                    variant={
-                      shopifyConnections.some((c) => c.status === "connected")
-                        ? "default"
-                        : "secondary"
-                    }
-                    className="text-[10px]"
-                  >
-                    {shopifyConnections.some((c) => c.status === "connected")
-                      ? `${shopifyConnections.filter((c) => c.status === "connected").length} Connected`
-                      : "Not Connected"}
-                  </Badge>
-                </div>
-                <CardDescription className="mt-0.5 text-xs">
-                  Connect your Shopify store(s) via OAuth to publish TCG singles,
-                  sync centralized DeckLedger stock, and import orders.
-                </CardDescription>
-              </div>
-            </div>
+          <DialogFooter>
             <Button
               type="button"
-              size="xs"
+              size="sm"
               variant="outline"
-              nativeButton={false}
-              render={<a href="/api/listings/export?provider=shopify" download />}
+              onClick={() => setConnectModal(null)}
             >
-              <Download className="mr-1 h-3 w-3" />
-              Shopify CSV
+              Cancel
             </Button>
-          </div>
-        </CardHeader>
-
-        <CardContent className="grid gap-4 p-4 lg:grid-cols-5">
-          <div className="space-y-3 lg:col-span-3">
-            {!shopifyOAuthReady && (
-              <Alert>
-                <AlertTriangle className="h-4 w-4" />
-                <AlertTitle className="text-xs">
-                  Shopify App Credentials Needed
-                </AlertTitle>
-                <AlertDescription className="text-xs space-y-1">
-                  <p>
-                    Set <code>SHOPIFY_CLIENT_ID</code> and{" "}
-                    <code>SHOPIFY_CLIENT_SECRET</code> in your Vercel / local
-                    environment variables, and add this redirect URL in your
-                    Shopify Partners App settings:
-                  </p>
-                  <p className="font-mono text-[11px] break-all">
-                    {shopifyRedirectUri}
-                  </p>
-                </AlertDescription>
-              </Alert>
-            )}
-
-            {shopifyConnections.length > 0 ? (
-              <div className="space-y-2.5">
-                {shopifyConnections.map((conn) => (
-                  <div
-                    key={conn.id}
-                    className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3"
-                  >
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex items-center gap-2">
-                        <span className="truncate text-sm font-medium">
-                          {conn.account_identifier || conn.shop_domain || "Shopify Store"}
-                        </span>
-                        <Badge
-                          variant={statusVariant(conn.status)}
-                          className="text-[10px]"
-                        >
-                          {formatConnectionStatus(conn.status)}
-                        </Badge>
-                        {conn.currency && (
-                          <Badge variant="outline" className="text-[10px]">
-                            {conn.currency}
-                          </Badge>
-                        )}
-                      </div>
-                      <p className="text-[11px] text-muted-foreground">
-                        {conn.shop_domain || "—"} · Last synced:{" "}
-                        {formatSyncTime(conn.last_synced_at)}
-                      </p>
-                      {conn.auth_error && (
-                        <p className="text-[11px] text-destructive">
-                          {conn.auth_error}
-                        </p>
-                      )}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <Button
-                        type="button"
-                        size="xs"
-                        onClick={() => setManagingConnectionId(conn.id)}
-                      >
-                        <Settings2 className="mr-1 h-3 w-3" />
-                        Manage Store
-                      </Button>
-                      {shopifyOAuthReady && conn.shop_domain && (
-                        <Button
-                          type="button"
-                          size="xs"
-                          variant="outline"
-                          nativeButton={false}
-                          render={
-                            <a
-                              href={`/api/marketplaces/shopify/oauth/start?shop=${encodeURIComponent(conn.shop_domain)}&connectionId=${conn.id}`}
-                            />
-                          }
-                        >
-                          <ExternalLink className="mr-1 h-3 w-3" />
-                          Reconnect
-                        </Button>
-                      )}
-                      {conn.status === "connected" && (
-                        <Button
-                          type="button"
-                          size="xs"
-                          variant="ghost"
-                          className="text-destructive hover:text-destructive"
-                          disabled={busyId === conn.id}
-                          onClick={() => handleDisconnect(conn)}
-                        >
-                          <Unplug className="mr-1 h-3 w-3" />
-                          Disconnect
-                        </Button>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
+            {ebayOAuthReady ? (
+              <Button
+                size="sm"
+                nativeButton={false}
+                render={
+                  <a
+                    href={`/api/marketplaces/ebay/oauth/start?region=${selectedEbayRegion}`}
+                  />
+                }
+              >
+                <ExternalLink className="mr-1.5 h-3.5 w-3.5" />
+                Continue to eBay
+              </Button>
             ) : (
-              <div className="rounded-lg border border-dashed bg-muted/20 p-4 text-xs text-muted-foreground">
-                No Shopify store is connected yet. Enter your store domain below
-                and authorize via Shopify OAuth.
-              </div>
+              <Button type="button" size="sm" disabled>
+                Continue to eBay
+              </Button>
             )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
+      {/* Connect Shopify Dialog */}
+      <Dialog
+        open={connectModal === "shopify"}
+        onOpenChange={(open) => !open && setConnectModal(null)}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <div className="flex items-center gap-3">
+              <MarketplaceIcon provider="shopify" size="md" />
+              <div>
+                <DialogTitle className="text-base">
+                  Connect Shopify Store
+                </DialogTitle>
+                <DialogDescription className="text-xs">
+                  Authorize via Shopify OAuth to publish TCG singles, sync
+                  stock, and import orders.
+                </DialogDescription>
+              </div>
+            </div>
+          </DialogHeader>
+
+          {!shopifyOAuthReady ? (
+            <Alert>
+              <AlertTriangle className="h-4 w-4" />
+              <AlertTitle className="text-xs">
+                Shopify credentials needed
+              </AlertTitle>
+              <AlertDescription className="space-y-1 text-[11px]">
+                <p>
+                  Set <code className="font-mono">SHOPIFY_CLIENT_ID</code> and{" "}
+                  <code className="font-mono">SHOPIFY_CLIENT_SECRET</code> and
+                  add this redirect URI:
+                </p>
+                <p className="break-all font-mono text-[10px]">
+                  {shopifyRedirectUri}
+                </p>
+              </AlertDescription>
+            </Alert>
+          ) : (
             <form
+              id="connect-shopify-form"
               action="/api/marketplaces/shopify/oauth/start"
               method="GET"
-              className="flex flex-col gap-2 border-t pt-3 sm:flex-row sm:items-center"
+              className="space-y-2 py-1"
               onSubmit={(e) => {
                 if (!shopifyDomainInput.trim()) {
                   e.preventDefault();
@@ -960,110 +1179,62 @@ export function MarketplacesWorkspace({
                 }
               }}
             >
+              <Label htmlFor="shopify-domain-input" className="text-xs">
+                Shopify Store Domain
+              </Label>
               <Input
+                id="shopify-domain-input"
                 name="shop"
                 value={shopifyDomainInput}
                 onChange={(e) => setShopifyDomainInput(e.target.value)}
                 placeholder="your-store.myshopify.com"
-                className="h-9 text-xs sm:w-64"
-                disabled={!shopifyOAuthReady}
+                className="h-9 text-xs"
+                autoFocus
               />
-              <Button
-                type="submit"
-                size="sm"
-                disabled={!shopifyOAuthReady || !shopifyDomainInput.trim()}
-              >
-                <ExternalLink className="mr-1.5 h-3.5 w-3.5" />
-                Connect Shopify Store
-              </Button>
+              <p className="text-[11px] text-muted-foreground">
+                Use your store&apos;s{" "}
+                <code className="font-mono">.myshopify.com</code> domain.
+              </p>
             </form>
-          </div>
+          )}
 
-          <div className="space-y-3 rounded-lg border bg-muted/20 p-4 lg:col-span-2">
-            <p className="text-xs font-semibold">Included with Shopify</p>
-            <ul className="space-y-2 text-xs text-muted-foreground">
-              <li className="flex items-start gap-2">
-                <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
-                Standalone SaaS OAuth with HMAC verification &amp; encrypted tokens
-              </li>
-              <li className="flex items-start gap-2">
-                <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
-                Publish &amp; update TCG products without duplicates (SKU/variant tracking)
-              </li>
-              <li className="flex items-start gap-2">
-                <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
-                Centralized stock sync by Shopify fulfillment location
-              </li>
-              <li className="flex items-start gap-2">
-                <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
-                Order import, cancellation restock &amp; HMAC-verified webhooks
-              </li>
-            </ul>
-            {shopifyConnections.length > 0 && (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="w-full"
-                onClick={() => setManagingConnectionId(shopifyConnections[0].id)}
-              >
-                <Settings2 className="mr-1.5 h-3.5 w-3.5" />
-                Open Shopify Settings
-              </Button>
-            )}
-          </div>
-        </CardContent>
-      </Card>
+          <DialogFooter>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => setConnectModal(null)}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              form="connect-shopify-form"
+              size="sm"
+              disabled={!shopifyOAuthReady || !shopifyDomainInput.trim()}
+            >
+              <ExternalLink className="mr-1.5 h-3.5 w-3.5" />
+              Continue to Shopify
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
-      {/* Store platforms */}
-      <section className="space-y-3">
-        <div className="flex flex-wrap items-end justify-between gap-2">
-          <div>
-            <h3 className="text-sm font-semibold">Online Store Platforms</h3>
-            <p className="text-xs text-muted-foreground">
-              Connect a storefront or download a channel-ready product CSV.
-            </p>
-          </div>
-        </div>
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-          {storeDefs.map((def) => (
-            <ChannelCard
-              key={def.provider}
-              definition={def}
-              connections={connections.filter((c) => c.provider === def.provider)}
-              busy={busyId === def.provider}
-              onEnable={handleEnableAdapter}
-              onManage={(conn) => setManagingConnectionId(conn.id)}
-            />
-          ))}
-        </div>
-      </section>
-
-      {/* Marketplaces & specialty channels */}
-      <section className="space-y-3">
-        <div className="flex flex-wrap items-end justify-between gap-2">
-          <div>
-            <h3 className="text-sm font-semibold">
-              Marketplaces &amp; Specialty Channels
-            </h3>
-            <p className="text-xs text-muted-foreground">
-              Card marketplaces and specialty channels with CSV export.
-            </p>
-          </div>
-        </div>
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-          {otherDefs.map((def) => (
-            <ChannelCard
-              key={def.provider}
-              definition={def}
-              connections={connections.filter((c) => c.provider === def.provider)}
-              busy={busyId === def.provider}
-              onEnable={handleEnableAdapter}
-              onManage={(conn) => setManagingConnectionId(conn.id)}
-            />
-          ))}
-        </div>
-      </section>
+      {/* Remove Connection Confirmation Dialog */}
+      <RemoveConnectionDialog
+        connection={removeTarget}
+        providerName={
+          removeTarget
+            ? registryByProvider.get(removeTarget.provider)?.name
+            : undefined
+        }
+        open={Boolean(removeTarget)}
+        busy={removing}
+        onOpenChange={(open) => {
+          if (!open && !removing) setRemoveTarget(null);
+        }}
+        onConfirm={handleConfirmRemove}
+      />
     </div>
   );
 }

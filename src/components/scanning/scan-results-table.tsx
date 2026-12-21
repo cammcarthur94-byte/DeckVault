@@ -1357,22 +1357,18 @@ export function ScanResultsTable({
 
                         {/* 2. Card (Image + Name) */}
                         <td className="overflow-hidden border-r border-border/60 px-2 py-2.5 align-middle">
-                          <button
-                            type="button"
-                            onClick={() => onReviewItem(item)}
-                            className="w-full text-left focus:outline-none"
-                            title="Click to review & compare card"
-                          >
-                            <CardPreview
-                              imageUrl={item.front_signed_url}
-                              secondaryImageUrl={card?.image_url}
-                              title={fields.cardName}
-                              subtitle={subtitleParts.join(" · ")}
-                              wrapTitle
-                              wrapSubtitle
-                              className="max-w-full"
-                            />
-                          </button>
+                          <CardPreview
+                            imageUrl={item.front_signed_url}
+                            backImageUrl={item.back_signed_url}
+                            secondaryImageUrl={card?.image_url}
+                            title={fields.cardName}
+                            subtitle={subtitleParts.join(" · ")}
+                            wrapTitle
+                            wrapSubtitle
+                            onTitleClick={() => onReviewItem(item)}
+                            titleClickHint="Click to review & compare card"
+                            className="max-w-full"
+                          />
                         </td>
 
                         {/* 3. Game */}
@@ -1655,6 +1651,7 @@ export function ScanResultsTable({
                       <div className="flex-1 min-w-0">
                         <CardPreview
                           imageUrl={item.front_signed_url}
+                          backImageUrl={item.back_signed_url}
                           secondaryImageUrl={card?.image_url}
                           title={fields.cardName}
                           subtitle={[
@@ -1668,6 +1665,8 @@ export function ScanResultsTable({
                             .join(" · ")}
                           wrapTitle
                           wrapSubtitle
+                          onTitleClick={() => onReviewItem(item)}
+                          titleClickHint="Click to review & compare card"
                         />
                       </div>
                       <StatusBadge

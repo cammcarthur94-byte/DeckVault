@@ -3,7 +3,6 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle,
-  ArrowLeft,
   CheckCircle2,
   Download,
   ExternalLink,
@@ -14,7 +13,6 @@ import {
   Save,
   Store,
   Trash2,
-  Unplug,
 } from "lucide-react";
 import {
   formatListingLimitsSummary,
@@ -29,7 +27,8 @@ import type {
   MarketplaceConnectionRecord,
   MarketplaceDefinition,
 } from "@/lib/marketplaces/types";
-import { MarketplaceIcon } from "@/components/marketplaces/marketplace-icon";
+import { ConnectionHeader } from "@/components/marketplaces/connection-header";
+import { RemoveConnectionDialog } from "@/components/marketplaces/remove-connection-dialog";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
@@ -90,19 +89,6 @@ function formatDateTime(iso: string | null | undefined): string {
   return d.toLocaleString();
 }
 
-function statusBadgeVariant(
-  status: MarketplaceConnectionRecord["status"]
-): "default" | "destructive" | "secondary" | "outline" {
-  if (status === "connected") return "default";
-  if (status === "error") return "destructive";
-  if (status === "csv_only") return "secondary";
-  return "outline";
-}
-
-function formatStatus(status: string): string {
-  return status.replace(/_/g, " ");
-}
-
 export function MarketplaceIntegrationPanel({
   connection: initialConnection,
   definition,
@@ -129,6 +115,7 @@ export function MarketplaceIntegrationPanel({
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [confirmDisconnectOpen, setConfirmDisconnectOpen] = useState(false);
+  const [confirmRemoveOpen, setConfirmRemoveOpen] = useState(false);
 
   const providerName = definition?.name ?? connection.provider.replace(/_/g, " ");
   const regionOptions =
@@ -264,90 +251,53 @@ export function MarketplaceIntegrationPanel({
     }
   }
 
+  async function handleRemoveConnection() {
+    setBusy("remove");
+    setError(null);
+    setInfo(null);
+    try {
+      const res = await fetch(`/api/marketplaces/${connection.id}`, {
+        method: "DELETE",
+      });
+      if (!res.ok) {
+        const json = await res.json().catch(() => ({}));
+        setError(json.error || `Could not remove ${providerName}.`);
+        return;
+      }
+      setConfirmRemoveOpen(false);
+      await onConnectionChanged();
+      onBack();
+    } catch {
+      setError(`Network error while removing ${providerName}.`);
+    } finally {
+      setBusy(null);
+    }
+  }
+
   return (
     <div className="space-y-5">
-      <div className="rounded-xl border bg-card p-4 shadow-xs">
-        <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-          <div className="flex min-w-0 items-start gap-3">
-            <Button
-              type="button"
-              variant="outline"
-              size="icon-sm"
-              onClick={onBack}
-              aria-label="Back to all marketplaces"
-              className="mt-0.5 shrink-0"
-            >
-              <ArrowLeft className="h-4 w-4" />
-            </Button>
-            <MarketplaceIcon provider={connection.provider} size="lg" />
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="truncate text-lg font-semibold">
-                  {connection.account_identifier ||
-                    connection.shop_domain ||
-                    providerName}
-                </h2>
-                <Badge
-                  variant={statusBadgeVariant(connection.status)}
-                  className="capitalize text-[10px]"
-                >
-                  {formatStatus(connection.status)}
-                </Badge>
-                {isCsvOnly && (
-                  <Badge variant="outline" className="text-[10px]">
-                    CSV Ready
-                  </Badge>
-                )}
-              </div>
-              <p className="mt-0.5 text-xs text-muted-foreground">
-                {providerName} integration · {region} · Last synced:{" "}
-                {formatDateTime(connection.last_synced_at)}
-              </p>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              nativeButton={false}
-              render={
-                <a
-                  href={`/api/listings/export?provider=${connection.provider}`}
-                />
-              }
-            >
-              <Download className="mr-1.5 h-3.5 w-3.5" />
-              Export CSV
-            </Button>
-            {setupUrl && (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                nativeButton={false}
-                render={
-                  <a href={setupUrl} target="_blank" rel="noreferrer" />
-                }
-              >
-                <ExternalLink className="mr-1.5 h-3.5 w-3.5" />
-                Open {providerName}
-              </Button>
-            )}
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              className="text-destructive hover:text-destructive"
-              onClick={() => setConfirmDisconnectOpen(true)}
-            >
-              <Unplug className="mr-1.5 h-3.5 w-3.5" />
-              Disconnect
-            </Button>
-          </div>
-        </div>
-      </div>
+      <ConnectionHeader
+        connection={connection}
+        title={
+          connection.account_identifier ||
+          connection.shop_domain ||
+          providerName
+        }
+        subtitle={`${providerName} · Region ${region}`}
+        badges={
+          isCsvOnly ? [{ label: "CSV Workflow", variant: "outline" }] : undefined
+        }
+        exportCsvHref={`/api/listings/export?provider=${connection.provider}`}
+        externalHref={
+          setupUrl
+            ? { href: setupUrl, label: `Open ${providerName}` }
+            : undefined
+        }
+        onBack={onBack}
+        busy={busy !== null}
+        onDisconnect={() => setConfirmDisconnectOpen(true)}
+        onRemove={() => setConfirmRemoveOpen(true)}
+      />
 
       {connection.auth_error && (
         <Alert variant="destructive">
@@ -733,6 +683,16 @@ export function MarketplaceIntegrationPanel({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      <RemoveConnectionDialog
+        connection={connection}
+        providerName={providerName}
+        open={confirmRemoveOpen}
+        busy={busy === "remove"}
+        onOpenChange={(open) => {
+          if (!open && busy !== "remove") setConfirmRemoveOpen(false);
+        }}
+        onConfirm={handleRemoveConnection}
+      />
     </div>
   );
 }

@@ -19,6 +19,7 @@ import type {
 } from "@/lib/inventory/helpers";
 import { PageHeader } from "@/components/shared/page-header";
 import { TableEmptyRow } from "@/components/shared/table-empty-row";
+import { CardPreview } from "@/components/shared/card-preview";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
@@ -58,6 +59,8 @@ interface LocationContentItem {
   set_name: string | null;
   condition: string;
   quantity: number;
+  image_url?: string | null;
+  card_catalog?: { image_url: string | null } | null;
 }
 
 const LOCATION_TYPES: Array<{ value: LocationType; label: string }> = [
@@ -698,10 +701,14 @@ export function LocationsWorkspace({
                   <tr key={it.id}>
                     <td className="px-2 py-2 font-mono">{it.sku}</td>
                     <td className="px-2 py-2">
-                      <p className="font-medium">{it.card_name}</p>
-                      <p className="text-[11px] text-muted-foreground">
-                        {it.game_slug} · {it.set_name || "—"}
-                      </p>
+                      <CardPreview
+                        imageUrl={it.image_url || it.card_catalog?.image_url}
+                        primaryLabel="Card Image"
+                        title={it.card_name}
+                        subtitle={`${it.game_slug} · ${it.set_name || "—"}`}
+                        wrapTitle
+                        hidePlaceholder
+                      />
                     </td>
                     <td className="px-2 py-2 capitalize">
                       {it.condition.replace("_", " ")}

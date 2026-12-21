@@ -1,32 +1,52 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
-  ArrowLeft,
+  Check,
   CheckCircle2,
+  Copy,
   ExternalLink,
   Loader2,
   MapPin,
   Package,
+  Plus,
   RefreshCw,
+  Search,
   Settings2,
-  ShieldCheck,
+  ShoppingBag,
   Store,
-  Unplug,
   Upload,
 } from "lucide-react";
 import type { MarketplaceConnectionRecord } from "@/lib/marketplaces/types";
-import type { ShopifyLocation } from "@/lib/marketplaces/shopify-api";
+import type {
+  ShopifyLocation,
+  ShopifyPublication,
+} from "@/lib/marketplaces/shopify-api";
 import {
   LISTING_TEMPLATES,
   renderMarketplaceListingTemplate,
   type CustomListingTemplateOverrides,
   type ListingTemplateId,
 } from "@/lib/marketplaces/listing-templates";
+import { ConnectionHeader } from "@/components/marketplaces/connection-header";
+import { RemoveConnectionDialog } from "@/components/marketplaces/remove-connection-dialog";
+import {
+  formatFullDateTime,
+  formatRelativeSync,
+} from "@/components/marketplaces/connection-status-badge";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import {
   Card,
   CardContent,
@@ -34,7 +54,16 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { cn } from "@/lib/utils";
 
 interface ShopifyListingRow {
   id: string;
@@ -91,12 +120,6 @@ interface ShopifySettingsPanelProps {
   onConnectionChanged: () => Promise<void>;
 }
 
-function formatDate(iso: string | null | undefined): string {
-  if (!iso) return "Never";
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? "Never" : d.toLocaleString();
-}
-
 export function ShopifySettingsPanel({
   connection,
   shopifyOAuthReady,
@@ -119,7 +142,59 @@ export function ShopifySettingsPanel({
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [limitExceededError, setLimitExceededError] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [confirmDisconnectOpen, setConfirmDisconnectOpen] = useState(false);
+  const [confirmRemoveOpen, setConfirmRemoveOpen] = useState(false);
+  const [productView, setProductView] = useState<"linked" | "publish">(
+    "linked"
+  );
+  const [linkedSearch, setLinkedSearch] = useState("");
+  const [linkedStatusFilter, setLinkedStatusFilter] = useState<
+    "all" | "active" | "draft" | "error"
+  >("all");
+  const [publishSearch, setPublishSearch] = useState("");
+  const [copiedWebhook, setCopiedWebhook] = useState(false);
+
+  const linkedInventoryIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const l of listings) {
+      if (l.inventory_item_id) ids.add(l.inventory_item_id);
+    }
+    return ids;
+  }, [listings]);
+
+  const linkedSkus = useMemo(() => {
+    const skus = new Set<string>();
+    for (const l of listings) {
+      if (l.sku) skus.add(l.sku);
+    }
+    return skus;
+  }, [listings]);
+
+  const filteredListings = useMemo(() => {
+    const q = linkedSearch.trim().toLowerCase();
+    return listings.filter((l) => {
+      if (linkedStatusFilter !== "all" && l.status !== linkedStatusFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        l.title.toLowerCase().includes(q) || l.sku.toLowerCase().includes(q)
+      );
+    });
+  }, [listings, linkedSearch, linkedStatusFilter]);
+
+  const filteredInventoryPool = useMemo(() => {
+    const q = publishSearch.trim().toLowerCase();
+    if (!q) return inventoryPool;
+    return inventoryPool.filter(
+      (i) =>
+        i.card_name.toLowerCase().includes(q) ||
+        i.sku.toLowerCase().includes(q) ||
+        (i.set_name?.toLowerCase().includes(q) ?? false)
+    );
+  }, [inventoryPool, publishSearch]);
 
   const settings = (liveConn.settings as Record<string, unknown> | null) ?? {};
   const shopDomain =
@@ -132,6 +207,13 @@ export function ShopifySettingsPanel({
   const locations = Array.isArray(settings.shopifyLocations)
     ? (settings.shopifyLocations as ShopifyLocation[])
     : [];
+  const publications = Array.isArray(settings.shopifyPublications)
+    ? (settings.shopifyPublications as ShopifyPublication[])
+    : [];
+  const selectedPublicationIds = Array.isArray(settings.selectedPublicationIds)
+    ? (settings.selectedPublicationIds as string[])
+    : publications.map((p) => p.id);
+  const publicationsScopeMissing = Boolean(settings.publicationsScopeMissing);
   const defaultLocationId =
     typeof settings.defaultLocationId === "string"
       ? settings.defaultLocationId
@@ -210,7 +292,13 @@ export function ShopifySettingsPanel({
   }, [loadData]);
 
   async function runSyncAction(
-    action: "health" | "locations" | "inventory" | "orders" | "full"
+    action:
+      | "health"
+      | "locations"
+      | "inventory"
+      | "orders"
+      | "publish_catalogs"
+      | "full"
   ) {
     setBusyAction(action);
     setError(null);
@@ -223,9 +311,19 @@ export function ShopifySettingsPanel({
       });
       const json = await res.json();
       if (!res.ok || !json.ok) {
-        setError(json.error || `Shopify ${action} sync failed.`);
+        setError(
+          json.error ||
+            `Shopify ${action.replace(/_/g, " ")} sync failed.`
+        );
+      } else if (action === "publish_catalogs") {
+        const count = json.summary?.catalogs?.publishedCount ?? 0;
+        setNotice(
+          `Published ${count} linked product${count === 1 ? "" : "s"} to your selected Shopify sales channels & catalogs.`
+        );
       } else {
-        setNotice(`Shopify ${action} sync completed successfully.`);
+        setNotice(
+          `Shopify ${action.replace(/_/g, " ")} sync completed successfully.`
+        );
       }
       await loadData();
       await onConnectionChanged();
@@ -240,6 +338,7 @@ export function ShopifySettingsPanel({
     defaultLocationId?: string | null;
     defaultProductStatus?: "ACTIVE" | "DRAFT";
     autoSyncInventory?: boolean;
+    selectedPublicationIds?: string[];
     listingTemplate?: CustomListingTemplateOverrides;
   }) {
     setBusyAction("settings");
@@ -272,6 +371,7 @@ export function ShopifySettingsPanel({
     if (selectedInvIds.size === 0) return;
     setBusyAction("publish");
     setError(null);
+    setLimitExceededError(false);
     setNotice(null);
     try {
       const res = await fetch("/api/marketplaces/shopify/publish", {
@@ -286,6 +386,9 @@ export function ShopifySettingsPanel({
       });
       const json = await res.json();
       if (!res.ok) {
+        if (res.status === 429 || json.limitExceeded) {
+          setLimitExceededError(true);
+        }
         setError(json.error || "Failed to publish inventory to Shopify.");
         return;
       }
@@ -293,13 +396,20 @@ export function ShopifySettingsPanel({
         .filter((r: { ok: boolean }) => !r.ok)
         .map((r: { error?: string }) => r.error)
         .filter(Boolean);
+      const firstWarning = (json.results ?? [])
+        .map((r: { publishWarning?: string | null }) => r.publishWarning)
+        .find((w: string | null | undefined): w is string => Boolean(w));
       if (json.failed > 0) {
         setError(
           `Published ${json.succeeded}, failed ${json.failed}: ${failedMsgs.join("; ")}`
         );
+      } else if (firstWarning) {
+        setError(
+          `Synced ${json.succeeded} product(s) to Shopify, but catalog publishing reported: ${firstWarning}`
+        );
       } else {
         setNotice(
-          `Successfully published/updated ${json.succeeded} product(s) on Shopify.`
+          `Successfully published ${json.succeeded} product(s) to Shopify and added them to your active sales channels & catalogs.`
         );
       }
       setSelectedInvIds(new Set());
@@ -310,24 +420,40 @@ export function ShopifySettingsPanel({
   }
 
   async function handleDisconnect() {
-    if (
-      !window.confirm(
-        `Disconnect ${shopName} (${shopDomain})? Stored Shopify OAuth tokens will be removed.`
-      )
-    ) {
-      return;
-    }
     setBusyAction("disconnect");
+    setError(null);
+    try {
+      const res = await fetch(`/api/marketplaces/${liveConn.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "disconnect" }),
+      });
+      if (!res.ok) {
+        const j = await res.json().catch(() => ({}));
+        setError(j.error || "Failed to disconnect Shopify store.");
+        return;
+      }
+      setConfirmDisconnectOpen(false);
+      await onConnectionChanged();
+      onBack();
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleRemoveConnection() {
+    setBusyAction("remove");
     setError(null);
     try {
       const res = await fetch(`/api/marketplaces/${liveConn.id}`, {
         method: "DELETE",
       });
       if (!res.ok) {
-        const j = await res.json();
-        setError(j.error || "Failed to disconnect Shopify store.");
+        const j = await res.json().catch(() => ({}));
+        setError(j.error || "Failed to remove Shopify connection.");
         return;
       }
+      setConfirmRemoveOpen(false);
       await onConnectionChanged();
       onBack();
     } finally {
@@ -348,87 +474,60 @@ export function ShopifySettingsPanel({
   ];
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
       {/* Header bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
-          <Button size="sm" variant="outline" onClick={onBack}>
-            <ArrowLeft className="mr-1.5 h-3.5 w-3.5" />
-            All Marketplaces
-          </Button>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h2 className="text-base font-semibold truncate">{shopName}</h2>
-              <Badge
-                variant={
-                  liveConn.status === "connected"
-                    ? "default"
-                    : liveConn.status === "error"
-                      ? "destructive"
-                      : "outline"
-                }
-                className="text-[10px] capitalize"
-              >
-                {liveConn.status}
-              </Badge>
-            </div>
-            <p className="text-xs text-muted-foreground truncate">
-              {shopDomain || "Shopify Store"} · Currency:{" "}
-              {liveConn.currency || "USD"} · Last synced:{" "}
-              {formatDate(liveConn.last_synced_at)}
-            </p>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={busyAction !== null}
-            onClick={() => runSyncAction("health")}
-          >
-            {busyAction === "health" ? (
-              <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
-            )}
-            Refresh Connection
-          </Button>
-          {shopifyOAuthReady && shopDomain && (
-            <Button
-              size="sm"
-              variant="outline"
-              nativeButton={false}
-              render={
-                <a
-                  href={`/api/marketplaces/shopify/oauth/start?shop=${encodeURIComponent(shopDomain)}&connectionId=${liveConn.id}`}
-                />
+      <ConnectionHeader
+        connection={liveConn}
+        title={shopName}
+        subtitle={`Shopify · ${shopDomain || "Store"}`}
+        badges={
+          liveConn.currency
+            ? [{ label: liveConn.currency, variant: "outline" }]
+            : undefined
+        }
+        exportCsvHref="/api/listings/export?provider=shopify"
+        externalHref={
+          shopDomain
+            ? {
+                href: `https://${shopDomain}/admin`,
+                label: "Open Shopify Admin",
               }
-            >
-              <ShieldCheck className="mr-1.5 h-3.5 w-3.5" />
-              Reconnect OAuth
-            </Button>
-          )}
-          <Button
-            size="sm"
-            variant="ghost"
-            className="text-destructive hover:text-destructive"
-            disabled={busyAction !== null}
-            onClick={handleDisconnect}
-          >
-            <Unplug className="mr-1.5 h-3.5 w-3.5" />
-            Disconnect
-          </Button>
-        </div>
-      </div>
+            : undefined
+        }
+        reconnectHref={
+          shopifyOAuthReady && shopDomain
+            ? `/api/marketplaces/shopify/oauth/start?shop=${encodeURIComponent(shopDomain)}&connectionId=${liveConn.id}`
+            : undefined
+        }
+        onBack={onBack}
+        onRefresh={() => runSyncAction("health")}
+        refreshing={busyAction === "health"}
+        busy={busyAction !== null}
+        onDisconnect={() => setConfirmDisconnectOpen(true)}
+        onRemove={() => setConfirmRemoveOpen(true)}
+      />
 
       {/* Alerts */}
       {(liveConn.auth_error || error) && (
         <Alert variant="destructive">
           <AlertTriangle className="h-4 w-4" />
-          <AlertDescription className="text-xs">
-            {error || liveConn.auth_error}
-          </AlertDescription>
+          <div className="flex flex-1 flex-wrap items-center justify-between gap-2">
+            <AlertDescription className="text-xs">
+              {error || liveConn.auth_error}
+            </AlertDescription>
+            {limitExceededError && (
+              <Button
+                size="xs"
+                variant="outline"
+                nativeButton={false}
+                className="shrink-0 border-destructive/40 bg-background text-destructive hover:bg-destructive/10"
+                render={<a href="/listings" />}
+              >
+                <Settings2 className="mr-1 h-3 w-3" />
+                Modify Listing Limits
+              </Button>
+            )}
+          </div>
         </Alert>
       )}
       {notice && (
@@ -439,18 +538,21 @@ export function ShopifySettingsPanel({
       )}
 
       {/* Tab strip */}
-      <div className="flex flex-wrap gap-1.5 border-b pb-2">
+      <div className="flex gap-1 overflow-x-auto rounded-lg border bg-muted/30 p-1">
         {tabs.map(({ id, label, icon: Icon }) => (
-          <Button
+          <button
             key={id}
-            size="sm"
-            variant={tab === id ? "default" : "ghost"}
+            type="button"
             onClick={() => setTab(id)}
-            className="h-8 text-xs"
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+              tab === id
+                ? "bg-card text-foreground shadow-2xs ring-1 ring-border"
+                : "text-muted-foreground hover:bg-card/60 hover:text-foreground"
+            }`}
           >
-            <Icon className="mr-1.5 h-3.5 w-3.5" />
+            <Icon className="h-3.5 w-3.5" />
             {label}
-          </Button>
+          </button>
         ))}
       </div>
 
@@ -463,7 +565,7 @@ export function ShopifySettingsPanel({
           {/* TAB 1: OVERVIEW */}
           {tab === "overview" && (
             <div className="grid gap-4 md:grid-cols-2">
-              <Card>
+              <Card className="shadow-xs">
                 <CardHeader className="pb-2">
                   <CardTitle className="text-sm">Store Diagnostics</CardTitle>
                   <CardDescription className="text-xs">
@@ -471,19 +573,19 @@ export function ShopifySettingsPanel({
                     encrypted token health.
                   </CardDescription>
                 </CardHeader>
-                <CardContent className="space-y-3 text-xs">
-                  <div className="grid grid-cols-2 gap-3 rounded-md border p-3">
+                <CardContent className="space-y-4 text-xs">
+                  <div className="grid grid-cols-2 gap-3 rounded-lg border bg-muted/20 p-3">
                     <div>
                       <p className="text-[11px] text-muted-foreground">
                         Shop Name
                       </p>
-                      <p className="font-semibold">{shopName}</p>
+                      <p className="mt-0.5 font-semibold">{shopName}</p>
                     </div>
                     <div>
                       <p className="text-[11px] text-muted-foreground">
                         Shop Domain
                       </p>
-                      <p className="font-mono text-[11px] truncate">
+                      <p className="mt-0.5 truncate font-mono text-[11px]">
                         {shopDomain || "—"}
                       </p>
                     </div>
@@ -491,7 +593,7 @@ export function ShopifySettingsPanel({
                       <p className="text-[11px] text-muted-foreground">
                         Store Currency
                       </p>
-                      <p className="font-semibold">
+                      <p className="mt-0.5 font-semibold">
                         {liveConn.currency || "USD"}
                       </p>
                     </div>
@@ -499,7 +601,7 @@ export function ShopifySettingsPanel({
                       <p className="text-[11px] text-muted-foreground">
                         Linked Products / Locations
                       </p>
-                      <p className="font-semibold">
+                      <p className="mt-0.5 font-semibold">
                         {listings.length} product(s) · {locations.length}{" "}
                         location(s)
                       </p>
@@ -547,7 +649,7 @@ export function ShopifySettingsPanel({
                 </CardContent>
               </Card>
 
-              <Card>
+              <Card className="shadow-xs">
                 <CardHeader className="pb-2">
                   <CardTitle className="text-sm">
                     Centralized Inventory &amp; Order Flow
@@ -557,33 +659,48 @@ export function ShopifySettingsPanel({
                     overselling across eBay and Shopify.
                   </CardDescription>
                 </CardHeader>
-                <CardContent className="space-y-2.5 text-xs text-muted-foreground">
-                  <p>
-                    1. Select your default Shopify fulfillment location under{" "}
-                    <button
-                      type="button"
-                      onClick={() => setTab("locations")}
-                      className="font-medium text-foreground underline"
-                    >
-                      Inventory Locations
-                    </button>
-                    .
-                  </p>
-                  <p>
-                    2. Publish DeckLedger cards under{" "}
-                    <button
-                      type="button"
-                      onClick={() => setTab("products")}
-                      className="font-medium text-foreground underline"
-                    >
-                      Products
-                    </button>{" "}
-                    — existing SKUs update in place without creating duplicates.
-                  </p>
-                  <p>
-                    3. Incoming Shopify orders deduplicate automatically, deduct
-                    stock once, and restore stock on cancellations.
-                  </p>
+                <CardContent className="space-y-3 text-xs text-muted-foreground">
+                  <div className="flex items-start gap-2.5">
+                    <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-primary/10 text-[11px] font-semibold text-primary">
+                      1
+                    </span>
+                    <p className="pt-0.5 leading-relaxed">
+                      Select your default Shopify fulfillment location under{" "}
+                      <button
+                        type="button"
+                        onClick={() => setTab("locations")}
+                        className="font-medium text-foreground underline underline-offset-2"
+                      >
+                        Inventory Locations
+                      </button>
+                      .
+                    </p>
+                  </div>
+                  <div className="flex items-start gap-2.5">
+                    <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-primary/10 text-[11px] font-semibold text-primary">
+                      2
+                    </span>
+                    <p className="pt-0.5 leading-relaxed">
+                      Publish DeckLedger cards under{" "}
+                      <button
+                        type="button"
+                        onClick={() => setTab("products")}
+                        className="font-medium text-foreground underline underline-offset-2"
+                      >
+                        Products
+                      </button>{" "}
+                      — existing SKUs update in place without creating duplicates.
+                    </p>
+                  </div>
+                  <div className="flex items-start gap-2.5">
+                    <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-primary/10 text-[11px] font-semibold text-primary">
+                      3
+                    </span>
+                    <p className="pt-0.5 leading-relaxed">
+                      Incoming Shopify orders deduplicate automatically, deduct
+                      stock once, and restore stock on cancellations.
+                    </p>
+                  </div>
                 </CardContent>
               </Card>
             </div>
@@ -592,226 +709,437 @@ export function ShopifySettingsPanel({
           {/* TAB 2: PRODUCTS */}
           {tab === "products" && (
             <div className="space-y-4">
-              <Card>
-                <CardHeader className="pb-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <CardTitle className="text-sm">
-                        Publish DeckLedger Inventory to Shopify
-                      </CardTitle>
-                      <CardDescription className="text-xs">
-                        Select cards below to create or update linked Shopify
-                        products with card metadata, SKU, price, and stock.
-                      </CardDescription>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <select
-                        aria-label="Shopify product status"
-                        value={publishStatus}
-                        onChange={(e) =>
-                          setPublishStatus(
-                            e.target.value === "DRAFT" ? "DRAFT" : "ACTIVE"
-                          )
-                        }
-                        className="h-8 rounded-md border bg-background px-2 text-xs"
-                      >
-                        <option value="ACTIVE">Publish as Active</option>
-                        <option value="DRAFT">Publish as Draft</option>
-                      </select>
-                      <Button
-                        size="sm"
-                        disabled={
-                          selectedInvIds.size === 0 || busyAction !== null
-                        }
-                        onClick={handlePublishSelected}
-                      >
-                        {busyAction === "publish" ? (
-                          <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Upload className="mr-1.5 h-3.5 w-3.5" />
-                        )}
-                        Publish Selected ({selectedInvIds.size})
-                      </Button>
-                    </div>
+              {/* Product Sub-view Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="inline-flex rounded-lg border bg-muted/40 p-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setProductView("linked")}
+                    className={cn(
+                      "rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
+                      productView === "linked"
+                        ? "bg-background text-foreground shadow-2xs"
+                        : "text-muted-foreground hover:text-foreground"
+                    )}
+                  >
+                    Linked Products ({listings.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setProductView("publish")}
+                    className={cn(
+                      "rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
+                      productView === "publish"
+                        ? "bg-background text-foreground shadow-2xs"
+                        : "text-muted-foreground hover:text-foreground"
+                    )}
+                  >
+                    Publish from Inventory ({inventoryPool.length})
+                  </button>
+                </div>
+
+                {productView === "linked" ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() => setProductView("publish")}
+                  >
+                    <Plus className="mr-1.5 h-3.5 w-3.5" />
+                    Publish Inventory
+                  </Button>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Select
+                      value={publishStatus}
+                      onValueChange={(v) =>
+                        setPublishStatus(v === "DRAFT" ? "DRAFT" : "ACTIVE")
+                      }
+                    >
+                      <SelectTrigger className="h-8 w-40 text-xs">
+                        <SelectValue>
+                          {publishStatus === "DRAFT"
+                            ? "Publish as Draft"
+                            : "Publish as Active"}
+                        </SelectValue>
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="ACTIVE">
+                          Publish as Active
+                        </SelectItem>
+                        <SelectItem value="DRAFT">Publish as Draft</SelectItem>
+                      </SelectContent>
+                    </Select>
+                    <Button
+                      size="sm"
+                      disabled={
+                        selectedInvIds.size === 0 || busyAction !== null
+                      }
+                      onClick={handlePublishSelected}
+                    >
+                      {busyAction === "publish" ? (
+                        <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Upload className="mr-1.5 h-3.5 w-3.5" />
+                      )}
+                      Publish Selected ({selectedInvIds.size})
+                    </Button>
                   </div>
-                </CardHeader>
-                <CardContent>
-                  {inventoryPool.length === 0 ? (
-                    <p className="text-xs text-muted-foreground py-4">
-                      No inventory items available yet. Scan or add cards in
-                      Inventory first.
-                    </p>
-                  ) : (
-                    <div className="max-h-64 overflow-y-auto rounded-md border">
-                      <table className="w-full text-xs">
-                        <thead className="sticky top-0 bg-muted/90 border-b text-muted-foreground">
-                          <tr>
-                            <th className="w-8 px-2.5 py-1.5 text-left">
-                              <input
-                                type="checkbox"
-                                checked={
-                                  inventoryPool.length > 0 &&
-                                  inventoryPool.every((i) =>
-                                    selectedInvIds.has(i.id)
-                                  )
-                                }
-                                onChange={(e) => {
-                                  if (e.target.checked) {
-                                    setSelectedInvIds(
-                                      new Set(inventoryPool.map((i) => i.id))
-                                    );
-                                  } else {
-                                    setSelectedInvIds(new Set());
-                                  }
-                                }}
-                              />
-                            </th>
-                            <th className="px-2.5 py-1.5 text-left">Card</th>
-                            <th className="px-2.5 py-1.5 text-left">SKU</th>
-                            <th className="px-2.5 py-1.5 text-right">Avail</th>
-                            <th className="px-2.5 py-1.5 text-right">Price</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y">
-                          {inventoryPool.map((inv) => {
-                            const avail = Math.max(
-                              0,
-                              inv.quantity - inv.reserved_quantity
-                            );
-                            const price =
-                              inv.listing_price ?? inv.estimated_market_value;
-                            return (
-                              <tr key={inv.id} className="hover:bg-muted/30">
-                                <td className="px-2.5 py-1.5">
-                                  <input
-                                    type="checkbox"
-                                    checked={selectedInvIds.has(inv.id)}
-                                    onChange={() => {
-                                      setSelectedInvIds((prev) => {
-                                        const next = new Set(prev);
-                                        if (next.has(inv.id))
-                                          next.delete(inv.id);
-                                        else next.add(inv.id);
-                                        return next;
-                                      });
-                                    }}
-                                  />
+                )}
+              </div>
+
+              {productView === "linked" ? (
+                <Card className="shadow-xs">
+                  <CardHeader className="border-b pb-3">
+                    <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                      <div>
+                        <CardTitle className="text-sm">
+                          Linked Shopify Products
+                        </CardTitle>
+                        <CardDescription className="text-xs">
+                          Cards synced between DeckLedger inventory and your
+                          Shopify store.
+                        </CardDescription>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="relative w-full sm:w-56">
+                          <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-muted-foreground" />
+                          <Input
+                            value={linkedSearch}
+                            onChange={(e) => setLinkedSearch(e.target.value)}
+                            placeholder="Search title or SKU..."
+                            className="h-8 pl-8 text-xs"
+                          />
+                        </div>
+                        <div className="inline-flex rounded-md border bg-muted/40 p-0.5 text-[11px]">
+                          {(["all", "active", "draft", "error"] as const).map(
+                            (st) => (
+                              <button
+                                key={st}
+                                type="button"
+                                onClick={() => setLinkedStatusFilter(st)}
+                                className={cn(
+                                  "rounded px-2 py-1 font-medium capitalize transition-colors",
+                                  linkedStatusFilter === st
+                                    ? "bg-background text-foreground shadow-2xs"
+                                    : "text-muted-foreground hover:text-foreground"
+                                )}
+                              >
+                                {st}
+                              </button>
+                            )
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  </CardHeader>
+                  <CardContent className="p-0">
+                    {listings.length === 0 ? (
+                      <div className="px-4 py-10 text-center">
+                        <p className="text-sm font-medium">
+                          No linked Shopify products yet
+                        </p>
+                        <p className="mt-1 text-xs text-muted-foreground">
+                          Publish cards from your DeckLedger inventory to start
+                          syncing stock and prices.
+                        </p>
+                        <Button
+                          type="button"
+                          size="sm"
+                          className="mt-4"
+                          onClick={() => setProductView("publish")}
+                        >
+                          <Upload className="mr-1.5 h-3.5 w-3.5" />
+                          Publish Inventory
+                        </Button>
+                      </div>
+                    ) : filteredListings.length === 0 ? (
+                      <p className="py-8 text-center text-xs text-muted-foreground">
+                        No linked products match your search or filter.
+                      </p>
+                    ) : (
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-xs">
+                          <thead className="border-b bg-muted/40 text-[11px] text-muted-foreground">
+                            <tr>
+                              <th className="px-4 py-2.5 text-left font-medium">
+                                Product
+                              </th>
+                              <th className="px-3 py-2.5 text-left font-medium">
+                                SKU
+                              </th>
+                              <th className="px-3 py-2.5 text-right font-medium">
+                                Price
+                              </th>
+                              <th className="px-3 py-2.5 text-right font-medium">
+                                Qty
+                              </th>
+                              <th className="px-3 py-2.5 text-left font-medium">
+                                Status
+                              </th>
+                              <th className="px-4 py-2.5 text-right font-medium">
+                                Last Synced
+                              </th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y">
+                            {filteredListings.map((l) => (
+                              <tr
+                                key={l.id}
+                                className="transition-colors hover:bg-muted/25"
+                              >
+                                <td className="max-w-[300px] px-4 py-2.5">
+                                  <p className="truncate font-medium text-foreground">
+                                    {l.title}
+                                  </p>
+                                  {l.last_error && (
+                                    <p className="mt-0.5 truncate text-[11px] text-destructive">
+                                      {l.last_error}
+                                    </p>
+                                  )}
                                 </td>
-                                <td className="px-2.5 py-1.5 font-medium">
-                                  {inv.card_name}
-                                  {inv.set_name ? (
-                                    <span className="ml-1.5 text-muted-foreground font-normal">
-                                      ({inv.set_name}
-                                      {inv.card_number
-                                        ? ` #${inv.card_number}`
-                                        : ""}
-                                      )
-                                    </span>
-                                  ) : null}
+                                <td className="px-3 py-2.5 font-mono text-[11px] text-muted-foreground">
+                                  {l.sku}
                                 </td>
-                                <td className="px-2.5 py-1.5 font-mono text-[11px]">
-                                  {inv.sku}
-                                </td>
-                                <td className="px-2.5 py-1.5 text-right tabular-nums">
-                                  {avail}
-                                </td>
-                                <td className="px-2.5 py-1.5 text-right tabular-nums">
-                                  {price !== null
-                                    ? `${inv.currency} $${Number(price).toFixed(2)}`
+                                <td className="px-3 py-2.5 text-right font-medium tabular-nums">
+                                  {l.listing_price !== null
+                                    ? `$${Number(l.listing_price).toFixed(2)}`
                                     : "—"}
                                 </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </CardContent>
-              </Card>
-
-              <Card>
-                <CardHeader className="pb-2">
-                  <CardTitle className="text-sm">
-                    Linked Shopify Products ({listings.length})
-                  </CardTitle>
-                </CardHeader>
-                <CardContent>
-                  {listings.length === 0 ? (
-                    <p className="text-xs text-muted-foreground py-4">
-                      No DeckLedger inventory items are linked to Shopify yet.
-                    </p>
-                  ) : (
-                    <div className="overflow-x-auto rounded-md border">
-                      <table className="w-full text-xs">
-                        <thead className="bg-muted/60 border-b text-muted-foreground">
-                          <tr>
-                            <th className="px-2.5 py-1.5 text-left">Title</th>
-                            <th className="px-2.5 py-1.5 text-left">SKU</th>
-                            <th className="px-2.5 py-1.5 text-right">Price</th>
-                            <th className="px-2.5 py-1.5 text-right">Qty</th>
-                            <th className="px-2.5 py-1.5 text-left">Status</th>
-                            <th className="px-2.5 py-1.5 text-right">
-                              Last Synced
-                            </th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y">
-                          {listings.map((l) => (
-                            <tr key={l.id} className="hover:bg-muted/30">
-                              <td className="px-2.5 py-2 font-medium max-w-[260px] truncate">
-                                {l.title}
-                              </td>
-                              <td className="px-2.5 py-2 font-mono text-[11px]">
-                                {l.sku}
-                              </td>
-                              <td className="px-2.5 py-2 text-right tabular-nums">
-                                {l.listing_price !== null
-                                  ? `${l.currency} $${Number(l.listing_price).toFixed(2)}`
-                                  : "—"}
-                              </td>
-                              <td className="px-2.5 py-2 text-right tabular-nums">
-                                {l.quantity}
-                              </td>
-                              <td className="px-2.5 py-2">
-                                <Badge
-                                  variant={
-                                    l.status === "active"
-                                      ? "default"
-                                      : l.status === "error"
-                                        ? "destructive"
-                                        : "secondary"
-                                  }
-                                  className="text-[10px] capitalize"
+                                <td className="px-3 py-2.5 text-right tabular-nums">
+                                  {l.quantity}
+                                </td>
+                                <td className="px-3 py-2.5">
+                                  <span
+                                    className={cn(
+                                      "inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium capitalize leading-none",
+                                      l.status === "active"
+                                        ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                                        : l.status === "error"
+                                          ? "border-destructive/30 bg-destructive/10 text-destructive"
+                                          : "border-border bg-muted/60 text-muted-foreground"
+                                    )}
+                                  >
+                                    <span
+                                      className={cn(
+                                        "h-1.5 w-1.5 rounded-full",
+                                        l.status === "active"
+                                          ? "bg-emerald-500"
+                                          : l.status === "error"
+                                            ? "bg-destructive"
+                                            : "bg-muted-foreground/50"
+                                      )}
+                                    />
+                                    {l.status}
+                                  </span>
+                                </td>
+                                <td
+                                  className="px-4 py-2.5 text-right text-[11px] text-muted-foreground whitespace-nowrap"
+                                  title={formatFullDateTime(l.last_synced_at)}
                                 >
-                                  {l.status}
-                                </Badge>
-                              </td>
-                              <td className="px-2.5 py-2 text-right text-muted-foreground">
-                                {formatDate(l.last_synced_at)}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
+                                  {formatRelativeSync(l.last_synced_at)}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </CardContent>
+                </Card>
+              ) : (
+                <Card className="shadow-xs">
+                  <CardHeader className="border-b pb-3">
+                    <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                      <div>
+                        <CardTitle className="text-sm">
+                          Publish DeckLedger Inventory to Shopify
+                        </CardTitle>
+                        <CardDescription className="text-xs">
+                          Select cards to create or update linked Shopify
+                          products without duplicates.
+                        </CardDescription>
+                      </div>
+                      <div className="relative w-full sm:w-60">
+                        <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-muted-foreground" />
+                        <Input
+                          value={publishSearch}
+                          onChange={(e) => setPublishSearch(e.target.value)}
+                          placeholder="Search card, set, or SKU..."
+                          className="h-8 pl-8 text-xs"
+                        />
+                      </div>
                     </div>
-                  )}
-                </CardContent>
-              </Card>
+                  </CardHeader>
+                  <CardContent className="p-0">
+                    {inventoryPool.length === 0 ? (
+                      <p className="py-8 text-center text-xs text-muted-foreground">
+                        No inventory items available yet. Scan or add cards in
+                        Inventory first.
+                      </p>
+                    ) : filteredInventoryPool.length === 0 ? (
+                      <p className="py-8 text-center text-xs text-muted-foreground">
+                        No inventory items match &ldquo;{publishSearch}&rdquo;.
+                      </p>
+                    ) : (
+                      <div className="max-h-[420px] overflow-y-auto">
+                        <table className="w-full text-xs">
+                          <thead className="sticky top-0 z-10 border-b bg-muted/95 text-[11px] text-muted-foreground backdrop-blur-xs">
+                            <tr>
+                              <th className="w-10 px-4 py-2.5 text-left">
+                                <input
+                                  type="checkbox"
+                                  aria-label="Select all visible inventory items"
+                                  className="h-3.5 w-3.5 rounded accent-primary"
+                                  checked={
+                                    filteredInventoryPool.length > 0 &&
+                                    filteredInventoryPool.every((i) =>
+                                      selectedInvIds.has(i.id)
+                                    )
+                                  }
+                                  onChange={(e) => {
+                                    if (e.target.checked) {
+                                      setSelectedInvIds((prev) => {
+                                        const next = new Set(prev);
+                                        for (const i of filteredInventoryPool) {
+                                          next.add(i.id);
+                                        }
+                                        return next;
+                                      });
+                                    } else {
+                                      setSelectedInvIds((prev) => {
+                                        const next = new Set(prev);
+                                        for (const i of filteredInventoryPool) {
+                                          next.delete(i.id);
+                                        }
+                                        return next;
+                                      });
+                                    }
+                                  }}
+                                />
+                              </th>
+                              <th className="px-3 py-2.5 text-left font-medium">
+                                Card
+                              </th>
+                              <th className="px-3 py-2.5 text-left font-medium">
+                                SKU
+                              </th>
+                              <th className="px-3 py-2.5 text-left font-medium">
+                                Sync State
+                              </th>
+                              <th className="px-3 py-2.5 text-right font-medium">
+                                Avail
+                              </th>
+                              <th className="px-4 py-2.5 text-right font-medium">
+                                Price
+                              </th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y">
+                            {filteredInventoryPool.map((inv) => {
+                              const avail = Math.max(
+                                0,
+                                inv.quantity - inv.reserved_quantity
+                              );
+                              const price =
+                                inv.listing_price ?? inv.estimated_market_value;
+                              const isLinked =
+                                linkedInventoryIds.has(inv.id) ||
+                                linkedSkus.has(inv.sku);
+                              const isSelected = selectedInvIds.has(inv.id);
+                              return (
+                                <tr
+                                  key={inv.id}
+                                  onClick={() => {
+                                    setSelectedInvIds((prev) => {
+                                      const next = new Set(prev);
+                                      if (next.has(inv.id)) next.delete(inv.id);
+                                      else next.add(inv.id);
+                                      return next;
+                                    });
+                                  }}
+                                  className={cn(
+                                    "cursor-pointer transition-colors hover:bg-muted/30",
+                                    isSelected && "bg-primary/5"
+                                  )}
+                                >
+                                  <td
+                                    className="px-4 py-2.5"
+                                    onClick={(e) => e.stopPropagation()}
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      className="h-3.5 w-3.5 rounded accent-primary"
+                                      checked={isSelected}
+                                      onChange={() => {
+                                        setSelectedInvIds((prev) => {
+                                          const next = new Set(prev);
+                                          if (next.has(inv.id))
+                                            next.delete(inv.id);
+                                          else next.add(inv.id);
+                                          return next;
+                                        });
+                                      }}
+                                    />
+                                  </td>
+                                  <td className="px-3 py-2.5">
+                                    <span className="font-medium text-foreground">
+                                      {inv.card_name}
+                                    </span>
+                                    {inv.set_name ? (
+                                      <span className="ml-1.5 text-muted-foreground">
+                                        {inv.set_name}
+                                        {inv.card_number
+                                          ? ` #${inv.card_number}`
+                                          : ""}
+                                      </span>
+                                    ) : null}
+                                  </td>
+                                  <td className="px-3 py-2.5 font-mono text-[11px] text-muted-foreground">
+                                    {inv.sku}
+                                  </td>
+                                  <td className="px-3 py-2.5">
+                                    {isLinked ? (
+                                      <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                                        Linked
+                                      </span>
+                                    ) : (
+                                      <span className="inline-flex items-center rounded-full border bg-muted/50 px-2 py-0.5 text-[10px] text-muted-foreground">
+                                        Not listed
+                                      </span>
+                                    )}
+                                  </td>
+                                  <td className="px-3 py-2.5 text-right tabular-nums">
+                                    {avail}
+                                  </td>
+                                  <td className="px-4 py-2.5 text-right font-medium tabular-nums">
+                                    {price !== null
+                                      ? `$${Number(price).toFixed(2)}`
+                                      : "—"}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </CardContent>
+                </Card>
+              )}
             </div>
           )}
 
           {/* TAB 3: INVENTORY LOCATIONS */}
           {tab === "locations" && (
-            <Card>
-              <CardHeader className="flex flex-row items-center justify-between gap-2 pb-2">
+            <Card className="shadow-xs">
+              <CardHeader className="flex flex-row items-center justify-between gap-2 border-b pb-3">
                 <div>
                   <CardTitle className="text-sm">
                     Shopify Inventory Locations
                   </CardTitle>
                   <CardDescription className="text-xs">
-                    Select which Shopify location receives DeckLedger stock
-                    updates.
+                    Select which Shopify fulfillment location receives
+                    DeckLedger stock updates.
                   </CardDescription>
                 </div>
                 <Button
@@ -828,9 +1156,9 @@ export function ShopifySettingsPanel({
                   Refresh Locations
                 </Button>
               </CardHeader>
-              <CardContent className="space-y-2.5">
+              <CardContent className="space-y-2.5 pt-4">
                 {locations.length === 0 ? (
-                  <p className="text-xs text-muted-foreground py-4">
+                  <p className="py-4 text-center text-xs text-muted-foreground">
                     No Shopify locations cached yet. Click Refresh Locations to
                     fetch them from your store.
                   </p>
@@ -847,21 +1175,34 @@ export function ShopifySettingsPanel({
                     return (
                       <div
                         key={loc.id}
-                        className="flex items-center justify-between gap-3 rounded-md border p-3 text-xs"
+                        className={cn(
+                          "flex items-center justify-between gap-3 rounded-lg border p-3.5 text-xs transition-colors",
+                          isDefault
+                            ? "border-primary/30 bg-primary/5"
+                            : "bg-card"
+                        )}
                       >
-                        <div>
-                          <div className="flex items-center gap-2">
-                            <span className="font-semibold">{loc.name}</span>
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-semibold text-foreground">
+                              {loc.name}
+                            </span>
                             {isDefault && (
-                              <Badge className="text-[10px]">Default</Badge>
+                              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                                <Check className="h-2.5 w-2.5" />
+                                Default
+                              </span>
                             )}
                             {loc.fulfillsOnlineOrders && (
-                              <Badge variant="secondary" className="text-[10px]">
+                              <Badge
+                                variant="secondary"
+                                className="text-[10px]"
+                              >
                                 Online Fulfillment
                               </Badge>
                             )}
                           </div>
-                          <p className="text-[11px] text-muted-foreground mt-0.5">
+                          <p className="mt-1 truncate text-[11px] text-muted-foreground">
                             {addr || loc.id}
                           </p>
                         </div>
@@ -873,7 +1214,7 @@ export function ShopifySettingsPanel({
                             saveShopifySettings({ defaultLocationId: loc.id })
                           }
                         >
-                          {isDefault ? "Selected" : "Set Default"}
+                          {isDefault ? "Selected" : "Set as Default"}
                         </Button>
                       </div>
                     );
@@ -886,103 +1227,168 @@ export function ShopifySettingsPanel({
           {/* TAB 4: SYNCHRONIZATION */}
           {tab === "sync" && (
             <div className="space-y-4">
-              <Card>
+              <div className="grid gap-3 md:grid-cols-3">
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() => runSyncAction("full")}
+                  className="flex flex-col items-start gap-2 rounded-xl border bg-card p-4 text-left shadow-2xs transition-all hover:border-primary/40 hover:shadow-xs disabled:opacity-60"
+                >
+                  <div className="flex w-full items-center justify-between">
+                    <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                      {busyAction === "full" ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <RefreshCw className="h-4 w-4" />
+                      )}
+                    </span>
+                    <Badge variant="secondary" className="text-[10px]">
+                      Recommended
+                    </Badge>
+                  </div>
+                  <div>
+                    <p className="text-sm font-semibold">Full Sync</p>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      Refresh store locations, push stock, and import orders.
+                    </p>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() => runSyncAction("inventory")}
+                  className="flex flex-col items-start gap-2 rounded-xl border bg-card p-4 text-left shadow-2xs transition-all hover:border-primary/40 hover:shadow-xs disabled:opacity-60"
+                >
+                  <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-sky-500/10 text-sky-600 dark:text-sky-400">
+                    {busyAction === "inventory" ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Package className="h-4 w-4" />
+                    )}
+                  </span>
+                  <div>
+                    <p className="text-sm font-semibold">Push Stock Levels</p>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      Sync DeckLedger available quantities to Shopify variants.
+                    </p>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() => runSyncAction("orders")}
+                  className="flex flex-col items-start gap-2 rounded-xl border bg-card p-4 text-left shadow-2xs transition-all hover:border-primary/40 hover:shadow-xs disabled:opacity-60"
+                >
+                  <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
+                    {busyAction === "orders" ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <ShoppingBag className="h-4 w-4" />
+                    )}
+                  </span>
+                  <div>
+                    <p className="text-sm font-semibold">Import Orders</p>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      Pull recent Shopify orders and deduct sold stock once.
+                    </p>
+                  </div>
+                </button>
+              </div>
+
+              <Card className="shadow-xs">
                 <CardHeader className="pb-2">
                   <CardTitle className="text-sm">
-                    Manual &amp; Webhook Synchronization
+                    Shopify Webhook Endpoint
                   </CardTitle>
                   <CardDescription className="text-xs">
-                    Push DeckLedger stock quantities to Shopify or import recent
-                    Shopify orders.
+                    HMAC-SHA256 verified receiver for{" "}
+                    <code className="font-mono">orders/create</code>,{" "}
+                    <code className="font-mono">orders/cancelled</code>,{" "}
+                    <code className="font-mono">orders/updated</code>, and{" "}
+                    <code className="font-mono">app/uninstalled</code>.
                   </CardDescription>
                 </CardHeader>
-                <CardContent className="space-y-3">
-                  <div className="flex flex-wrap gap-2">
-                    <Button
-                      size="sm"
-                      disabled={busyAction !== null}
-                      onClick={() => runSyncAction("full")}
-                    >
-                      {busyAction === "full" && (
-                        <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-                      )}
-                      Full Sync (Store + Stock + Orders)
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={busyAction !== null}
-                      onClick={() => runSyncAction("inventory")}
-                    >
-                      Push Inventory Quantities
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={busyAction !== null}
-                      onClick={() => runSyncAction("orders")}
-                    >
-                      Import Shopify Orders
-                    </Button>
-                  </div>
-
-                  <div className="rounded-md border bg-muted/30 p-3 text-xs space-y-1">
-                    <p className="font-medium">
-                      Shopify Webhook Endpoint (HMAC-SHA256 Verified)
-                    </p>
-                    <p className="font-mono text-[11px] text-muted-foreground break-all">
+                <CardContent>
+                  <div className="flex items-center gap-2 rounded-lg border bg-muted/30 px-3 py-2">
+                    <code className="min-w-0 flex-1 truncate font-mono text-[11px] text-foreground">
                       {webhookUrl}
-                    </p>
-                    <p className="text-[11px] text-muted-foreground">
-                      Supported topics: <code>orders/create</code>,{" "}
-                      <code>orders/cancelled</code>, <code>orders/updated</code>,{" "}
-                      <code>app/uninstalled</code>.
-                    </p>
+                    </code>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => {
+                        void navigator.clipboard.writeText(webhookUrl);
+                        setCopiedWebhook(true);
+                        setTimeout(() => setCopiedWebhook(false), 2000);
+                      }}
+                    >
+                      {copiedWebhook ? (
+                        <>
+                          <Check className="mr-1 h-3 w-3 text-emerald-600" />
+                          Copied
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="mr-1 h-3 w-3" />
+                          Copy
+                        </>
+                      )}
+                    </Button>
                   </div>
                 </CardContent>
               </Card>
 
-              <Card>
-                <CardHeader className="pb-2">
+              <Card className="shadow-xs">
+                <CardHeader className="border-b pb-3">
                   <CardTitle className="text-sm">Recent Sync Jobs</CardTitle>
                 </CardHeader>
-                <CardContent>
+                <CardContent className="p-0">
                   {jobs.length === 0 ? (
-                    <p className="text-xs text-muted-foreground py-3">
+                    <p className="py-6 text-center text-xs text-muted-foreground">
                       No sync jobs recorded yet.
                     </p>
                   ) : (
-                    <div className="space-y-2">
+                    <div className="divide-y">
                       {jobs.map((j) => (
                         <div
                           key={j.id}
-                          className="flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs"
+                          className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs"
                         >
-                          <div>
-                            <span className="font-medium capitalize">
-                              {j.job_type}
+                          <div className="min-w-0">
+                            <span className="font-medium capitalize text-foreground">
+                              {j.job_type.replace(/_/g, " ")}
                             </span>
                             {j.error_message && (
-                              <p className="text-[11px] text-destructive">
+                              <p className="mt-0.5 truncate text-[11px] text-destructive">
                                 {j.error_message}
                               </p>
                             )}
                           </div>
-                          <div className="flex items-center gap-2 shrink-0">
-                            <Badge
-                              variant={
+                          <div className="flex shrink-0 items-center gap-2.5">
+                            <span
+                              className={cn(
+                                "inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium capitalize leading-none",
                                 j.status === "completed"
-                                  ? "default"
+                                  ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
                                   : j.status === "failed"
-                                    ? "destructive"
-                                    : "secondary"
-                              }
-                              className="text-[10px]"
+                                    ? "border-destructive/30 bg-destructive/10 text-destructive"
+                                    : "border-border bg-muted/60 text-muted-foreground"
+                              )}
                             >
                               {j.status}
-                            </Badge>
-                            <span className="text-[11px] text-muted-foreground">
-                              {formatDate(j.completed_at || j.created_at)}
+                            </span>
+                            <span
+                              className="text-[11px] text-muted-foreground whitespace-nowrap"
+                              title={formatFullDateTime(
+                                j.completed_at || j.created_at
+                              )}
+                            >
+                              {formatRelativeSync(
+                                j.completed_at || j.created_at
+                              )}
                             </span>
                           </div>
                         </div>
@@ -997,40 +1403,54 @@ export function ShopifySettingsPanel({
           {/* TAB 5: SETTINGS */}
           {tab === "settings" && (
             <div className="space-y-4">
-              <Card>
-                <CardHeader className="pb-2">
+              <Card className="shadow-xs">
+                <CardHeader className="border-b pb-3">
                   <CardTitle className="text-sm">
-                    Shopify Publishing &amp; Sync Preferences
+                    Publishing &amp; Sync Preferences
                   </CardTitle>
+                  <CardDescription className="text-xs">
+                    Control default product visibility and automated stock
+                    updates for this store.
+                  </CardDescription>
                 </CardHeader>
-                <CardContent className="space-y-4 text-xs">
-                  <div className="flex items-center justify-between gap-4 rounded-md border p-3">
-                    <div>
-                      <p className="font-medium">Default Product Status</p>
+                <CardContent className="space-y-3 pt-4 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border p-3.5">
+                    <div className="space-y-0.5">
+                      <p className="font-medium text-foreground">
+                        Default Product Status
+                      </p>
                       <p className="text-[11px] text-muted-foreground">
                         Choose whether newly published DeckLedger cards start as
                         Active or Draft on Shopify.
                       </p>
                     </div>
-                    <select
+                    <Select
                       value={defaultProductStatus}
                       disabled={busyAction !== null}
-                      onChange={(e) =>
+                      onValueChange={(v) =>
                         saveShopifySettings({
                           defaultProductStatus:
-                            e.target.value === "DRAFT" ? "DRAFT" : "ACTIVE",
+                            v === "DRAFT" ? "DRAFT" : "ACTIVE",
                         })
                       }
-                      className="h-8 rounded-md border bg-background px-2 text-xs"
                     >
-                      <option value="ACTIVE">Active (Live)</option>
-                      <option value="DRAFT">Draft</option>
-                    </select>
+                      <SelectTrigger className="h-8 w-36 text-xs">
+                        <SelectValue>
+                          {defaultProductStatus === "DRAFT"
+                            ? "Draft"
+                            : "Active (Live)"}
+                        </SelectValue>
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="ACTIVE">Active (Live)</SelectItem>
+                        <SelectItem value="DRAFT">Draft</SelectItem>
+                      </SelectContent>
+                    </Select>
                   </div>
 
-                  <div className="flex items-center justify-between gap-4 rounded-md border p-3">
-                    <div>
-                      <p className="font-medium">
+                  <div className="flex items-center justify-between gap-4 rounded-lg border p-3.5">
+                    <div className="space-y-0.5">
+                      <p className="font-medium text-foreground">
                         Centralized Stock Synchronization
                       </p>
                       <p className="text-[11px] text-muted-foreground">
@@ -1038,49 +1458,191 @@ export function ShopifySettingsPanel({
                         available stock during sync jobs.
                       </p>
                     </div>
-                    <input
-                      type="checkbox"
+                    <Switch
+                      aria-label="Centralized Stock Synchronization"
                       checked={autoSyncInventory}
                       disabled={busyAction !== null}
-                      onChange={(e) =>
-                        saveShopifySettings({
-                          autoSyncInventory: e.target.checked,
-                        })
+                      onCheckedChange={(checked) =>
+                        saveShopifySettings({ autoSyncInventory: checked })
                       }
-                      className="h-4 w-4"
                     />
                   </div>
                 </CardContent>
               </Card>
 
-              <Card>
-                <CardHeader className="pb-2">
+              <Card className="shadow-xs">
+                <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3 border-b pb-3">
+                  <div>
+                    <CardTitle className="text-sm">
+                      Sales Channels &amp; Catalog Publishing
+                    </CardTitle>
+                    <CardDescription className="text-xs">
+                      Choose which Shopify sales channels and market catalogs
+                      receive Active products automatically when published from
+                      DeckLedger.
+                    </CardDescription>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={busyAction !== null}
+                      onClick={() => runSyncAction("health")}
+                    >
+                      {busyAction === "health" ? (
+                        <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                      ) : (
+                        <RefreshCw className="mr-1 h-3 w-3" />
+                      )}
+                      Refresh Channels
+                    </Button>
+                    {listings.length > 0 && !publicationsScopeMissing && (
+                      <Button
+                        type="button"
+                        size="xs"
+                        disabled={
+                          busyAction !== null ||
+                          selectedPublicationIds.length === 0
+                        }
+                        onClick={() => runSyncAction("publish_catalogs")}
+                      >
+                        {busyAction === "publish_catalogs" ? (
+                          <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                        ) : (
+                          <Upload className="mr-1 h-3 w-3" />
+                        )}
+                        Publish All Linked ({listings.length})
+                      </Button>
+                    )}
+                  </div>
+                </CardHeader>
+                <CardContent className="space-y-2.5 pt-4 text-xs">
+                  {publicationsScopeMissing ? (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs">
+                      <div className="space-y-0.5">
+                        <p className="font-medium text-foreground">
+                          Reconnect Shopify to enable catalog publishing
+                        </p>
+                        <p className="text-[11px] text-muted-foreground">
+                          Grant <code className="font-mono">read_publications</code>{" "}
+                          and <code className="font-mono">write_publications</code>{" "}
+                          permissions so DeckLedger can publish products directly
+                          to Online Store, Shop, and market catalogs.
+                        </p>
+                      </div>
+                      {shopifyOAuthReady && shopDomain && (
+                        <Button
+                          size="xs"
+                          nativeButton={false}
+                          render={
+                            <a
+                              href={`/api/marketplaces/shopify/oauth/start?shop=${encodeURIComponent(shopDomain)}&connectionId=${liveConn.id}`}
+                            />
+                          }
+                        >
+                          <ExternalLink className="mr-1 h-3 w-3" />
+                          Reconnect OAuth
+                        </Button>
+                      )}
+                    </div>
+                  ) : publications.length === 0 ? (
+                    <p className="py-3 text-center text-xs text-muted-foreground">
+                      No Shopify sales channels cached yet. Click Refresh
+                      Channels to load Online Store, Shop, and market catalogs.
+                    </p>
+                  ) : (
+                    publications.map((pub) => {
+                      const enabled = selectedPublicationIds.includes(pub.id);
+                      return (
+                        <div
+                          key={pub.id}
+                          className={cn(
+                            "flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 transition-colors",
+                            enabled
+                              ? "border-primary/25 bg-primary/5"
+                              : "bg-card"
+                          )}
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <span className="truncate font-medium text-foreground">
+                                {pub.name}
+                              </span>
+                              {pub.autoPublish && (
+                                <Badge
+                                  variant="secondary"
+                                  className="text-[10px]"
+                                >
+                                  Auto-publish
+                                </Badge>
+                              )}
+                            </div>
+                            <p className="truncate font-mono text-[10px] text-muted-foreground">
+                              {pub.id}
+                            </p>
+                          </div>
+                          <Switch
+                            aria-label={`Publish to ${pub.name}`}
+                            checked={enabled}
+                            disabled={busyAction !== null}
+                            onCheckedChange={(checked) => {
+                              const next = checked
+                                ? Array.from(
+                                    new Set([
+                                      ...selectedPublicationIds,
+                                      pub.id,
+                                    ])
+                                  )
+                                : selectedPublicationIds.filter(
+                                    (id) => id !== pub.id
+                                  );
+                              void saveShopifySettings({
+                                selectedPublicationIds: next,
+                              });
+                            }}
+                          />
+                        </div>
+                      );
+                    })
+                  )}
+                </CardContent>
+              </Card>
+
+              <Card className="shadow-xs">
+                <CardHeader className="border-b pb-3">
                   <CardTitle className="text-sm">
-                    Marketplace Product Listing Template
+                    Product Listing Template
                   </CardTitle>
                   <CardDescription className="text-xs">
-                    Choose a marketplace-tailored template for titles,
-                    structured HTML card specs, SEO metadata, Cost per item, and
-                    automated collection tags.
+                    Customize titles, structured HTML card specs, SEO metadata,
+                    and automated collection tags.
                   </CardDescription>
                 </CardHeader>
-                <CardContent className="space-y-4 text-xs">
-                  <div className="grid gap-3 md:grid-cols-2">
+                <CardContent className="space-y-4 pt-4 text-xs">
+                  <div className="grid gap-4 md:grid-cols-2">
                     <div className="space-y-1.5">
-                      <label className="font-medium">Template Preset</label>
-                      <select
+                      <Label className="text-xs">Template Preset</Label>
+                      <Select
                         value={templateId}
-                        onChange={(e) =>
-                          setTemplateId(e.target.value as ListingTemplateId)
+                        onValueChange={(v) =>
+                          v && setTemplateId(v as ListingTemplateId)
                         }
-                        className="h-9 w-full rounded-md border bg-background px-2.5 text-xs"
                       >
-                        {LISTING_TEMPLATES.map((t) => (
-                          <option key={t.id} value={t.id}>
-                            {t.name}
-                          </option>
-                        ))}
-                      </select>
+                        <SelectTrigger className="h-9 w-full text-xs">
+                          <SelectValue>
+                            {LISTING_TEMPLATES.find((t) => t.id === templateId)
+                              ?.name ?? templateId}
+                          </SelectValue>
+                        </SelectTrigger>
+                        <SelectContent>
+                          {LISTING_TEMPLATES.map((t) => (
+                            <SelectItem key={t.id} value={t.id}>
+                              {t.name}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
                       <p className="text-[11px] text-muted-foreground">
                         {
                           LISTING_TEMPLATES.find((t) => t.id === templateId)
@@ -1090,29 +1652,30 @@ export function ShopifySettingsPanel({
                     </div>
 
                     <div className="space-y-1.5">
-                      <label className="font-medium">
+                      <Label className="text-xs">
                         Custom Title Pattern (optional)
-                      </label>
+                      </Label>
                       <Input
                         value={customTitlePattern}
                         onChange={(e) => setCustomTitlePattern(e.target.value)}
                         placeholder="{cardName} {cardNumber} - {setName} ({finishShort}) - {condition}"
-                        className="h-9 text-xs font-mono"
+                        className="h-9 font-mono text-xs"
                       />
                       <p className="text-[10px] text-muted-foreground">
                         Tokens: <code>{"{cardName}"}</code>,{" "}
                         <code>{"{cardNumber}"}</code>,{" "}
                         <code>{"{setName}"}</code>, <code>{"{rarity}"}</code>,{" "}
                         <code>{"{finishShort}"}</code>,{" "}
-                        <code>{"{condition}"}</code>, <code>{"{gameShort}"}</code>
+                        <code>{"{condition}"}</code>,{" "}
+                        <code>{"{gameShort}"}</code>
                       </p>
                     </div>
                   </div>
 
                   <div className="space-y-1.5">
-                    <label className="font-medium">
+                    <Label className="text-xs">
                       Packaging &amp; Shipping Note (optional override)
-                    </label>
+                    </Label>
                     <Input
                       value={shippingNote}
                       onChange={(e) => setShippingNote(e.target.value)}
@@ -1121,9 +1684,9 @@ export function ShopifySettingsPanel({
                     />
                   </div>
 
-                  <div className="flex items-center justify-between gap-4 rounded-md border p-3">
-                    <div>
-                      <p className="font-medium">
+                  <div className="flex items-center justify-between gap-4 rounded-lg border p-3.5">
+                    <div className="space-y-0.5">
+                      <p className="font-medium text-foreground">
                         Structured Collection Tags (<code>set:</code>,{" "}
                         <code>rarity:</code>, <code>condition:</code>)
                       </p>
@@ -1132,11 +1695,10 @@ export function ShopifySettingsPanel({
                         storefront filtering.
                       </p>
                     </div>
-                    <input
-                      type="checkbox"
+                    <Switch
+                      aria-label="Structured Collection Tags"
                       checked={useStructuredTags}
-                      onChange={(e) => setUseStructuredTags(e.target.checked)}
-                      className="h-4 w-4"
+                      onCheckedChange={setUseStructuredTags}
                     />
                   </div>
 
@@ -1190,6 +1752,58 @@ export function ShopifySettingsPanel({
           )}
         </>
       )}
+      <Dialog
+        open={confirmDisconnectOpen}
+        onOpenChange={setConfirmDisconnectOpen}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="text-base">
+              Disconnect Shopify Store?
+            </DialogTitle>
+            <DialogDescription className="text-xs">
+              This removes stored encrypted OAuth tokens for{" "}
+              <span className="font-medium text-foreground">{shopName}</span>.
+              Your settings stay saved so you can reconnect later, and your
+              inventory, orders, and Shopify products will not be deleted.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={busyAction === "disconnect"}
+              onClick={() => setConfirmDisconnectOpen(false)}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="destructive"
+              disabled={busyAction === "disconnect"}
+              onClick={handleDisconnect}
+            >
+              {busyAction === "disconnect" && (
+                <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+              )}
+              Disconnect Store
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <RemoveConnectionDialog
+        connection={liveConn}
+        providerName="Shopify"
+        open={confirmRemoveOpen}
+        busy={busyAction === "remove"}
+        onOpenChange={(open) => {
+          if (!open && busyAction !== "remove") setConfirmRemoveOpen(false);
+        }}
+        onConfirm={handleRemoveConnection}
+      />
     </div>
   );
 }

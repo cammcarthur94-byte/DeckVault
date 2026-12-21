@@ -26,6 +26,9 @@ const publishSchema = z.object({
   merchantLocationKey: z.string().trim().max(80).nullable().optional(),
   inventoryItemIds: z.array(z.string().uuid()).min(1).max(100),
   previewOnly: z.boolean().default(true),
+  mode: z
+    .enum(["publish", "stage_offer", "seller_hub_draft"])
+    .default("publish"),
 });
 
 export async function POST(request: Request) {
@@ -134,7 +137,9 @@ export async function POST(request: Request) {
       estimated_market_value: row.estimated_market_value,
       currency: row.currency,
       image_url:
-        (row.catalog as { image_url?: string | null } | null)?.image_url ?? null,
+        row.image_url ??
+        (row.catalog as { image_url?: string | null } | null)?.image_url ??
+        null,
     })
   );
 
@@ -146,6 +151,7 @@ export async function POST(request: Request) {
     cachedPolicies: (cachedPolicies ?? []) as EbayBusinessPolicyRecord[],
     items: itemsForPublish,
     overrideMerchantLocationKey: parsed.data.merchantLocationKey ?? null,
+    mode: parsed.data.mode,
   });
 
   const validCount = validations.filter((v) => v.valid).length;
@@ -154,6 +160,7 @@ export async function POST(request: Request) {
   if (parsed.data.previewOnly) {
     return NextResponse.json({
       previewOnly: true,
+      mode: parsed.data.mode,
       marketplaceId: resolvedMp,
       validCount,
       invalidCount,
@@ -227,6 +234,7 @@ export async function POST(request: Request) {
     profileId: parsed.data.profileId ?? null,
     validations: validationsForPublish,
     imageUrlByItemId,
+    mode: parsed.data.mode,
   });
 
   return NextResponse.json({

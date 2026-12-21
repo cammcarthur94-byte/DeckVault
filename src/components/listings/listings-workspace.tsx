@@ -1,21 +1,31 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   CheckCircle2,
   Download,
   Gauge,
+  ImageOff,
   Loader2,
+  Pencil,
   Plus,
+  RotateCcw,
   Save,
+  Search,
   Send,
   Settings2,
   StopCircle,
   Trash2,
+  X,
+  ZoomIn,
 } from "lucide-react";
 import { ListingLimitsFields } from "@/components/marketplaces/listing-limits-fields";
+import { MarketplaceIcon } from "@/components/marketplaces/marketplace-icon";
 import {
   EMPTY_LISTING_LIMITS,
   formatListingLimitsSummary,
@@ -24,16 +34,16 @@ import {
   type ListingLimits,
 } from "@/lib/marketplaces/listing-limits";
 import { Badge } from "@/components/ui/badge";
-import {
-  exportListingsForProvider,
-} from "@/lib/marketplaces/adapters";
+import { exportListingsForProvider } from "@/lib/marketplaces/adapters";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { PageHeader } from "@/components/shared/page-header";
 import { TableEmptyRow } from "@/components/shared/table-empty-row";
-import { EbayPublishDialog } from "@/components/marketplaces/ebay-publish-dialog";
 import {
-  generateEbayListingDescription,
-} from "@/lib/marketplaces/ebay";
+  CardImageLightbox,
+  type CardLightboxImage,
+} from "@/components/shared/card-image-lightbox";
+import { EbayPublishDialog } from "@/components/marketplaces/ebay-publish-dialog";
+import { generateEbayListingDescription } from "@/lib/marketplaces/ebay";
 import type { MarketplaceProvider } from "@/lib/marketplaces/types";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -58,13 +68,20 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { cn } from "@/lib/utils";
 
 interface ConnectionOption {
   id: string;
   provider: string;
   region: string;
   status: string;
+  account_identifier?: string | null;
+  shop_domain?: string | null;
+}
+
+interface CatalogImageRef {
+  image_url: string | null;
 }
 
 interface InventoryOption {
@@ -79,28 +96,39 @@ interface InventoryOption {
   reserved_quantity: number;
   listing_price: number | null;
   estimated_market_value: number | null;
+  image_url?: string | null;
+  card_catalog?: CatalogImageRef | CatalogImageRef[] | null;
+}
+
+interface ListingInventoryItem {
+  id: string;
+  card_name: string;
+  game_slug: string;
+  set_name: string | null;
+  card_number: string | null;
+  condition: string;
+  image_url?: string | null;
+  card_catalog?: CatalogImageRef | CatalogImageRef[] | null;
 }
 
 interface ListingRow {
   id: string;
+  connection_id?: string | null;
   sku: string;
   title: string;
   listing_price: number;
   currency: string;
   quantity: number;
   status: string;
+  external_offer_id?: string | null;
   external_listing_id: string | null;
+  applied_policies?: Record<string, unknown> | null;
   last_synced_at: string | null;
   last_error: string | null;
-  connection: ConnectionOption | null;
-  inventory_item: {
-    id: string;
-    card_name: string;
-    game_slug: string;
-    set_name: string | null;
-    card_number: string | null;
-    condition: string;
-  } | null;
+  created_at?: string | null;
+  metadata?: Record<string, unknown> | null;
+  connection: ConnectionOption | ConnectionOption[] | null;
+  inventory_item: ListingInventoryItem | ListingInventoryItem[] | null;
 }
 
 interface ListingsWorkspaceProps {
@@ -108,6 +136,171 @@ interface ListingsWorkspaceProps {
   connections: ConnectionOption[];
   inventoryItems: InventoryOption[];
   businessName: string;
+}
+
+type SortField =
+  | "newest"
+  | "marketplace"
+  | "title"
+  | "sku"
+  | "price"
+  | "quantity"
+  | "status";
+
+type SortDirection = "asc" | "desc";
+
+const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
+  ebay: "eBay",
+  shopify: "Shopify",
+  tcgplayer: "TCGplayer",
+  whatnot: "Whatnot",
+  mana_pool: "Mana Pool",
+  misprint: "Misprint",
+  square: "Square",
+  wix: "Wix",
+  woocommerce: "WooCommerce",
+};
+
+const VALID_PROVIDERS = new Set<string>(Object.keys(PROVIDER_DISPLAY_NAMES));
+
+function asProvider(value: string | undefined | null): MarketplaceProvider {
+  if (value && VALID_PROVIDERS.has(value)) {
+    return value as MarketplaceProvider;
+  }
+  return "square";
+}
+
+function getProviderDisplayName(provider: string | undefined | null): string {
+  if (!provider) return "Unknown";
+  return PROVIDER_DISPLAY_NAMES[provider] ?? provider.replace(/_/g, " ");
+}
+
+function unwrapSingle<T>(val: T | T[] | null | undefined): T | null {
+  if (!val) return null;
+  return Array.isArray(val) ? val[0] ?? null : val;
+}
+
+function resolveCatalogImage(
+  catalog: CatalogImageRef | CatalogImageRef[] | null | undefined
+): string | null {
+  const single = unwrapSingle(catalog);
+  return single?.image_url ?? null;
+}
+
+function resolveListingImages(listing: ListingRow): {
+  primaryUrl: string | null;
+  lightboxImages: CardLightboxImage[];
+} {
+  const inv = unwrapSingle(listing.inventory_item);
+  const scannedImg = inv?.image_url ?? null;
+  const catalogImg = resolveCatalogImage(inv?.card_catalog);
+  const meta = listing.metadata;
+  let metaImg: string | null = null;
+  if (meta && typeof meta === "object") {
+    if (typeof meta.imageUrl === "string" && meta.imageUrl) {
+      metaImg = meta.imageUrl;
+    } else if (typeof meta.image_url === "string" && meta.image_url) {
+      metaImg = meta.image_url;
+    }
+  }
+
+  const primaryUrl = scannedImg || catalogImg || metaImg || null;
+  const lightboxImages: CardLightboxImage[] = [];
+  if (scannedImg) {
+    lightboxImages.push({
+      src: scannedImg,
+      label: catalogImg && catalogImg !== scannedImg ? "Scanned Front" : "Card Image",
+      alt: listing.title,
+    });
+  }
+  if (catalogImg && catalogImg !== scannedImg) {
+    lightboxImages.push({
+      src: catalogImg,
+      label: scannedImg ? "Catalog Reference" : "Card Image",
+      alt: listing.title,
+    });
+  }
+  if (!scannedImg && !catalogImg && metaImg) {
+    lightboxImages.push({
+      src: metaImg,
+      label: "Card Image",
+      alt: listing.title,
+    });
+  }
+
+  return { primaryUrl, lightboxImages };
+}
+
+function ListingCardThumbnail({
+  listing,
+  subtitle,
+}: {
+  listing: ListingRow;
+  subtitle?: string;
+}) {
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+  const { primaryUrl, lightboxImages } = resolveListingImages(listing);
+
+  if (!primaryUrl) {
+    return (
+      <div
+        className="flex h-12 w-9 shrink-0 items-center justify-center rounded-md border border-dashed bg-muted/40 text-muted-foreground/50"
+        title="No card image available"
+      >
+        <ImageOff className="h-3.5 w-3.5" />
+      </div>
+    );
+  }
+
+  return (
+    <>
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          setLightboxOpen(true);
+        }}
+        className="group/thumb relative h-12 w-9 shrink-0 cursor-zoom-in overflow-hidden rounded-md border bg-muted shadow-2xs transition-transform hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        aria-label={`Enlarge card image for ${listing.title}`}
+        title="Click to enlarge card image"
+      >
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img
+          src={primaryUrl}
+          alt={listing.title}
+          loading="lazy"
+          className="h-full w-full object-cover"
+        />
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/0 text-white opacity-0 transition-all group-hover/thumb:bg-black/45 group-hover/thumb:opacity-100 group-focus-visible/thumb:bg-black/45 group-focus-visible/thumb:opacity-100"
+        >
+          <ZoomIn className="h-3.5 w-3.5 drop-shadow" />
+        </span>
+      </button>
+
+      {lightboxOpen && lightboxImages.length > 0 && (
+        <CardImageLightbox
+          open={lightboxOpen}
+          onOpenChange={setLightboxOpen}
+          images={lightboxImages}
+          title={listing.title}
+          subtitle={subtitle}
+        />
+      )}
+    </>
+  );
+}
+
+function resolveInventoryImageUrl(inv: InventoryOption): string | null {
+  return inv.image_url || resolveCatalogImage(inv.card_catalog) || null;
+}
+
+function formatConditionLabel(condition: string | undefined | null): string {
+  if (!condition) return "";
+  return condition
+    .replace(/_/g, " ")
+    .replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
 export function ListingsWorkspace({
@@ -118,9 +311,15 @@ export function ListingsWorkspace({
 }: ListingsWorkspaceProps) {
   const [listings, setListings] = useState<ListingRow[]>(initialListings);
   const [statusFilter, setStatusFilter] = useState("all");
-  const [exportProvider, setExportProvider] =
-    useState<MarketplaceProvider>("ebay");
+  const [marketplaceFilter, setMarketplaceFilter] = useState<string>("all");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [sortField, setSortField] = useState<SortField>("newest");
+  const [sortDirection, setSortDirection] = useState<SortDirection>("desc");
+  const [exportProvider, setExportProvider] = useState<
+    MarketplaceProvider | "ebay_drafts"
+  >("ebay_drafts");
   const [composeOpen, setComposeOpen] = useState(false);
+  const [composeSearch, setComposeSearch] = useState("");
   const [ebayPublishOpen, setEbayPublishOpen] = useState(false);
   const [selectedConnectionId, setSelectedConnectionId] = useState(
     connections[0]?.id ?? ""
@@ -128,6 +327,7 @@ export function ListingsWorkspace({
   const [selectedInvIds, setSelectedInvIds] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [limitError, setLimitError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [limitStatuses, setLimitStatuses] = useState<ListingLimitStatus[]>([]);
   const [limitsOpen, setLimitsOpen] = useState(false);
@@ -179,7 +379,9 @@ export function ListingsWorkspace({
     const drafts: Record<string, ListingLimits> = {};
     for (const conn of connections) {
       const found = statuses.find((s) => s.connectionId === conn.id);
-      drafts[conn.id] = found ? { ...found.limits } : { ...EMPTY_LISTING_LIMITS };
+      drafts[conn.id] = found
+        ? { ...found.limits }
+        : { ...EMPTY_LISTING_LIMITS };
     }
     setLimitDrafts(drafts);
     setLimitsOpen(true);
@@ -210,7 +412,8 @@ export function ListingsWorkspace({
         }
       }
       setLimitsOpen(false);
-      setInfo("Listing limits saved.");
+      setLimitError(null);
+      setInfo("Listing limits updated.");
       await refreshLimitStatuses();
     } catch {
       setError("Network error while saving listing limits.");
@@ -222,8 +425,24 @@ export function ListingsWorkspace({
   async function handleComposeDrafts(e: React.FormEvent) {
     e.preventDefault();
     if (!selectedConnectionId || selectedInvIds.size === 0) return;
+
+    if (
+      selectedLimitStatus &&
+      selectedLimitStatus.effectiveRemaining !== null &&
+      selectedInvIds.size > selectedLimitStatus.effectiveRemaining
+    ) {
+      const label = getProviderDisplayName(selectedConnection?.provider);
+      const msg =
+        selectedLimitStatus.effectiveRemaining <= 0
+          ? `${getListingLimitBlockMessage(selectedLimitStatus, label)} Modify your listing limits to continue.`
+          : `You selected ${selectedInvIds.size} listings for ${label}, but only ${selectedLimitStatus.effectiveRemaining} remain in your current limit period. Reduce your selection or modify your listing limits.`;
+      setLimitError(msg);
+      return;
+    }
+
     setBusy(true);
     setError(null);
+    setLimitError(null);
     setInfo(null);
     try {
       const res = await fetch("/api/listings", {
@@ -236,7 +455,14 @@ export function ListingsWorkspace({
       });
       const json = await res.json();
       if (!res.ok) {
-        setError(json.error || "Could not create draft listings.");
+        if (res.status === 429 || json.limitExceeded) {
+          setLimitError(
+            json.error ||
+              "Listing limit reached. Modify your listing limits to continue."
+          );
+        } else {
+          setError(json.error || "Could not create draft listings.");
+        }
         return;
       }
       setComposeOpen(false);
@@ -244,34 +470,60 @@ export function ListingsWorkspace({
       setInfo(
         `Created ${json.createdCount} draft listing(s)${json.skipped?.length ? ` (${json.skipped.length} skipped)` : ""}.`
       );
-      await refreshListings();
+      await Promise.all([refreshListings(), refreshLimitStatuses()]);
     } finally {
       setBusy(false);
     }
   }
 
   async function handleListingAction(
-    listingId: string,
+    listing: ListingRow,
     action: "publish" | "end"
   ) {
-    setBusy(true);
     setError(null);
+    setLimitError(null);
     setInfo(null);
+
+    if (action === "publish") {
+      const conn = unwrapSingle(listing.connection);
+      const status = conn
+        ? limitStatuses.find((s) => s.connectionId === conn.id)
+        : undefined;
+      if (
+        status &&
+        status.effectiveRemaining !== null &&
+        status.effectiveRemaining <= 0
+      ) {
+        setLimitError(
+          `${getListingLimitBlockMessage(status, getProviderDisplayName(conn?.provider))} Modify your listing limits to publish more listings.`
+        );
+        return;
+      }
+    }
+
+    setBusy(true);
     try {
-      const res = await fetch(`/api/listings/${listingId}`, {
+      const res = await fetch(`/api/listings/${listing.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action }),
       });
       const json = await res.json();
       if (!res.ok) {
-        setError(json.error || `Failed to ${action} listing.`);
+        if (res.status === 429 || json.limitExceeded) {
+          setLimitError(
+            json.error ||
+              "Listing limit reached. Modify your listing limits to continue."
+          );
+        } else {
+          setError(json.error || `Failed to ${action} listing.`);
+        }
         return;
       }
       setInfo(
         action === "publish" ? "Listing published." : "Listing ended."
       );
-      await refreshListings();
+      await Promise.all([refreshListings(), refreshLimitStatuses()]);
     } finally {
       setBusy(false);
     }
@@ -311,23 +563,33 @@ export function ListingsWorkspace({
 
   async function handleExportCsv() {
     setError(null);
+    setLimitError(null);
     setInfo(null);
-    const providerLabel =
-      exportProviderItems[exportProvider]?.replace(" CSV", "") ||
-      exportProvider.toUpperCase();
+    const isEbayDrafts = exportProvider === "ebay_drafts";
+    const resolvedProvider: MarketplaceProvider = isEbayDrafts
+      ? "ebay"
+      : exportProvider;
+    const providerLabel = isEbayDrafts
+      ? "eBay Seller Hub Drafts"
+      : getProviderDisplayName(resolvedProvider);
     const status =
-      limitStatuses.find((s) => s.provider === exportProvider) ?? null;
-    let rows = visibleListings;
-    let trimmedFrom: number | null = null;
+      limitStatuses.find((s) => s.provider === resolvedProvider) ?? null;
+    const ebayConnRegion =
+      connections.find((c) => c.provider === "ebay")?.region ?? null;
+    const rows = visibleListings;
 
     if (status && status.effectiveRemaining !== null) {
       if (status.effectiveRemaining <= 0) {
-        setError(getListingLimitBlockMessage(status, providerLabel));
+        setLimitError(
+          `${getListingLimitBlockMessage(status, providerLabel)} Modify your listing limits to export more listings.`
+        );
         return;
       }
       if (rows.length > status.effectiveRemaining) {
-        trimmedFrom = rows.length;
-        rows = rows.slice(0, status.effectiveRemaining);
+        setLimitError(
+          `Cannot export ${rows.length} listings to ${providerLabel}: only ${status.effectiveRemaining} listing${status.effectiveRemaining === 1 ? "" : "s"} remaining in your current limit period. Filter fewer listings or modify your listing limits.`
+        );
+        return;
       }
     }
 
@@ -342,42 +604,57 @@ export function ListingsWorkspace({
       });
       if (!recordRes.ok) {
         const json = await recordRes.json().catch(() => ({}));
-        setError(json.error || `Could not record ${providerLabel} export.`);
+        if (recordRes.status === 429) {
+          setLimitError(
+            `${json.error || `Listing limit reached for ${providerLabel}.`} Modify your listing limits to continue.`
+          );
+        } else {
+          setError(json.error || `Could not record ${providerLabel} export.`);
+        }
         return;
       }
     }
 
     const { csv, filename } = exportListingsForProvider(
-      exportProvider,
-      rows.map((l) => ({
-        sku: l.sku,
-        title: l.title,
-        card_name: l.inventory_item?.card_name ?? l.title,
-        game_slug: l.inventory_item?.game_slug ?? "pokemon",
-        set_name: l.inventory_item?.set_name ?? null,
-        card_number: l.inventory_item?.card_number ?? null,
-        rarity: null,
-        finish: null,
-        condition: l.inventory_item?.condition ?? "near_mint",
-        language: "en",
-        quantity: l.quantity,
-        listing_price: Number(l.listing_price),
-        estimated_market_value: null,
-        currency: l.currency,
-        description: l.inventory_item
-          ? generateEbayListingDescription({
-              sku: l.sku,
-              cardName: l.inventory_item.card_name,
-              gameSlug: l.inventory_item.game_slug,
-              setName: l.inventory_item.set_name,
-              cardNumber: l.inventory_item.card_number,
-              condition: l.inventory_item.condition,
-              quantity: l.quantity,
-              listingPrice: Number(l.listing_price),
-              currency: l.currency,
-            })
-          : l.title,
-      }))
+      resolvedProvider,
+      rows.map((l) => {
+        const inv = unwrapSingle(l.inventory_item);
+        const { primaryUrl } = resolveListingImages(l);
+        return {
+          sku: l.sku,
+          title: l.title,
+          card_name: inv?.card_name ?? l.title,
+          game_slug: inv?.game_slug ?? "pokemon",
+          set_name: inv?.set_name ?? null,
+          card_number: inv?.card_number ?? null,
+          rarity: null,
+          finish: null,
+          condition: inv?.condition ?? "near_mint",
+          language: "en",
+          quantity: l.quantity,
+          listing_price: Number(l.listing_price),
+          estimated_market_value: null,
+          currency: l.currency,
+          image_url: primaryUrl,
+          description: inv
+            ? generateEbayListingDescription({
+                sku: l.sku,
+                cardName: inv.card_name,
+                gameSlug: inv.game_slug,
+                setName: inv.set_name,
+                cardNumber: inv.card_number,
+                condition: inv.condition,
+                quantity: l.quantity,
+                listingPrice: Number(l.listing_price),
+                currency: l.currency,
+              })
+            : l.title,
+        };
+      }),
+      {
+        ebayAction: isEbayDrafts ? "Draft" : "Add",
+        ebayRegion: ebayConnRegion,
+      }
     );
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
@@ -389,18 +666,143 @@ export function ListingsWorkspace({
     if (status) {
       await refreshLimitStatuses();
       setInfo(
-        trimmedFrom !== null
-          ? `Exported ${rows.length} of ${trimmedFrom} listings to ${providerLabel} CSV. Your listing limit held back ${trimmedFrom - rows.length} listing${trimmedFrom - rows.length === 1 ? "" : "s"}.`
+        isEbayDrafts
+          ? `Exported ${rows.length} listing${rows.length === 1 ? "" : "s"} to eBay Seller Hub Drafts CSV. Upload it in Seller Hub → Reports → Uploads.`
           : `Exported ${rows.length} listing${rows.length === 1 ? "" : "s"} to ${providerLabel} CSV.`
       );
     }
   }
 
-  const visibleListings = listings.filter((l) =>
-    statusFilter === "all" ? true : l.status === statusFilter
+  // Build marketplace filter pills from both active connections and existing listings
+  const marketplaceCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const c of connections) {
+      if (!counts.has(c.provider)) counts.set(c.provider, 0);
+    }
+    for (const l of listings) {
+      const conn = unwrapSingle(l.connection);
+      const provider = conn?.provider;
+      if (provider) {
+        counts.set(provider, (counts.get(provider) ?? 0) + 1);
+      }
+    }
+    return Array.from(counts.entries()).sort((a, b) => {
+      if (b[1] !== a[1]) return b[1] - a[1];
+      return a[0].localeCompare(b[0]);
+    });
+  }, [connections, listings]);
+
+  const providerConnectionCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const c of connections) {
+      counts.set(c.provider, (counts.get(c.provider) ?? 0) + 1);
+    }
+    return counts;
+  }, [connections]);
+
+  const visibleListings = (() => {
+    const q = searchQuery.trim().toLowerCase();
+    const filtered = listings.filter((l) => {
+      const conn = unwrapSingle(l.connection);
+      if (statusFilter !== "all" && l.status !== statusFilter) return false;
+      if (marketplaceFilter !== "all" && conn?.provider !== marketplaceFilter) {
+        return false;
+      }
+      if (!q) return true;
+      const inv = unwrapSingle(l.inventory_item);
+      return (
+        l.title.toLowerCase().includes(q) ||
+        l.sku.toLowerCase().includes(q) ||
+        (inv?.card_name?.toLowerCase().includes(q) ?? false) ||
+        (inv?.set_name?.toLowerCase().includes(q) ?? false) ||
+        (inv?.card_number?.toLowerCase().includes(q) ?? false) ||
+        (conn?.provider?.toLowerCase().includes(q) ?? false) ||
+        getProviderDisplayName(conn?.provider).toLowerCase().includes(q)
+      );
+    });
+
+    const dir = sortDirection === "asc" ? 1 : -1;
+    return [...filtered].sort((a, b) => {
+      if (sortField === "newest") {
+        const tA = a.created_at ? new Date(a.created_at).getTime() : 0;
+        const tB = b.created_at ? new Date(b.created_at).getTime() : 0;
+        return (tA - tB) * dir;
+      }
+      if (sortField === "marketplace") {
+        const pA = getProviderDisplayName(unwrapSingle(a.connection)?.provider);
+        const pB = getProviderDisplayName(unwrapSingle(b.connection)?.provider);
+        const cmp = pA.localeCompare(pB);
+        return cmp !== 0 ? cmp * dir : a.title.localeCompare(b.title);
+      }
+      if (sortField === "title") {
+        return a.title.localeCompare(b.title) * dir;
+      }
+      if (sortField === "sku") {
+        return a.sku.localeCompare(b.sku) * dir;
+      }
+      if (sortField === "price") {
+        return (Number(a.listing_price) - Number(b.listing_price)) * dir;
+      }
+      if (sortField === "quantity") {
+        return (a.quantity - b.quantity) * dir;
+      }
+      if (sortField === "status") {
+        return a.status.localeCompare(b.status) * dir;
+      }
+      return 0;
+    });
+  })();
+
+  const hasActiveFilters = Boolean(
+    searchQuery.trim() || statusFilter !== "all" || marketplaceFilter !== "all"
   );
+
+  function resetFilters() {
+    setSearchQuery("");
+    setStatusFilter("all");
+    setMarketplaceFilter("all");
+  }
+
+  const visibleSummary = useMemo(() => {
+    let totalUnits = 0;
+    let totalValue = 0;
+    const currencies = new Set<string>();
+    for (const l of visibleListings) {
+      totalUnits += l.quantity;
+      totalValue += Number(l.listing_price) * l.quantity;
+      if (l.currency) currencies.add(l.currency);
+    }
+    const singleCurrency = currencies.size === 1 ? Array.from(currencies)[0] : null;
+    return { totalUnits, totalValue, singleCurrency };
+  }, [visibleListings]);
+
+  function toggleColumnSort(field: SortField) {
+    if (sortField === field) {
+      setSortDirection((prev) => (prev === "asc" ? "desc" : "asc"));
+    } else {
+      setSortField(field);
+      setSortDirection(
+        field === "price" || field === "quantity" || field === "newest"
+          ? "desc"
+          : "asc"
+      );
+    }
+  }
+
+  function renderSortIcon(field: SortField) {
+    if (sortField !== field) {
+      return <ArrowUpDown className="ml-1 inline h-3 w-3 opacity-40" />;
+    }
+    return sortDirection === "asc" ? (
+      <ArrowUp className="ml-1 inline h-3 w-3 text-primary" />
+    ) : (
+      <ArrowDown className="ml-1 inline h-3 w-3 text-primary" />
+    );
+  }
+
   const exportProviderItems: Record<string, string> = {
-    ebay: "eBay CSV",
+    ebay_drafts: "eBay Drafts CSV",
+    ebay: "eBay Live CSV",
     tcgplayer: "TCGplayer CSV",
     shopify: "Shopify CSV",
     whatnot: "Whatnot CSV",
@@ -417,10 +819,28 @@ export function ListingsWorkspace({
     ended: "Ended",
     error: "Error",
   };
+  const sortSelectValue = `${sortField}:${sortDirection}`;
+  const sortItems: Record<string, string> = {
+    "newest:desc": "Newest first",
+    "newest:asc": "Oldest first",
+    "marketplace:asc": "Marketplace (A–Z)",
+    "marketplace:desc": "Marketplace (Z–A)",
+    "title:asc": "Title (A–Z)",
+    "title:desc": "Title (Z–A)",
+    "sku:asc": "SKU (A–Z)",
+    "sku:desc": "SKU (Z–A)",
+    "price:desc": "Price: High to Low",
+    "price:asc": "Price: Low to High",
+    "quantity:desc": "Qty: High to Low",
+    "quantity:asc": "Qty: Low to High",
+    "status:asc": "Status (A–Z)",
+    "status:desc": "Status (Z–A)",
+  };
+
   const connectionItems = Object.fromEntries(
     connections.map((c) => [
       c.id,
-      `${c.provider.toUpperCase()} (${c.region}) — ${c.status}`,
+      `${getProviderDisplayName(c.provider)} (${c.region})${c.account_identifier ? ` · ${c.account_identifier}` : ""}`,
     ])
   );
   const selectedConnection =
@@ -428,12 +848,30 @@ export function ListingsWorkspace({
   const selectedLimitStatus = selectedConnection
     ? limitStatuses.find((s) => s.connectionId === selectedConnection.id) ?? null
     : null;
+  const composeOverLimit =
+    selectedLimitStatus !== null &&
+    selectedLimitStatus.effectiveRemaining !== null &&
+    selectedInvIds.size > selectedLimitStatus.effectiveRemaining;
+  const exhaustedStatuses = limitStatuses.filter(
+    (s) => s.effectiveRemaining === 0
+  );
+
+  const filteredComposeInventory = useMemo(() => {
+    const q = composeSearch.trim().toLowerCase();
+    if (!q) return inventoryItems;
+    return inventoryItems.filter(
+      (i) =>
+        i.card_name.toLowerCase().includes(q) ||
+        i.sku.toLowerCase().includes(q) ||
+        (i.set_name?.toLowerCase().includes(q) ?? false)
+    );
+  }, [inventoryItems, composeSearch]);
 
   return (
     <div className="space-y-4">
       <PageHeader
         title="Listings"
-        description={`${businessName} · Compose, preview, publish, and export multichannel listings from centralized inventory.`}
+        description={`${businessName} · Compose, filter, publish, and export multichannel listings from centralized inventory.`}
         breadcrumbs={[
           { label: "Dashboard", href: "/dashboard" },
           { label: "Listings" },
@@ -444,10 +882,15 @@ export function ListingsWorkspace({
               items={exportProviderItems}
               value={exportProvider}
               onValueChange={(v) => {
-                if (v) setExportProvider(v as MarketplaceProvider);
+                if (v) {
+                  setExportProvider(v as MarketplaceProvider | "ebay_drafts");
+                }
               }}
             >
-              <SelectTrigger className="h-9 w-36 text-xs" aria-label="Export provider">
+              <SelectTrigger
+                className="h-9 w-40 text-xs"
+                aria-label="Export provider"
+              >
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -482,12 +925,21 @@ export function ListingsWorkspace({
             <Button
               size="sm"
               variant="outline"
-              className="h-9"
+              className={cn(
+                "h-9",
+                exhaustedStatuses.length > 0 &&
+                  "border-destructive/50 text-destructive hover:bg-destructive/5"
+              )}
               disabled={connections.length === 0}
               onClick={openLimitSettings}
             >
               <Gauge className="mr-1.5 h-3.5 w-3.5" />
               Listing Limits
+              {exhaustedStatuses.length > 0 && (
+                <span className="ml-1.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[10px] font-semibold text-destructive-foreground tabular-nums">
+                  {exhaustedStatuses.length}
+                </span>
+              )}
             </Button>
             <Button
               size="sm"
@@ -508,11 +960,38 @@ export function ListingsWorkspace({
           <AlertDescription className="text-xs">
             Configure at least one marketplace connection (such as eBay or a CSV
             channel) in{" "}
-            <Link href="/marketplaces" className="underline font-medium">
+            <Link href="/marketplaces" className="font-medium underline">
               Marketplaces
             </Link>{" "}
             before composing listings.
           </AlertDescription>
+        </Alert>
+      )}
+
+      {/* Prominent Limit Exceeded Error Banner with Modify Limits CTA */}
+      {limitError && (
+        <Alert variant="destructive">
+          <AlertTriangle className="h-4 w-4" />
+          <div className="flex flex-1 flex-wrap items-center justify-between gap-2">
+            <div>
+              <AlertTitle className="text-xs font-semibold">
+                Listing Limit Reached
+              </AlertTitle>
+              <AlertDescription className="text-xs">
+                {limitError}
+              </AlertDescription>
+            </div>
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              onClick={openLimitSettings}
+              className="shrink-0 border-destructive/40 bg-background text-destructive hover:bg-destructive/10"
+            >
+              <Settings2 className="mr-1 h-3 w-3" />
+              Modify Limits
+            </Button>
+          </div>
         </Alert>
       )}
 
@@ -529,218 +1008,504 @@ export function ListingsWorkspace({
         </Alert>
       )}
 
-      {connections.length > 0 && (
-        <Card className="shadow-xs">
-          <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-2 pb-3">
-            <div>
-              <CardTitle className="flex items-center gap-2 text-base">
-                <Gauge className="h-4 w-4 text-primary" />
-                Listing Limits
-              </CardTitle>
-              <p className="mt-1 text-xs text-muted-foreground">
-                Track how many listings you can send to each platform today,
-                this week, and this month.
-              </p>
+      {/* Marketplace Listings Card with Marketplace Filters, Search, and Sorting */}
+      <Card className="overflow-hidden shadow-xs">
+        <CardHeader className="space-y-3 border-b bg-card pb-3.5">
+          <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+            <div className="flex flex-wrap items-center gap-2">
+              <CardTitle className="text-base">Marketplace Listings</CardTitle>
+              <Badge variant="secondary" className="text-[11px] tabular-nums">
+                {visibleListings.length}
+                {visibleListings.length !== listings.length
+                  ? ` of ${listings.length}`
+                  : ""}
+              </Badge>
+              {visibleListings.length > 0 && (
+                <span className="hidden text-xs text-muted-foreground tabular-nums sm:inline">
+                  · {visibleSummary.totalUnits}{" "}
+                  {visibleSummary.totalUnits === 1 ? "unit" : "units"}
+                  {visibleSummary.singleCurrency
+                    ? ` · ${visibleSummary.singleCurrency} $${visibleSummary.totalValue.toFixed(2)}`
+                    : ""}
+                </span>
+              )}
             </div>
-            <Button
-              type="button"
-              size="xs"
-              variant="outline"
-              onClick={openLimitSettings}
-            >
-              <Settings2 className="mr-1 h-3 w-3" />
-              Edit limits
-            </Button>
-          </CardHeader>
-          <CardContent>
-            <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-              {connections.map((conn) => {
-                const status = limitStatuses.find(
-                  (s) => s.connectionId === conn.id
-                );
-                const exhausted =
-                  status !== undefined && status.effectiveRemaining === 0;
-                return (
-                  <div
-                    key={conn.id}
-                    className={`space-y-2.5 rounded-lg border p-3 ${
-                      exhausted ? "border-destructive/40 bg-destructive/5" : ""
-                    }`}
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative w-full sm:w-60">
+                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-muted-foreground" />
+                <Input
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search title, card, SKU, set..."
+                  className="h-8 pl-8 pr-7 text-xs"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery("")}
+                    aria-label="Clear search"
+                    className="absolute right-2 top-2 text-muted-foreground transition-colors hover:text-foreground"
                   >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <p className="truncate text-xs font-semibold uppercase">
-                          {conn.provider.replace(/_/g, " ")}
-                          <span className="ml-1 font-normal text-muted-foreground">
-                            ({conn.region})
-                          </span>
-                        </p>
-                        <p className="text-[11px] text-muted-foreground">
-                          {status?.accountLabel || `Status: ${conn.status}`}
-                        </p>
-                      </div>
-                      <Badge
-                        variant={exhausted ? "destructive" : "outline"}
-                        className="shrink-0 text-[10px]"
-                      >
-                        {!status
-                          ? "Loading"
-                          : status.effectiveRemaining === null
-                            ? "No limits"
-                            : exhausted
-                              ? "Limit reached"
-                              : `${status.effectiveRemaining} left`}
-                      </Badge>
-                    </div>
-                    <div className="grid grid-cols-3 gap-1.5">
-                      {(["day", "week", "month"] as const).map((window) => (
-                        <div
-                          key={window}
-                          className="rounded-md border bg-muted/20 px-2 py-1.5"
-                        >
-                          <p className="text-[10px] capitalize text-muted-foreground">
-                            {window}
-                          </p>
-                          <p className="text-[11px] font-medium tabular-nums">
-                            {!status
-                              ? "—"
-                              : status.limits[window] === null
-                                ? `${status.usage[window]} sent`
-                                : `${status.usage[window]} / ${status.limits[window]}`}
-                          </p>
-                          <p className="text-[10px] text-muted-foreground">
-                            {!status || status.limits[window] === null
-                              ? "No limit"
-                              : `${status.remaining[window]} left`}
-                          </p>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+
+              <Select
+                items={listingStatusItems}
+                value={statusFilter}
+                onValueChange={(v) => {
+                  if (v) setStatusFilter(v);
+                }}
+              >
+                <SelectTrigger
+                  className="h-8 w-36 text-xs"
+                  aria-label="Filter listings by status"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {Object.entries(listingStatusItems).map(([value, label]) => (
+                    <SelectItem key={value} value={value}>
+                      {label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+
+              <Select
+                items={sortItems}
+                value={sortSelectValue}
+                onValueChange={(v) => {
+                  if (!v) return;
+                  const [f, d] = v.split(":");
+                  setSortField(f as SortField);
+                  setSortDirection(d as SortDirection);
+                }}
+              >
+                <SelectTrigger
+                  className="h-8 w-44 text-xs"
+                  aria-label="Sort listings"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {Object.entries(sortItems).map(([value, label]) => (
+                    <SelectItem key={value} value={value}>
+                      {label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+
+              {hasActiveFilters && (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  onClick={resetFilters}
+                  className="h-8 text-xs text-muted-foreground hover:text-foreground"
+                >
+                  <RotateCcw className="mr-1 h-3 w-3" />
+                  Reset
+                </Button>
+              )}
+            </div>
+          </div>
+
+          {/* Marketplace Filter Pills with Favicons */}
+          {marketplaceCounts.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setMarketplaceFilter("all")}
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors",
+                  marketplaceFilter === "all"
+                    ? "border-primary bg-primary text-primary-foreground shadow-2xs"
+                    : "bg-background text-muted-foreground hover:bg-accent hover:text-foreground"
+                )}
+              >
+                All Marketplaces
+                <span
+                  className={cn(
+                    "rounded-full px-1.5 py-0.2 text-[10px] tabular-nums",
+                    marketplaceFilter === "all"
+                      ? "bg-primary-foreground/20 text-primary-foreground"
+                      : "bg-muted text-muted-foreground"
+                  )}
+                >
+                  {listings.length}
+                </span>
+              </button>
+
+              {marketplaceCounts.map(([provider, count]) => {
+                const active = marketplaceFilter === provider;
+                return (
+                  <button
+                    key={provider}
+                    type="button"
+                    onClick={() => setMarketplaceFilter(provider)}
+                    className={cn(
+                      "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors",
+                      active
+                        ? "border-primary bg-primary/10 text-primary shadow-2xs"
+                        : "bg-background text-muted-foreground hover:bg-accent hover:text-foreground"
+                    )}
+                  >
+                    <MarketplaceIcon
+                      provider={asProvider(provider)}
+                      size="sm"
+                      className="h-4 w-4 rounded-sm shadow-none ring-0"
+                    />
+                    {getProviderDisplayName(provider)}
+                    <span
+                      className={cn(
+                        "rounded-full px-1.5 py-0.2 text-[10px] tabular-nums",
+                        active
+                          ? "bg-primary/15 text-primary"
+                          : "bg-muted text-muted-foreground"
+                      )}
+                    >
+                      {count}
+                    </span>
+                  </button>
                 );
               })}
             </div>
-          </CardContent>
-        </Card>
-      )}
-
-      <Card className="shadow-xs">
-        <CardHeader className="pb-3 flex flex-row items-center justify-between gap-2">
-          <CardTitle className="text-base">
-            Marketplace Listings ({visibleListings.length})
-          </CardTitle>
-          <Select
-            items={listingStatusItems}
-            value={statusFilter}
-            onValueChange={(v) => {
-              if (v) setStatusFilter(v);
-            }}
-          >
-            <SelectTrigger className="h-8 w-40 text-xs" aria-label="Filter listings by status">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {Object.entries(listingStatusItems).map(([value, label]) => (
-                <SelectItem key={value} value={value}>
-                  {label}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+          )}
         </CardHeader>
+
         <CardContent className="p-0">
-          <div className="overflow-x-auto max-h-[600px] overflow-y-auto">
+          <div className="max-h-[700px] overflow-x-auto overflow-y-auto">
             <table className="w-full text-sm">
-              <thead className="sticky top-0 z-10 border-y bg-muted/95 backdrop-blur text-xs text-muted-foreground">
+              <thead className="sticky top-0 z-10 border-b bg-muted/95 text-xs text-muted-foreground backdrop-blur">
                 <tr>
-                  <th className="px-3 py-2 text-left font-medium">
-                    Marketplace
+                  <th className="w-[68px] pl-4 pr-2 py-2.5 text-left font-medium">
+                    Card
                   </th>
-                  <th className="px-3 py-2 text-left font-medium">SKU</th>
-                  <th className="px-3 py-2 text-left font-medium">Title</th>
-                  <th className="px-3 py-2 text-right font-medium">Price</th>
-                  <th className="px-3 py-2 text-right font-medium">Qty</th>
-                  <th className="px-3 py-2 text-left font-medium">Status</th>
-                  <th className="px-3 py-2 text-right font-medium">Actions</th>
+                  <th
+                    className="w-[96px] px-3 py-2.5 text-center font-medium"
+                    aria-sort={
+                      sortField === "marketplace"
+                        ? sortDirection === "asc"
+                          ? "ascending"
+                          : "descending"
+                        : "none"
+                    }
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleColumnSort("marketplace")}
+                      className="inline-flex items-center hover:text-foreground"
+                    >
+                      Market
+                      {renderSortIcon("marketplace")}
+                    </button>
+                  </th>
+                  <th
+                    className="px-3 py-2.5 text-left font-medium"
+                    aria-sort={
+                      sortField === "title"
+                        ? sortDirection === "asc"
+                          ? "ascending"
+                          : "descending"
+                        : "none"
+                    }
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleColumnSort("title")}
+                      className="inline-flex items-center hover:text-foreground"
+                    >
+                      Title
+                      {renderSortIcon("title")}
+                    </button>
+                  </th>
+                  <th
+                    className="px-3 py-2.5 text-left font-medium"
+                    aria-sort={
+                      sortField === "sku"
+                        ? sortDirection === "asc"
+                          ? "ascending"
+                          : "descending"
+                        : "none"
+                    }
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleColumnSort("sku")}
+                      className="inline-flex items-center hover:text-foreground"
+                    >
+                      SKU
+                      {renderSortIcon("sku")}
+                    </button>
+                  </th>
+                  <th
+                    className="px-3 py-2.5 text-right font-medium"
+                    aria-sort={
+                      sortField === "price"
+                        ? sortDirection === "asc"
+                          ? "ascending"
+                          : "descending"
+                        : "none"
+                    }
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleColumnSort("price")}
+                      className="inline-flex items-center hover:text-foreground"
+                    >
+                      Price
+                      {renderSortIcon("price")}
+                    </button>
+                  </th>
+                  <th
+                    className="px-3 py-2.5 text-right font-medium"
+                    aria-sort={
+                      sortField === "quantity"
+                        ? sortDirection === "asc"
+                          ? "ascending"
+                          : "descending"
+                        : "none"
+                    }
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleColumnSort("quantity")}
+                      className="inline-flex items-center hover:text-foreground"
+                    >
+                      Qty
+                      {renderSortIcon("quantity")}
+                    </button>
+                  </th>
+                  <th
+                    className="px-3 py-2.5 text-left font-medium"
+                    aria-sort={
+                      sortField === "status"
+                        ? sortDirection === "asc"
+                          ? "ascending"
+                          : "descending"
+                        : "none"
+                    }
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleColumnSort("status")}
+                      className="inline-flex items-center hover:text-foreground"
+                    >
+                      Status
+                      {renderSortIcon("status")}
+                    </button>
+                  </th>
+                  <th className="px-4 py-2.5 text-right font-medium">
+                    Actions
+                  </th>
                 </tr>
               </thead>
               <tbody className="divide-y">
                 {visibleListings.length === 0 ? (
                   <TableEmptyRow
-                    colSpan={7}
-                    title="No listings yet"
-                    description="Click Compose Listings to generate drafts from your available inventory."
+                    colSpan={8}
+                    title={
+                      listings.length === 0
+                        ? "No listings yet"
+                        : "No matching listings"
+                    }
+                    description={
+                      listings.length === 0
+                        ? "Click Compose Listings to generate drafts from your available inventory."
+                        : "Try clearing your search or switching marketplace/status filters."
+                    }
+                    action={
+                      hasActiveFilters ? (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          onClick={resetFilters}
+                        >
+                          <RotateCcw className="mr-1 h-3 w-3" />
+                          Clear filters
+                        </Button>
+                      ) : undefined
+                    }
                   />
                 ) : (
-                  visibleListings.map((l) => (
-                    <tr key={l.id} className="hover:bg-muted/30">
-                      <td className="px-3 py-2.5 text-xs uppercase font-medium">
-                        {l.connection?.provider || "—"} ({l.connection?.region})
-                      </td>
-                      <td className="px-3 py-2.5 font-mono text-xs">{l.sku}</td>
-                      <td className="px-3 py-2.5 text-xs">
-                        <button
-                          type="button"
-                          className="text-left font-medium hover:underline"
-                          onClick={() => {
-                            setEditListing(l);
-                            setEditTitle(l.title);
-                            setEditPrice(String(l.listing_price));
-                            setEditQty(String(l.quantity));
-                          }}
-                        >
-                          {l.title}
-                        </button>
-                        {l.last_error && (
-                          <p className="text-[11px] text-destructive">
-                            {l.last_error}
-                          </p>
-                        )}
-                      </td>
-                      <td className="px-3 py-2.5 text-right text-xs tabular-nums">
-                        {l.currency} ${Number(l.listing_price).toFixed(2)}
-                      </td>
-                      <td className="px-3 py-2.5 text-right text-xs tabular-nums">
-                        {l.quantity}
-                      </td>
-                      <td className="px-3 py-2.5">
-                        <StatusBadge status={l.status} />
-                      </td>
-                      <td className="px-3 py-2.5 text-right">
-                        <div className="inline-flex items-center gap-1">
-                          {l.status !== "active" ? (
-                            <Button
-                              size="xs"
-                              variant="outline"
-                              disabled={busy}
-                              onClick={() => handleListingAction(l.id, "publish")}
-                            >
-                              <Send className="mr-1 h-3 w-3" />
-                              Publish
-                            </Button>
-                          ) : (
-                            <Button
-                              size="xs"
-                              variant="outline"
-                              disabled={busy}
-                              onClick={() => handleListingAction(l.id, "end")}
-                            >
-                              <StopCircle className="mr-1 h-3 w-3" />
-                              End
-                            </Button>
-                          )}
-                          <Button
-                            size="icon-xs"
-                            variant="ghost"
-                            onClick={() => handleDelete(l.id)}
-                            aria-label="Delete listing"
+                  visibleListings.map((l) => {
+                    const conn = unwrapSingle(l.connection);
+                    const inv = unwrapSingle(l.inventory_item);
+                    const providerName = getProviderDisplayName(conn?.provider);
+                    const accountSub =
+                      conn?.account_identifier ||
+                      conn?.shop_domain ||
+                      conn?.region ||
+                      "";
+                    const hasMultipleForProvider =
+                      Boolean(conn?.provider) &&
+                      (providerConnectionCounts.get(conn!.provider) ?? 0) > 1;
+                    const marketTooltip = [
+                      providerName,
+                      conn?.region ? `(${conn.region})` : null,
+                      accountSub && accountSub !== conn?.region
+                        ? `· ${accountSub}`
+                        : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" ");
+                    const cardSubtitle = inv
+                      ? [
+                          inv.game_slug?.toUpperCase(),
+                          inv.set_name || null,
+                          inv.card_number ? `#${inv.card_number}` : null,
+                          formatConditionLabel(inv.condition) || null,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")
+                      : undefined;
+
+                    return (
+                      <tr
+                        key={l.id}
+                        className="transition-colors hover:bg-muted/30"
+                      >
+                        <td className="pl-4 pr-2 py-2 align-middle">
+                          <ListingCardThumbnail
+                            listing={l}
+                            subtitle={cardSubtitle}
+                          />
+                        </td>
+                        <td className="px-3 py-2.5 align-middle">
+                          <div
+                            className="flex items-center justify-center gap-1"
+                            title={marketTooltip}
                           >
-                            <Trash2 className="h-3.5 w-3.5 text-muted-foreground" />
-                          </Button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))
+                            <MarketplaceIcon
+                              provider={asProvider(conn?.provider)}
+                              size="sm"
+                              className="h-7 w-7 rounded-md"
+                            />
+                            {hasMultipleForProvider && conn?.region && (
+                              <span className="rounded bg-muted px-1 py-0.5 text-[9px] font-semibold uppercase tracking-tight text-muted-foreground">
+                                {conn.region}
+                              </span>
+                            )}
+                            <span className="sr-only">{marketTooltip}</span>
+                          </div>
+                        </td>
+                        <td className="max-w-[360px] px-3 py-2.5 align-middle">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditListing(l);
+                              setEditTitle(l.title);
+                              setEditPrice(String(l.listing_price));
+                              setEditQty(String(l.quantity));
+                            }}
+                            title="Click to edit listing"
+                            className="block max-w-full text-left text-xs font-medium text-foreground hover:underline focus:outline-none focus-visible:underline"
+                          >
+                            {l.title}
+                          </button>
+                          {cardSubtitle && (
+                            <p
+                              className="mt-0.5 truncate text-[11px] text-muted-foreground"
+                              title={cardSubtitle}
+                            >
+                              {cardSubtitle}
+                            </p>
+                          )}
+                          {l.last_error && (
+                            <p className="mt-1 text-[11px] text-destructive">
+                              {l.last_error}
+                            </p>
+                          )}
+                        </td>
+                        <td className="px-3 py-2.5 align-middle font-mono text-[11px] text-muted-foreground whitespace-nowrap">
+                          {l.sku}
+                        </td>
+                        <td className="px-3 py-2.5 align-middle text-right text-xs font-medium tabular-nums whitespace-nowrap">
+                          {l.currency} ${Number(l.listing_price).toFixed(2)}
+                        </td>
+                        <td className="px-3 py-2.5 align-middle text-right text-xs tabular-nums">
+                          {l.quantity}
+                        </td>
+                        <td className="px-3 py-2.5 align-middle">
+                          <div className="flex flex-col items-start gap-0.5">
+                            <StatusBadge status={l.status} />
+                            {l.status === "draft" &&
+                              conn?.provider === "ebay" &&
+                              l.applied_policies?.draftKind ===
+                                "seller_hub_draft" && (
+                                <span className="text-[10px] text-muted-foreground">
+                                  Seller Hub Draft
+                                </span>
+                              )}
+                            {l.status === "draft" &&
+                              conn?.provider === "ebay" &&
+                              l.external_offer_id &&
+                              l.applied_policies?.draftKind !==
+                                "seller_hub_draft" && (
+                                <span className="text-[10px] text-muted-foreground">
+                                  Staged on eBay
+                                </span>
+                              )}
+                          </div>
+                        </td>
+                        <td className="px-4 py-2.5 align-middle text-right">
+                          <div className="inline-flex items-center gap-1">
+                            <Button
+                              size="icon-xs"
+                              variant="ghost"
+                              onClick={() => {
+                                setEditListing(l);
+                                setEditTitle(l.title);
+                                setEditPrice(String(l.listing_price));
+                                setEditQty(String(l.quantity));
+                              }}
+                              aria-label="Edit listing"
+                              title="Edit listing"
+                            >
+                              <Pencil className="h-3.5 w-3.5 text-muted-foreground" />
+                            </Button>
+                            {l.status !== "active" ? (
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                disabled={busy}
+                                onClick={() =>
+                                  handleListingAction(l, "publish")
+                                }
+                              >
+                                <Send className="mr-1 h-3 w-3" />
+                                Publish
+                              </Button>
+                            ) : (
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                disabled={busy}
+                                onClick={() => handleListingAction(l, "end")}
+                              >
+                                <StopCircle className="mr-1 h-3 w-3" />
+                                End
+                              </Button>
+                            )}
+                            <Button
+                              size="icon-xs"
+                              variant="ghost"
+                              onClick={() => handleDelete(l.id)}
+                              aria-label="Delete listing"
+                              title="Delete listing"
+                            >
+                              <Trash2 className="h-3.5 w-3.5 text-muted-foreground hover:text-destructive" />
+                            </Button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -750,7 +1515,7 @@ export function ListingsWorkspace({
 
       {/* Compose Draft Listings Dialog */}
       <Dialog open={composeOpen} onOpenChange={setComposeOpen}>
-        <DialogContent className="sm:max-w-2xl max-h-[85vh] overflow-y-auto">
+        <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-2xl">
           <DialogHeader>
             <DialogTitle>Compose Marketplace Listings</DialogTitle>
             <DialogDescription>
@@ -759,59 +1524,95 @@ export function ListingsWorkspace({
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={handleComposeDrafts} className="space-y-4">
-            <Select
-              items={connectionItems}
-              value={selectedConnectionId}
-              onValueChange={(v) => {
-                if (v) setSelectedConnectionId(v);
-              }}
-            >
-              <SelectTrigger className="w-full h-9 text-xs">
-                <SelectValue placeholder="Choose marketplace channel" />
-              </SelectTrigger>
-              <SelectContent>
-                {connections.map((c) => (
-                  <SelectItem key={c.id} value={c.id}>
-                    {c.provider.toUpperCase()} ({c.region}) — {c.status}
-                  </SelectItem>
-                ))}
-                              </SelectContent>
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <Select
+                items={connectionItems}
+                value={selectedConnectionId}
+                onValueChange={(v) => {
+                  if (v) setSelectedConnectionId(v);
+                }}
+              >
+                <SelectTrigger className="h-9 flex-1 text-xs">
+                  <SelectValue placeholder="Choose marketplace channel" />
+                </SelectTrigger>
+                <SelectContent>
+                  {connections.map((c) => (
+                    <SelectItem key={c.id} value={c.id}>
+                      {getProviderDisplayName(c.provider)} ({c.region})
+                      {c.account_identifier ? ` · ${c.account_identifier}` : ""}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
               </Select>
+              <div className="relative sm:w-52">
+                <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted-foreground" />
+                <Input
+                  value={composeSearch}
+                  onChange={(e) => setComposeSearch(e.target.value)}
+                  placeholder="Filter inventory..."
+                  className="h-9 pl-8 text-xs"
+                />
+              </div>
+            </div>
 
             {selectedLimitStatus &&
               selectedLimitStatus.effectiveRemaining !== null && (
-                <p
-                  className={`rounded-md border px-3 py-2 text-[11px] ${
-                    selectedLimitStatus.effectiveRemaining === 0
+                <div
+                  className={cn(
+                    "flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs",
+                    selectedLimitStatus.effectiveRemaining === 0 ||
+                      composeOverLimit
                       ? "border-destructive/30 bg-destructive/10 text-destructive"
                       : "bg-muted/30 text-muted-foreground"
-                  }`}
+                  )}
                 >
-                  {selectedLimitStatus.effectiveRemaining === 0
-                    ? getListingLimitBlockMessage(
-                        selectedLimitStatus,
-                        selectedConnection?.provider.toUpperCase()
-                      )
-                    : `${selectedLimitStatus.effectiveRemaining} listing${selectedLimitStatus.effectiveRemaining === 1 ? "" : "s"} can still be sent to ${selectedConnection?.provider.toUpperCase() ?? "this platform"} in the current limit period.`}
-                </p>
+                  <span>
+                    {selectedLimitStatus.effectiveRemaining === 0
+                      ? `${getListingLimitBlockMessage(selectedLimitStatus, getProviderDisplayName(selectedConnection?.provider))} Modify your listing limits to continue.`
+                      : composeOverLimit
+                        ? `You selected ${selectedInvIds.size} items, which exceeds the ${selectedLimitStatus.effectiveRemaining} remaining for ${getProviderDisplayName(selectedConnection?.provider)}. Reduce your selection or modify limits.`
+                        : `${selectedLimitStatus.effectiveRemaining} listing${selectedLimitStatus.effectiveRemaining === 1 ? "" : "s"} remaining for ${getProviderDisplayName(selectedConnection?.provider)} in the current limit period.`}
+                  </span>
+                  {(selectedLimitStatus.effectiveRemaining === 0 ||
+                    composeOverLimit) && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => {
+                        setComposeOpen(false);
+                        void openLimitSettings();
+                      }}
+                      className="shrink-0 border-destructive/40 bg-background text-destructive hover:bg-destructive/10"
+                    >
+                      <Settings2 className="mr-1 h-3 w-3" />
+                      Modify Limits
+                    </Button>
+                  )}
+                </div>
               )}
 
-            <div className="max-h-64 overflow-y-auto rounded-md border divide-y">
-              {inventoryItems.length === 0 ? (
+            <div className="max-h-72 divide-y overflow-y-auto rounded-lg border">
+              {filteredComposeInventory.length === 0 ? (
                 <p className="p-6 text-center text-xs text-muted-foreground">
                   No available in-stock inventory items found.
                 </p>
               ) : (
-                inventoryItems.map((inv) => {
-                  const avail = Math.max(0, inv.quantity - inv.reserved_quantity);
+                filteredComposeInventory.map((inv) => {
+                  const avail = Math.max(
+                    0,
+                    inv.quantity - inv.reserved_quantity
+                  );
+                  const thumb = resolveInventoryImageUrl(inv);
                   return (
                     <label
                       key={inv.id}
-                      className="flex items-center justify-between gap-3 px-3 py-2 text-xs hover:bg-muted/40 cursor-pointer"
+                      className="flex cursor-pointer items-center justify-between gap-3 px-3 py-2 text-xs hover:bg-muted/40"
                     >
-                      <span className="flex items-center gap-2.5 min-w-0">
+                      <span className="flex min-w-0 items-center gap-2.5">
                         <input
                           type="checkbox"
+                          className="h-3.5 w-3.5 rounded accent-primary"
                           checked={selectedInvIds.has(inv.id)}
                           onChange={() => {
                             setSelectedInvIds((prev) => {
@@ -822,10 +1623,26 @@ export function ListingsWorkspace({
                             });
                           }}
                         />
-                        <span className="truncate">
-                          <span className="font-medium">{inv.card_name}</span>{" "}
-                          <span className="text-muted-foreground font-mono">
-                            ({inv.sku})
+                        {thumb ? (
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img
+                            src={thumb}
+                            alt={inv.card_name}
+                            className="h-9 w-6.5 shrink-0 rounded border object-cover"
+                          />
+                        ) : (
+                          <span className="h-9 w-6.5 shrink-0 rounded border bg-muted/60" />
+                        )}
+                        <span className="min-w-0 truncate">
+                          <span className="font-medium">{inv.card_name}</span>
+                          {inv.set_name && (
+                            <span className="ml-1.5 text-muted-foreground">
+                              {inv.set_name}
+                              {inv.card_number ? ` #${inv.card_number}` : ""}
+                            </span>
+                          )}
+                          <span className="block font-mono text-[10px] text-muted-foreground">
+                            {inv.sku}
                           </span>
                         </span>
                       </span>
@@ -849,7 +1666,10 @@ export function ListingsWorkspace({
               <Button
                 type="submit"
                 disabled={
-                  busy || !selectedConnectionId || selectedInvIds.size === 0
+                  busy ||
+                  !selectedConnectionId ||
+                  selectedInvIds.size === 0 ||
+                  composeOverLimit
                 }
               >
                 {busy && <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />}
@@ -921,8 +1741,10 @@ export function ListingsWorkspace({
           </form>
         </DialogContent>
       </Dialog>
+
+      {/* Listing Limits Dialog */}
       <Dialog open={limitsOpen} onOpenChange={setLimitsOpen}>
-        <DialogContent className="sm:max-w-3xl max-h-[85vh] overflow-y-auto">
+        <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-3xl">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <Gauge className="h-4 w-4 text-primary" />
@@ -931,7 +1753,8 @@ export function ListingsWorkspace({
             <DialogDescription>
               Set the maximum number of listings you can send to each platform
               per day, week, or month. Leave a field blank for no limit. Limits
-              use UTC time and apply to direct publishing and CSV exports.
+              use UTC time and apply to composing, direct publishing, and CSV
+              exports.
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={handleSaveLimits} className="space-y-4">
@@ -951,19 +1774,28 @@ export function ListingsWorkspace({
                 return (
                   <div
                     key={conn.id}
-                    className="space-y-2 rounded-lg border p-3"
+                    className="space-y-2.5 rounded-lg border p-3.5"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <p className="text-xs font-semibold uppercase">
-                          {conn.provider.replace(/_/g, " ")}{" "}
-                          <span className="font-normal text-muted-foreground">
-                            ({conn.region})
-                          </span>
-                        </p>
-                        <p className="text-[11px] text-muted-foreground">
-                          {status?.accountLabel || `Status: ${conn.status}`}
-                        </p>
+                      <div className="flex items-center gap-2.5">
+                        <MarketplaceIcon
+                          provider={asProvider(conn.provider)}
+                          size="sm"
+                        />
+                        <div>
+                          <p className="text-xs font-semibold">
+                            {getProviderDisplayName(conn.provider)}{" "}
+                            <span className="font-normal text-muted-foreground">
+                              ({conn.region})
+                            </span>
+                          </p>
+                          <p className="text-[11px] text-muted-foreground">
+                            {conn.account_identifier ||
+                              conn.shop_domain ||
+                              status?.accountLabel ||
+                              `Status: ${conn.status}`}
+                          </p>
+                        </div>
                       </div>
                       <Badge variant="outline" className="text-[10px]">
                         {formatListingLimitsSummary(draft)}
@@ -1014,7 +1846,7 @@ export function ListingsWorkspace({
         ebayConnections={connections.filter((c) => c.provider === "ebay")}
         inventoryItems={inventoryItems}
         onPublished={() => {
-          refreshListings();
+          void Promise.all([refreshListings(), refreshLimitStatuses()]);
         }}
       />
     </div>

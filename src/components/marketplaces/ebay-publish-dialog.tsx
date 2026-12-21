@@ -4,15 +4,21 @@ import { useEffect, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  Download,
+  ExternalLink,
   Eye,
+  FileSpreadsheet,
+  Info,
   Loader2,
   Send,
   ShieldAlert,
 } from "lucide-react";
 import {
   EBAY_MARKETPLACES,
+  exportListingsToMarketplaceCsv,
   getEbayMarketplaceInfo,
 } from "@/lib/marketplaces/ebay";
+import type { EbayPublishMode } from "@/lib/marketplaces/ebay-workflows";
 import type {
   EbayListingValidationItem,
   EbaySellingProfileRecord,
@@ -61,6 +67,38 @@ interface EbayPublishDialogProps {
   onPublished: () => void;
 }
 
+interface PublishItemResult {
+  inventoryItemId: string;
+  sku: string;
+  status: "active" | "draft" | "error";
+  offerId?: string;
+  listingId?: string;
+  itemDraftId?: string;
+  sellFlowUrl?: string;
+  error?: string;
+}
+
+const MODE_META: Record<
+  EbayPublishMode,
+  { label: string; buttonLabel: string; hint: string }
+> = {
+  publish: {
+    label: "Publish Live (Active)",
+    buttonLabel: "Publish Live",
+    hint: "Creates the Inventory Item + Offer and publishes it live to eBay Seller Hub → Active.",
+  },
+  stage_offer: {
+    label: "Stage Unpublished Offer",
+    buttonLabel: "Stage on eBay",
+    hint: "Creates the Inventory Item + unpublished Offer on eBay (status stays Draft in DeckLedger for 1-click live publish later). Note: eBay does not show Inventory API unpublished offers in Seller Hub → Drafts.",
+  },
+  seller_hub_draft: {
+    label: "Seller Hub Draft (Beta API)",
+    buttonLabel: "Send to Seller Hub Drafts",
+    hint: "Uses eBay's Sell Listing API (/item_draft) to create drafts inside Seller Hub → Listings → Drafts. Requires eBay Limited Release approval for the sell.item.draft scope + EBAY_ENABLE_ITEM_DRAFT_SCOPE=true. Otherwise use Download Drafts CSV below.",
+  },
+};
+
 export function EbayPublishDialog({
   open,
   onOpenChange,
@@ -76,6 +114,7 @@ export function EbayPublishDialog({
   const [marketplaceId, setMarketplaceId] = useState<string>(
     getEbayMarketplaceInfo(ebayConnections[0]?.region).marketplaceId
   );
+  const [mode, setMode] = useState<EbayPublishMode>("publish");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [validations, setValidations] = useState<EbayListingValidationItem[]>(
     []
@@ -87,6 +126,7 @@ export function EbayPublishDialog({
   const [publishing, setPublishing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [publishSummary, setPublishSummary] = useState<string | null>(null);
+  const [itemResults, setItemResults] = useState<PublishItemResult[]>([]);
 
   useEffect(() => {
     if (!open || !connectionId) return;
@@ -121,6 +161,7 @@ export function EbayPublishDialog({
     setValidations([]);
     setLimitStatus(null);
     setPublishSummary(null);
+    setItemResults([]);
   }
 
   async function handleValidatePreview() {
@@ -128,6 +169,7 @@ export function EbayPublishDialog({
     setValidating(true);
     setError(null);
     setPublishSummary(null);
+    setItemResults([]);
     try {
       const res = await fetch("/api/marketplaces/ebay/publish", {
         method: "POST",
@@ -138,6 +180,7 @@ export function EbayPublishDialog({
           marketplaceId,
           inventoryItemIds: Array.from(selectedIds),
           previewOnly: true,
+          mode,
         }),
       });
       const json = await res.json();
@@ -156,6 +199,7 @@ export function EbayPublishDialog({
     if (!connectionId || selectedIds.size === 0) return;
     setPublishing(true);
     setError(null);
+    setItemResults([]);
     try {
       const res = await fetch("/api/marketplaces/ebay/publish", {
         method: "POST",
@@ -166,23 +210,84 @@ export function EbayPublishDialog({
           marketplaceId,
           inventoryItemIds: Array.from(selectedIds),
           previewOnly: false,
+          mode,
         }),
       });
       const json = await res.json();
       if (!res.ok) {
-        setError(json.error || "Publish failed.");
+        setError(json.error || "eBay request failed.");
         return;
       }
       if (json.limitStatus) setLimitStatus(json.limitStatus);
-      setPublishSummary(
-        `Published ${json.publishedCount} listing(s) to ${marketplaceId}${
-          json.failedCount > 0 ? ` (${json.failedCount} failed)` : ""
-        }${json.limitBlockedCount > 0 ? ` · ${json.limitBlockedCount} blocked by your listing limit` : ""}.`
-      );
+      const results = (json.results ?? []) as PublishItemResult[];
+      setItemResults(results);
+
+      if (mode === "stage_offer") {
+        setPublishSummary(
+          `Staged ${json.stagedCount ?? 0} unpublished offer(s) on ${marketplaceId}${
+            json.failedCount > 0 ? ` (${json.failedCount} failed)` : ""
+          }${json.limitBlockedCount > 0 ? ` · ${json.limitBlockedCount} blocked by limit` : ""}.`
+        );
+      } else if (mode === "seller_hub_draft") {
+        setPublishSummary(
+          `Created ${json.draftedCount ?? 0} Seller Hub draft(s) on ${marketplaceId}${
+            json.failedCount > 0 ? ` (${json.failedCount} failed)` : ""
+          }${json.limitBlockedCount > 0 ? ` · ${json.limitBlockedCount} blocked by limit` : ""}.`
+        );
+      } else {
+        setPublishSummary(
+          `Published ${json.publishedCount ?? 0} live listing(s) to ${marketplaceId}${
+            json.failedCount > 0 ? ` (${json.failedCount} failed)` : ""
+          }${json.limitBlockedCount > 0 ? ` · ${json.limitBlockedCount} blocked by limit` : ""}.`
+        );
+      }
       onPublished();
     } finally {
       setPublishing(false);
     }
+  }
+
+  function handleDownloadSellerHubDraftsCsv() {
+    const readyRows = validations.filter((v) => v.valid);
+    const sourceRows =
+      readyRows.length > 0
+        ? readyRows.map((v) => ({
+            sku: v.sku,
+            title: v.preview.title,
+            listing_price: v.preview.price,
+            currency: v.preview.currency,
+            quantity: v.preview.quantity,
+            description: v.preview.description,
+          }))
+        : inventoryItems
+            .filter((i) => selectedIds.has(i.id))
+            .map((i) => ({
+              sku: i.sku,
+              title: i.card_name,
+              listing_price: Number(
+                i.listing_price ?? i.estimated_market_value ?? 0
+              ),
+              currency: getEbayMarketplaceInfo(marketplaceId).currency,
+              quantity: Math.max(1, i.quantity - i.reserved_quantity),
+              description: i.card_name,
+            }));
+
+    if (sourceRows.length === 0) return;
+
+    const csv = exportListingsToMarketplaceCsv(sourceRows, {
+      action: "Draft",
+      region: marketplaceId,
+    });
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `deckledger-ebay-${marketplaceId.toLowerCase()}-drafts.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setPublishSummary(
+      `Downloaded ${sourceRows.length} listing(s) as an eBay Seller Hub Drafts CSV. Upload it in eBay Seller Hub → Reports → Uploads to populate Seller Hub → Drafts.`
+    );
   }
 
   const validCount = validations.filter((v) => v.valid).length;
@@ -217,7 +322,7 @@ export function EbayPublishDialog({
         )}
 
         <div className="space-y-4">
-          <div className="grid gap-2.5 sm:grid-cols-3">
+          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
             <div className="space-y-1">
               <Label className="text-xs">eBay Account</Label>
               <Select
@@ -227,6 +332,7 @@ export function EbayPublishDialog({
                     setConnectionId(v);
                     setValidations([]);
                     setLimitStatus(null);
+                    setItemResults([]);
                   }
                 }}
               >
@@ -257,6 +363,7 @@ export function EbayPublishDialog({
                     const found = profiles.find((p) => p.id === v);
                     if (found) setMarketplaceId(found.marketplace_id);
                     setValidations([]);
+                    setItemResults([]);
                   }
                 }}
               >
@@ -284,6 +391,7 @@ export function EbayPublishDialog({
                   if (v) {
                     setMarketplaceId(v);
                     setValidations([]);
+                    setItemResults([]);
                   }
                 }}
               >
@@ -301,6 +409,41 @@ export function EbayPublishDialog({
                 </SelectContent>
               </Select>
             </div>
+
+            <div className="space-y-1">
+              <Label className="text-xs">Listing Mode</Label>
+              <Select
+                value={mode}
+                onValueChange={(v) => {
+                  if (v) {
+                    setMode(v as EbayPublishMode);
+                    setValidations([]);
+                    setItemResults([]);
+                    setPublishSummary(null);
+                  }
+                }}
+              >
+                <SelectTrigger className="h-8 text-xs w-full">
+                  <SelectValue>{MODE_META[mode].label}</SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  {(
+                    Object.entries(MODE_META) as Array<
+                      [EbayPublishMode, (typeof MODE_META)[EbayPublishMode]]
+                    >
+                  ).map(([key, meta]) => (
+                    <SelectItem key={key} value={key}>
+                      {meta.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+
+          <div className="flex items-start gap-2 rounded-md border bg-muted/30 px-3 py-2 text-[11px] text-muted-foreground">
+            <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" />
+            <span>{MODE_META[mode].hint}</span>
           </div>
 
           {/* Inventory selection */}
@@ -414,9 +557,64 @@ export function EbayPublishDialog({
               </div>
             </div>
           )}
+          {/* Per-item execution results */}
+          {itemResults.length > 0 && (
+            <div className="space-y-1.5">
+              <Label className="text-xs">eBay Results</Label>
+              <div className="max-h-40 space-y-1.5 overflow-y-auto pr-1">
+                {itemResults.map((r) => (
+                  <div
+                    key={r.inventoryItemId}
+                    className={`flex flex-wrap items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs ${
+                      r.status === "error"
+                        ? "border-destructive/40 bg-destructive/5 text-destructive"
+                        : "border-emerald-500/30 bg-emerald-500/5"
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <span className="font-mono text-[11px] font-medium">
+                        {r.sku}
+                      </span>
+                      {r.error && (
+                        <p className="text-[11px] text-destructive">
+                          {r.error}
+                        </p>
+                      )}
+                      {r.offerId && !r.listingId && (
+                        <p className="text-[10px] text-muted-foreground">
+                          Staged Offer ID: {r.offerId}
+                        </p>
+                      )}
+                      {r.listingId && (
+                        <p className="text-[10px] text-muted-foreground">
+                          eBay Listing ID: {r.listingId}
+                        </p>
+                      )}
+                      {r.itemDraftId && (
+                        <p className="text-[10px] text-muted-foreground">
+                          Seller Hub Draft ID: {r.itemDraftId}
+                        </p>
+                      )}
+                    </div>
+                    {r.sellFlowUrl && (
+                      <a
+                        href={r.sellFlowUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-primary underline"
+                      >
+                        Open Draft
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
 
-        <DialogFooter className="gap-2">
+        <DialogFooter className="flex-wrap gap-2">
           <Button
             type="button"
             size="sm"
@@ -424,6 +622,18 @@ export function EbayPublishDialog({
             onClick={() => onOpenChange(false)}
           >
             Close
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={selectedIds.size === 0}
+            onClick={handleDownloadSellerHubDraftsCsv}
+            title="Download a Seller Hub Reports → Uploads CSV with Action=Draft"
+          >
+            <FileSpreadsheet className="mr-1.5 h-3.5 w-3.5" />
+            <Download className="mr-1 h-3 w-3" />
+            Seller Hub Drafts CSV
           </Button>
           <Button
             type="button"
@@ -454,7 +664,7 @@ export function EbayPublishDialog({
             ) : (
               <Send className="mr-1.5 h-3.5 w-3.5" />
             )}
-            Publish Valid ({validCount})
+            {MODE_META[mode].buttonLabel} ({validCount})
           </Button>
         </DialogFooter>
       </DialogContent>

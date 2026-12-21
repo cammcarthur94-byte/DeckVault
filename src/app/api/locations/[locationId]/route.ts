@@ -34,7 +34,7 @@ export async function GET(
       .maybeSingle(),
     supabase
       .from("inventory_items")
-      .select("*")
+      .select("*, card_catalog:card_catalog(image_url)")
       .eq("business_id", tenant.activeBusiness.id)
       .eq("location_id", locationId)
       .order("card_name", { ascending: true })

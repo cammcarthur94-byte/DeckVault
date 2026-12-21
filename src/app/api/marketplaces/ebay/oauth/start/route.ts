@@ -4,9 +4,9 @@ import { cookies } from "next/headers";
 import { getTenantContext } from "@/lib/tenant/context";
 import { canManageBusinessSettings } from "@/lib/tenant/permissions";
 import {
-  EBAY_OAUTH_SCOPES,
   getEbayConfig,
   getEbayMarketplaceInfo,
+  getEbayOAuthScopes,
 } from "@/lib/marketplaces/ebay";
 
 export async function GET(request: Request) {
@@ -60,7 +60,7 @@ export async function GET(request: Request) {
   authUrl.searchParams.set("client_id", ebay.clientId);
   authUrl.searchParams.set("response_type", "code");
   authUrl.searchParams.set("redirect_uri", ebay.ruName);
-  authUrl.searchParams.set("scope", EBAY_OAUTH_SCOPES);
+  authUrl.searchParams.set("scope", getEbayOAuthScopes());
   authUrl.searchParams.set("state", state);
   if (reconnectConnectionId) {
     authUrl.searchParams.set("prompt", "login");

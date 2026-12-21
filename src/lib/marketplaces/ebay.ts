@@ -133,7 +133,21 @@ export const EBAY_OAUTH_SCOPES_LIST = [
   "https://api.ebay.com/oauth/api_scope/commerce.identity.readonly",
 ] as const;
 
+export const EBAY_ITEM_DRAFT_SCOPE =
+  "https://api.ebay.com/oauth/api_scope/sell.item.draft";
+
 export const EBAY_OAUTH_SCOPES = EBAY_OAUTH_SCOPES_LIST.join(" ");
+
+export function isEbayItemDraftScopeEnabled(): boolean {
+  return (process.env.EBAY_ENABLE_ITEM_DRAFT_SCOPE || "").trim().toLowerCase() === "true";
+}
+
+export function getEbayOAuthScopes(): string {
+  if (isEbayItemDraftScopeEnabled()) {
+    return [...EBAY_OAUTH_SCOPES_LIST, EBAY_ITEM_DRAFT_SCOPE].join(" ");
+  }
+  return EBAY_OAUTH_SCOPES;
+}
 
 export function getEbayCategoryId(gameSlug: string): string {
   // Official eBay Trading Card leaf categories
@@ -314,8 +328,26 @@ function escapeCsv(val: unknown): string {
   return s;
 }
 
+const EBAY_SITE_CSV_META: Record<
+  string,
+  { siteId: string; country: string; currency: string }
+> = {
+  US: { siteId: "US", country: "US", currency: "USD" },
+  EBAY_US: { siteId: "US", country: "US", currency: "USD" },
+  CA: { siteId: "Canada", country: "CA", currency: "CAD" },
+  EBAY_CA: { siteId: "Canada", country: "CA", currency: "CAD" },
+  GB: { siteId: "UK", country: "GB", currency: "GBP" },
+  EBAY_GB: { siteId: "UK", country: "GB", currency: "GBP" },
+  DE: { siteId: "Germany", country: "DE", currency: "EUR" },
+  EBAY_DE: { siteId: "Germany", country: "DE", currency: "EUR" },
+  AU: { siteId: "Australia", country: "AU", currency: "AUD" },
+  EBAY_AU: { siteId: "Australia", country: "AU", currency: "AUD" },
+};
+
 /**
- * Approved Seller Hub / File Exchange CSV export fallback for eBay & other marketplaces.
+ * Approved Seller Hub / File Exchange CSV export for eBay.
+ * Supports both "Add" (live listing upload) and "Draft" (uploads directly into
+ * Seller Hub -> Listings -> Drafts via Seller Hub -> Reports -> Uploads).
  */
 export function exportListingsToMarketplaceCsv(
   listings: Array<{
@@ -327,10 +359,19 @@ export function exportListingsToMarketplaceCsv(
     game_slug?: string;
     condition?: string;
     description?: string;
-  }>
+    image_url?: string | null;
+  }>,
+  options?: {
+    action?: "Add" | "Draft";
+    region?: string | null;
+  }
 ): string {
+  const action = options?.action ?? "Add";
+  const regionKey = (options?.region || "US").trim().toUpperCase();
+  const siteMeta = EBAY_SITE_CSV_META[regionKey] ?? EBAY_SITE_CSV_META.US;
+
   const headers = [
-    "Action(SiteID=US|Country=US|Currency=USD|Version=1193)",
+    `Action(SiteID=${siteMeta.siteId}|Country=${siteMeta.country}|Currency=${siteMeta.currency}|Version=1193)`,
     "CustomLabel",
     "Category",
     "Title",
@@ -338,12 +379,13 @@ export function exportListingsToMarketplaceCsv(
     "StartPrice",
     "Quantity",
     "Format",
+    "PicURL",
     "Description",
   ];
 
   const rows = listings.map((l) =>
     [
-      "Add",
+      action,
       l.sku,
       getEbayCategoryId(l.game_slug || "pokemon"),
       l.title,
@@ -351,6 +393,7 @@ export function exportListingsToMarketplaceCsv(
       l.listing_price.toFixed(2),
       l.quantity,
       "FixedPrice",
+      l.image_url || "",
       l.description || l.title,
     ]
       .map(escapeCsv)

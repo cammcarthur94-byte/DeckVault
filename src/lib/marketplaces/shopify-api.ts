@@ -46,6 +46,13 @@ export interface ShopifyLocation {
   } | null;
 }
 
+export interface ShopifyPublication {
+  id: string;
+  name: string;
+  autoPublish: boolean;
+  catalogId?: string | null;
+}
+
 export interface ShopifyProductNode {
   id: string;
   title: string;
@@ -424,6 +431,145 @@ export async function fetchShopifyLocations(
     return { ok: false, error: res.error };
   }
   return { ok: true, data: res.data.locations.nodes };
+}
+
+export async function fetchShopifyPublications(
+  shopDomain: string,
+  accessToken: string,
+  fetchImpl?: FetchLike
+): Promise<ShopifyApiResult<ShopifyPublication[]>> {
+  const res = await shopifyGraphql<{
+    publications: {
+      nodes: Array<{
+        id: string;
+        autoPublish: boolean;
+        catalog?: {
+          id?: string | null;
+          title?: string | null;
+          apps?: { nodes?: Array<{ title?: string | null }> } | null;
+        } | null;
+      }>;
+    };
+  }>(
+    shopDomain,
+    accessToken,
+    `query PublicationsList {
+      publications(first: 25) {
+        nodes {
+          id
+          autoPublish
+          catalog {
+            id
+            title
+            ... on AppCatalog {
+              apps(first: 1) {
+                nodes {
+                  title
+                }
+              }
+            }
+          }
+        }
+      }
+    }`,
+    {},
+    fetchImpl
+  );
+  if (!res.ok || !res.data?.publications) {
+    return { ok: false, error: res.error };
+  }
+
+  const publications: ShopifyPublication[] = res.data.publications.nodes.map(
+    (node) => {
+      const appTitle = node.catalog?.apps?.nodes?.[0]?.title?.trim() || null;
+      const catalogTitle = node.catalog?.title?.trim() || null;
+      return {
+        id: node.id,
+        name: appTitle || catalogTitle || "Sales Channel",
+        autoPublish: Boolean(node.autoPublish),
+        catalogId: node.catalog?.id ?? null,
+      };
+    }
+  );
+
+  return { ok: true, data: publications };
+}
+
+export async function publishShopifyProductToPublications(
+  shopDomain: string,
+  accessToken: string,
+  productId: string,
+  publicationIds: string[],
+  fetchImpl?: FetchLike
+): Promise<
+  ShopifyApiResult<{
+    availablePublicationsCount: number;
+    resourcePublicationsCount: number;
+  }>
+> {
+  const uniqueIds = Array.from(new Set(publicationIds.filter(Boolean)));
+  if (uniqueIds.length === 0) {
+    return {
+      ok: true,
+      data: { availablePublicationsCount: 0, resourcePublicationsCount: 0 },
+    };
+  }
+
+  const res = await shopifyGraphql<{
+    publishablePublish: {
+      publishable?: {
+        availablePublicationsCount?: { count: number } | null;
+        resourcePublicationsCount?: { count: number } | null;
+      } | null;
+      userErrors: Array<{ field?: string[]; message: string }>;
+    };
+  }>(
+    shopDomain,
+    accessToken,
+    `mutation PublishProductToCatalogs($id: ID!, $input: [PublicationInput!]!) {
+      publishablePublish(id: $id, input: $input) {
+        publishable {
+          availablePublicationsCount { count }
+          resourcePublicationsCount { count }
+        }
+        userErrors { field message }
+      }
+    }`,
+    {
+      id: productId,
+      input: uniqueIds.map((publicationId) => ({ publicationId })),
+    },
+    fetchImpl
+  );
+
+  if (!res.ok || !res.data?.publishablePublish) {
+    return { ok: false, error: res.error };
+  }
+
+  const errs = res.data.publishablePublish.userErrors ?? [];
+  if (errs.length > 0) {
+    return {
+      ok: false,
+      error: {
+        status: 422,
+        code: "SHOPIFY_PUBLISH_CATALOG_ERROR",
+        message: errs.map((e) => e.message).join("; "),
+        retryable: false,
+      },
+    };
+  }
+
+  return {
+    ok: true,
+    data: {
+      availablePublicationsCount:
+        res.data.publishablePublish.publishable?.availablePublicationsCount
+          ?.count ?? uniqueIds.length,
+      resourcePublicationsCount:
+        res.data.publishablePublish.publishable?.resourcePublicationsCount
+          ?.count ?? uniqueIds.length,
+    },
+  };
 }
 
 export async function fetchShopifyProducts(

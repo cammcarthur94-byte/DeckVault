@@ -4,6 +4,7 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import {
+  publishLinkedProductsToShopifyCatalogs,
   syncShopifyInventoryLevels,
   syncShopifyOrdersToDb,
   syncShopifyStoreAndLocations,
@@ -16,6 +17,7 @@ const syncActionSchema = z.object({
     "locations",
     "inventory",
     "orders",
+    "publish_catalogs",
     "full",
     "update_settings",
   ]),
@@ -24,6 +26,7 @@ const syncActionSchema = z.object({
       defaultLocationId: z.string().nullable().optional(),
       defaultProductStatus: z.enum(["ACTIVE", "DRAFT"]).optional(),
       autoSyncInventory: z.boolean().optional(),
+      selectedPublicationIds: z.array(z.string()).optional(),
       listingTemplate: z
         .object({
           templateId: z
@@ -207,6 +210,20 @@ export async function POST(request: Request) {
     if (!invRes.ok) {
       overallOk = false;
       errorMessage = invRes.errors.join("; ") || "Inventory sync had errors.";
+    }
+  }
+
+  if (action === "publish_catalogs" && overallOk) {
+    const pubRes = await publishLinkedProductsToShopifyCatalogs(
+      supabase,
+      businessId,
+      connectionId
+    );
+    summary.catalogs = pubRes;
+    if (!pubRes.ok) {
+      overallOk = false;
+      errorMessage =
+        pubRes.errors.join("; ") || "Failed to publish products to catalogs.";
     }
   }
 

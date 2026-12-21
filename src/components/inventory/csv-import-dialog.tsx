@@ -1,7 +1,5 @@
 "use client";
 
-/* eslint-disable @next/next/no-img-element */
-
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -38,6 +36,8 @@ import type { CatalogCardResult } from "@/lib/scanning/types";
 import { SUPPORTED_GAMES } from "@/lib/config/games";
 import { formatConditionLabel } from "@/components/scanning/types";
 import { TableEmptyRow } from "@/components/shared/table-empty-row";
+import { CardPreview } from "@/components/shared/card-preview";
+import { EnlargeableCardThumbnail } from "@/components/shared/card-image-lightbox";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
@@ -1289,10 +1289,14 @@ export function CsvImportDialog({
                               className="flex gap-2 rounded-md border p-2 text-[11px]"
                             >
                               {candidate.card.imageUrl ? (
-                                <img
+                                <EnlargeableCardThumbnail
                                   src={candidate.card.imageUrl}
                                   alt={candidate.card.cardName}
-                                  className="h-24 w-auto rounded object-contain"
+                                  title={candidate.card.cardName}
+                                  subtitle={`${candidate.card.setCode ? `${candidate.card.setCode} · ` : ""}${candidate.card.setName} · #${candidate.card.cardNumber ?? "?"}`}
+                                  label="Catalog Candidate"
+                                  className="h-24"
+                                  imgClassName="h-24 w-auto object-contain"
                                 />
                               ) : (
                                 <div className="flex h-24 w-16 items-center justify-center rounded bg-muted text-[10px] text-muted-foreground">
@@ -1372,7 +1376,15 @@ export function CsvImportDialog({
                               className="flex gap-2 rounded-md border p-2 text-[11px]"
                             >
                               {card.imageUrl ? (
-                                <img src={card.imageUrl} alt={card.cardName} className="h-20 w-auto object-contain" />
+                                <EnlargeableCardThumbnail
+                                  src={card.imageUrl}
+                                  alt={card.cardName}
+                                  title={card.cardName}
+                                  subtitle={`${card.setCode ? `${card.setCode} · ` : ""}${card.setName} · #${card.cardNumber ?? "?"}`}
+                                  label="Catalog Search Result"
+                                  className="h-20"
+                                  imgClassName="h-20 w-auto object-contain"
+                                />
                               ) : (
                                 <div className="flex h-20 w-14 items-center justify-center rounded bg-muted text-[10px]">
                                   No image
@@ -1998,10 +2010,14 @@ export function CsvImportDialog({
                               className="flex gap-2 rounded-md border p-2"
                             >
                               {candidate.card.imageUrl ? (
-                                <img
+                                <EnlargeableCardThumbnail
                                   src={candidate.card.imageUrl}
                                   alt={candidate.card.cardName}
-                                  className="h-24 w-auto rounded object-contain"
+                                  title={candidate.card.cardName}
+                                  subtitle={`${candidate.card.setCode ? `${candidate.card.setCode} · ` : ""}${candidate.card.setName} · #${candidate.card.cardNumber ?? "?"}`}
+                                  label="Catalog Candidate"
+                                  className="h-24"
+                                  imgClassName="h-24 w-auto object-contain"
                                 />
                               ) : (
                                 <div className="flex h-24 w-16 items-center justify-center rounded bg-muted text-[10px] text-muted-foreground">
@@ -2078,7 +2094,15 @@ export function CsvImportDialog({
                               className="flex gap-2 rounded-md border p-2 text-[11px]"
                             >
                               {card.imageUrl ? (
-                                <img src={card.imageUrl} alt={card.cardName} className="h-20 w-auto object-contain" />
+                                <EnlargeableCardThumbnail
+                                  src={card.imageUrl}
+                                  alt={card.cardName}
+                                  title={card.cardName}
+                                  subtitle={`${card.setCode ? `${card.setCode} · ` : ""}${card.setName} · #${card.cardNumber ?? "?"}`}
+                                  label="Catalog Search Result"
+                                  className="h-20"
+                                  imgClassName="h-20 w-auto object-contain"
+                                />
                               ) : (
                                 <div className="flex h-20 w-14 items-center justify-center rounded bg-muted text-[10px]">
                                   No image
@@ -2716,7 +2740,15 @@ function PreviewTable({
                   </Badge>
                   <p className="mt-1 text-[10px] text-muted-foreground">Row {row.rowIndex}</p>
                 </td>
-                <td className="px-2 py-2 min-w-40 font-medium">{row.cardName || "—"}</td>
+                <td className="px-2 py-2 min-w-44">
+                  <CardPreview
+                    imageUrl={row.imageUrl || row.match.bestMatch?.imageUrl}
+                    primaryLabel="Card Image"
+                    title={row.cardName || "—"}
+                    wrapTitle
+                    hidePlaceholder
+                  />
+                </td>
                 <td className="px-2 py-2 uppercase text-[10px]">{row.gameSlug || "—"}</td>
                 <td className="px-2 py-2 min-w-28">
                   {row.setName || row.setCode || "—"}

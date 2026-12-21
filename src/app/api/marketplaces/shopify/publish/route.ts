@@ -4,6 +4,11 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import { publishInventoryItemToShopify } from "@/lib/marketplaces/shopify-workflows";
+import {
+  getConnectionListingLimitStatus,
+  getListingLimitBlockMessage,
+} from "@/lib/marketplaces/listing-limits";
+import type { MarketplaceConnectionRecord } from "@/lib/marketplaces/types";
 
 const publishSchema = z.object({
   connectionId: z.string().uuid(),
@@ -43,11 +48,50 @@ export async function POST(request: Request) {
     parsed.data;
   const businessId = tenant.activeBusiness.id;
 
+  // Enforce listing limits for this Shopify connection
+  const { data: connection } = await supabase
+    .from("marketplace_connections")
+    .select("id, provider, region, settings, account_identifier, shop_domain")
+    .eq("id", connectionId)
+    .eq("business_id", businessId)
+    .maybeSingle();
+
+  if (connection) {
+    const limitStatus = await getConnectionListingLimitStatus(
+      supabase,
+      businessId,
+      connection as Pick<
+        MarketplaceConnectionRecord,
+        "id" | "provider" | "region" | "settings" | "account_identifier" | "shop_domain"
+      >
+    );
+    if (
+      limitStatus.effectiveRemaining !== null &&
+      inventoryItemIds.length > limitStatus.effectiveRemaining
+    ) {
+      const baseMsg =
+        limitStatus.effectiveRemaining <= 0
+          ? getListingLimitBlockMessage(limitStatus, "Shopify")
+          : `Cannot publish ${inventoryItemIds.length} products to Shopify: only ${limitStatus.effectiveRemaining} listing${limitStatus.effectiveRemaining === 1 ? "" : "s"} remaining in the current limit period.`;
+      return NextResponse.json(
+        {
+          ok: false,
+          error: `${baseMsg} Modify your listing limits to continue.`,
+          limitExceeded: true,
+          limitStatus,
+        },
+        { status: 429 }
+      );
+    }
+  }
+
   const results: Array<{
     inventoryItemId: string;
     ok: boolean;
     action?: "created" | "updated";
     shopifyProductId?: string;
+    publishedToCatalogs?: boolean;
+    publishWarning?: string | null;
     error?: string;
   }> = [];
 
@@ -68,12 +112,29 @@ export async function POST(request: Request) {
       ok: res.ok,
       action: res.action,
       shopifyProductId: res.shopifyProductId,
+      publishedToCatalogs: res.publishedToCatalogs,
+      publishWarning: res.publishWarning ?? null,
       error: res.error,
     });
   }
 
   const succeeded = results.filter((r) => r.ok).length;
   const failed = results.length - succeeded;
+
+  if (succeeded > 0 && connection) {
+    const nowIso = new Date().toISOString();
+    await supabase.from("marketplace_sync_logs").insert({
+      business_id: businessId,
+      connection_id: connectionId,
+      provider: "shopify",
+      sync_type: "listings",
+      status: "completed",
+      items_processed: succeeded,
+      items_failed: failed,
+      details: { kind: "shopify_publish", succeeded, failed },
+      completed_at: nowIso,
+    });
+  }
 
   return NextResponse.json({
     ok: failed === 0,

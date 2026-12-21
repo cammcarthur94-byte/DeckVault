@@ -9,12 +9,15 @@ export const SHOPIFY_API_VERSION = "2026-04";
 /**
  * Official approved Shopify Admin API scopes required for DeckLedger:
  * - Products & variants publishing/updating
+ * - Sales channel & catalog publishing (Online Store, Shop, Markets)
  * - Inventory & fulfillment locations synchronization
  * - Order retrieval & fulfillment tracking
  */
 export const SHOPIFY_OAUTH_SCOPES_LIST = [
   "read_products",
   "write_products",
+  "read_publications",
+  "write_publications",
   "read_inventory",
   "write_inventory",
   "read_locations",

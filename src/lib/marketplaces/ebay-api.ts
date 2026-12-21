@@ -1,8 +1,8 @@
 import { withExponentialBackoff } from "@/lib/reliability/retry";
 import {
-  EBAY_OAUTH_SCOPES,
   getEbayConfig,
   getEbayMarketplaceInfo,
+  getEbayOAuthScopes,
 } from "@/lib/marketplaces/ebay";
 import type {
   EbayFulfillmentPolicyDetails,
@@ -247,7 +247,7 @@ export async function refreshEbayAccessToken(
     body: new URLSearchParams({
       grant_type: "refresh_token",
       refresh_token: refreshToken,
-      scope: EBAY_OAUTH_SCOPES,
+      scope: getEbayOAuthScopes(),
     }),
     cache: "no-store",
   });
@@ -789,6 +789,124 @@ export async function publishEbayOffer(params: {
     ok: true,
     status: res.status,
     data: { listingId: res.data.listingId },
+  };
+}
+
+export async function withdrawEbayOffer(params: {
+  accessToken: string;
+  marketplaceId: string;
+  offerId: string;
+  fetchImpl?: FetchLike;
+}): Promise<EbayApiResult<{ listingId?: string }>> {
+  return ebayApiRequest<{ listingId?: string }>(
+    `/sell/inventory/v1/offer/${encodeURIComponent(params.offerId)}/withdraw`,
+    {
+      method: "POST",
+      accessToken: params.accessToken,
+      marketplaceId: params.marketplaceId,
+      fetchImpl: params.fetchImpl,
+    }
+  );
+}
+
+/**
+ * eBay Sell Listing API (Limited Release / Beta): creates a Seller Hub draft
+ * directly inside Seller Hub -> Listings -> Drafts.
+ * Requires the `https://api.ebay.com/oauth/api_scope/sell.item.draft` scope
+ * (approved by eBay Developer/Partner Support + EBAY_ENABLE_ITEM_DRAFT_SCOPE=true).
+ */
+export async function createEbayItemDraft(params: {
+  accessToken: string;
+  marketplaceId: string;
+  sku: string;
+  title: string;
+  description: string;
+  categoryId: string;
+  condition: string;
+  price: number;
+  currency: string;
+  aspects?: Record<string, string[]>;
+  imageUrls?: string[];
+  fetchImpl?: FetchLike;
+}): Promise<
+  EbayApiResult<{
+    itemDraftId: string;
+    sellFlowNativeUri?: string;
+    sellFlowUrl?: string;
+  }>
+> {
+  const mp = getEbayMarketplaceInfo(params.marketplaceId).marketplaceId;
+  const res = await ebayApiRequest<{
+    itemDraftId?: string;
+    sellFlowNativeUri?: string;
+    sellFlowUrl?: string;
+  }>("/sell/listing/v1_beta/item_draft", {
+    method: "POST",
+    accessToken: params.accessToken,
+    marketplaceId: mp,
+    body: {
+      categoryId: params.categoryId,
+      condition: params.condition,
+      format: "FIXED_PRICE",
+      pricingSummary: {
+        price: {
+          value: params.price.toFixed(2),
+          currency: params.currency,
+        },
+      },
+      product: {
+        title: params.title,
+        description: params.description,
+        ...(params.aspects && Object.keys(params.aspects).length > 0
+          ? { aspects: params.aspects }
+          : {}),
+        ...(params.imageUrls && params.imageUrls.length > 0
+          ? { imageUrls: params.imageUrls }
+          : {}),
+      },
+      sku: params.sku,
+    },
+    fetchImpl: params.fetchImpl,
+  });
+
+  if (!res.ok) {
+    const isScopeBlocked =
+      res.status === 403 ||
+      res.status === 401 ||
+      (res.error?.message ?? "").toLowerCase().includes("access denied") ||
+      (res.error?.message ?? "").toLowerCase().includes("insufficient");
+
+    return {
+      ok: false,
+      status: res.status,
+      error: {
+        ...(res.error ?? { status: res.status, message: "Could not create Seller Hub draft." }),
+        message: isScopeBlocked
+          ? "eBay Seller Hub Drafts API (/item_draft) requires eBay Limited Release approval for the sell.item.draft scope (and EBAY_ENABLE_ITEM_DRAFT_SCOPE=true). Use 'Stage Unpublished Offer' or 'Export eBay Drafts CSV' instead."
+          : res.error?.message || "Could not create Seller Hub draft.",
+      },
+    };
+  }
+
+  if (!res.data?.itemDraftId) {
+    return {
+      ok: false,
+      status: res.status,
+      error: {
+        status: res.status,
+        message: "eBay did not return an itemDraftId.",
+      },
+    };
+  }
+
+  return {
+    ok: true,
+    status: res.status,
+    data: {
+      itemDraftId: res.data.itemDraftId,
+      sellFlowNativeUri: res.data.sellFlowNativeUri,
+      sellFlowUrl: res.data.sellFlowUrl,
+    },
   };
 }
 

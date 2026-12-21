@@ -4,10 +4,8 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Archive,
-  ArrowLeft,
   CheckCircle2,
   Copy,
-  Download,
   ExternalLink,
   Gauge,
   Layers,
@@ -23,7 +21,6 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Star,
-  Trash2,
 } from "lucide-react";
 import {
   EBAY_MARKETPLACES,
@@ -42,8 +39,16 @@ import type {
   SellingProfilePricingStrategy,
 } from "@/lib/marketplaces/types";
 import type { EbayInventoryLocation } from "@/lib/marketplaces/ebay-api";
+import { ConnectionHeader } from "@/components/marketplaces/connection-header";
+import {
+  formatFullDateTime,
+  formatRelativeSync,
+} from "@/components/marketplaces/connection-status-badge";
 import { MarketplaceIcon } from "@/components/marketplaces/marketplace-icon";
+import { RemoveConnectionDialog } from "@/components/marketplaces/remove-connection-dialog";
 import { ListingLimitsFields } from "@/components/marketplaces/listing-limits-fields";
+import { Switch } from "@/components/ui/switch";
+import { cn } from "@/lib/utils";
 import {
   formatListingLimitsSummary,
   getListingLimitBlockMessage,
@@ -206,8 +211,9 @@ export function EbaySettingsPanel({
   const [listingLimitStatus, setListingLimitStatus] =
     useState<ListingLimitStatus | null>(null);
 
-  // Disconnect confirmation
+  // Disconnect & Remove confirmations
   const [confirmDisconnectOpen, setConfirmDisconnectOpen] = useState(false);
+  const [confirmRemoveOpen, setConfirmRemoveOpen] = useState(false);
 
   const loadDetails = useCallback(async () => {
     try {
@@ -506,11 +512,34 @@ export function EbaySettingsPanel({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "disconnect" }),
       });
-      if (res.ok) {
-        setConfirmDisconnectOpen(false);
-        onConnectionChanged();
-        onBack();
+      if (!res.ok) {
+        const j = await res.json().catch(() => ({}));
+        setError(j.error || "Could not disconnect eBay account.");
+        return;
       }
+      setConfirmDisconnectOpen(false);
+      onConnectionChanged();
+      onBack();
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleRemoveConnection() {
+    setBusy("remove");
+    setError(null);
+    try {
+      const res = await fetch(`/api/marketplaces/${connection.id}`, {
+        method: "DELETE",
+      });
+      if (!res.ok) {
+        const j = await res.json().catch(() => ({}));
+        setError(j.error || "Could not remove eBay connection.");
+        return;
+      }
+      setConfirmRemoveOpen(false);
+      onConnectionChanged();
+      onBack();
     } finally {
       setBusy(null);
     }
@@ -774,102 +803,34 @@ export function EbaySettingsPanel({
   return (
     <div className="space-y-5">
       {/* Header Bar */}
-      <div className="rounded-xl border bg-card p-4 shadow-xs">
-        <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-          <div className="flex min-w-0 items-start gap-3">
-            <Button
-              type="button"
-              variant="outline"
-              size="icon-sm"
-              onClick={onBack}
-              aria-label="Back to all marketplaces"
-              className="mt-0.5 shrink-0"
-            >
-              <ArrowLeft className="h-4 w-4" />
-            </Button>
-            <MarketplaceIcon provider="ebay" size="lg" />
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="truncate text-lg font-semibold">
-                  {connection.account_identifier || `eBay (${connection.region})`}
-                </h2>
-                <Badge
-                  variant={
-                    connection.status === "connected"
-                      ? "default"
-                      : connection.status === "error"
-                        ? "destructive"
-                        : "secondary"
-                  }
-                  className="capitalize text-[10px]"
-                >
-                  {connection.status.replace(/_/g, " ")}
-                </Badge>
-                <Badge variant="outline" className="uppercase text-[10px]">
-                  {connection.environment || "sandbox"}
-                </Badge>
-              </div>
-              <p className="mt-0.5 text-xs text-muted-foreground">
-                eBay integration settings · {getEbayMarketplaceInfo(connection.region).label} · Last synced:{" "}
-                {formatDateTime(connection.last_synced_at)}
-              </p>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              type="button"
-              size="icon-sm"
-              variant="outline"
-              nativeButton={false}
-              aria-label="Export eBay CSV"
-              title="Export eBay CSV"
-              render={<a href={"/api/listings/export?provider=ebay"} download />}
-            >
-              <Download className="h-3.5 w-3.5" />
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={busy !== null}
-              onClick={handleRefreshHealth}
-            >
-              {busy === "health" ? (
-                <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
-              )}
-              Refresh Connection
-            </Button>
-            {ebayOAuthReady && (
-              <Button
-                size="sm"
-                variant="outline"
-                nativeButton={false}
-                render={
-                  <a
-                    href={`/api/marketplaces/ebay/oauth/start?region=${connection.region}&connectionId=${connection.id}`}
-                  />
-                }
-              >
-                <ExternalLink className="mr-1.5 h-3.5 w-3.5" />
-                Reconnect OAuth
-              </Button>
-            )}
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              className="text-destructive hover:text-destructive"
-              onClick={() => setConfirmDisconnectOpen(true)}
-            >
-              <Trash2 className="mr-1.5 h-3.5 w-3.5" />
-              Disconnect
-            </Button>
-          </div>
-        </div>
-      </div>
+      <ConnectionHeader
+        connection={connection}
+        title={connection.account_identifier || `eBay (${connection.region})`}
+        subtitle={`eBay · ${getEbayMarketplaceInfo(connection.region).label}`}
+        badges={[
+          {
+            label: connection.environment || "sandbox",
+            variant: "outline",
+            uppercase: true,
+          },
+        ]}
+        exportCsvHref="/api/listings/export?provider=ebay"
+        externalHref={{
+          href: "https://www.ebay.com/sh/ovw",
+          label: "Open eBay Seller Hub",
+        }}
+        reconnectHref={
+          ebayOAuthReady
+            ? `/api/marketplaces/ebay/oauth/start?region=${connection.region}&connectionId=${connection.id}`
+            : undefined
+        }
+        onBack={onBack}
+        onRefresh={handleRefreshHealth}
+        refreshing={busy === "health"}
+        busy={busy !== null}
+        onDisconnect={() => setConfirmDisconnectOpen(true)}
+        onRemove={() => setConfirmRemoveOpen(true)}
+      />
 
       {(connection.auth_error || error) && (
         <Alert variant="destructive">
@@ -1024,29 +985,34 @@ export function EbaySettingsPanel({
                     return (
                       <div
                         key={mp.marketplaceId}
-                        className="flex items-center justify-between rounded-md border px-3 py-2 text-xs"
+                        className={cn(
+                          "flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-xs transition-colors",
+                          checked ? "border-primary/25 bg-primary/5" : "bg-card"
+                        )}
                       >
-                        <label className="flex items-center gap-2.5 cursor-pointer select-none">
-                          <input
-                            type="checkbox"
+                        <div className="flex min-w-0 items-center gap-3">
+                          <Switch
+                            aria-label={`Enable ${mp.label}`}
                             checked={checked}
                             disabled={busy === "marketplaces"}
-                            onChange={() =>
+                            onCheckedChange={() =>
                               handleToggleMarketplace(mp.marketplaceId)
                             }
                           />
-                          <div>
-                            <p className="font-medium">{mp.label}</p>
+                          <div className="min-w-0">
+                            <p className="truncate font-medium text-foreground">
+                              {mp.label}
+                            </p>
                             <p className="text-[11px] text-muted-foreground">
-                              {count} cached policies
+                              {count} cached {count === 1 ? "policy" : "policies"}
                             </p>
                           </div>
-                        </label>
+                        </div>
                         <a
                           href={mp.sellerHubPoliciesUrl}
                           target="_blank"
                           rel="noreferrer"
-                          className="text-[11px] text-muted-foreground hover:text-foreground inline-flex items-center gap-1"
+                          className="inline-flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground transition-colors hover:text-foreground"
                         >
                           Seller Hub <ExternalLink className="h-3 w-3" />
                         </a>
@@ -1547,21 +1513,21 @@ export function EbaySettingsPanel({
           {/* TAB 5: LISTING PREFERENCES */}
           {activeTab === "preferences" && (
             <Card className="shadow-xs">
-              <CardHeader className="pb-3">
+              <CardHeader className="border-b pb-3">
                 <CardTitle className="text-sm">Default Listing Preferences</CardTitle>
                 <CardDescription className="text-xs">
                   Account-wide defaults applied when generating eBay listing previews.
                 </CardDescription>
               </CardHeader>
-              <CardContent>
-                <form onSubmit={handleSavePreferences} className="space-y-4 max-w-lg">
-                  <div className="space-y-1">
+              <CardContent className="pt-4">
+                <form onSubmit={handleSavePreferences} className="max-w-xl space-y-4">
+                  <div className="space-y-1.5">
                     <Label className="text-xs">Default Trading Card Category</Label>
                     <Select
                       value={prefDefaultCategory}
                       onValueChange={(v) => v && setPrefDefaultCategory(v)}
                     >
-                      <SelectTrigger className="h-8 text-xs w-full">
+                      <SelectTrigger className="h-9 w-full text-xs">
                         <SelectValue>
                           {CATEGORY_OPTIONS.find((c) => c.value === prefDefaultCategory)
                             ?.label ?? prefDefaultCategory}
@@ -1577,30 +1543,48 @@ export function EbaySettingsPanel({
                     </Select>
                   </div>
 
-                  <label className="flex items-center gap-2 text-xs cursor-pointer">
-                    <input
-                      type="checkbox"
+                  <div className="flex items-center justify-between gap-4 rounded-lg border p-3.5 text-xs">
+                    <div className="space-y-0.5">
+                      <p className="font-medium text-foreground">
+                        Auto-deduct stock on eBay order sync
+                      </p>
+                      <p className="text-[11px] text-muted-foreground">
+                        Automatically deduct DeckLedger stock when eBay orders sync.
+                      </p>
+                    </div>
+                    <Switch
+                      aria-label="Automatically deduct DeckLedger stock when eBay orders sync"
                       checked={prefAutoSyncStock}
-                      onChange={(e) => setPrefAutoSyncStock(e.target.checked)}
+                      onCheckedChange={setPrefAutoSyncStock}
                     />
-                    <span>
-                      Automatically deduct DeckLedger stock when eBay orders sync
-                    </span>
-                  </label>
+                  </div>
 
-                  <label className="flex items-center gap-2 text-xs cursor-pointer">
-                    <input
-                      type="checkbox"
+                  <div className="flex items-center justify-between gap-4 rounded-lg border p-3.5 text-xs">
+                    <div className="space-y-0.5">
+                      <p className="font-medium text-foreground">
+                        Include internal SKU in descriptions
+                      </p>
+                      <p className="text-[11px] text-muted-foreground">
+                        Append your DeckLedger SKU to generated eBay listing descriptions.
+                      </p>
+                    </div>
+                    <Switch
+                      aria-label="Include internal SKU in generated listing descriptions"
                       checked={prefIncludeSkuInDesc}
-                      onChange={(e) => setPrefIncludeSkuInDesc(e.target.checked)}
+                      onCheckedChange={setPrefIncludeSkuInDesc}
                     />
-                    <span>Include internal SKU in generated listing descriptions</span>
-                  </label>
+                  </div>
 
-                  <Button type="submit" size="sm" disabled={busy !== null}>
-                    <Save className="mr-1.5 h-3.5 w-3.5" />
-                    Save Listing Preferences
-                  </Button>
+                  <div className="border-t pt-4">
+                    <Button type="submit" size="sm" disabled={busy !== null}>
+                      {busy === "preferences" ? (
+                        <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Save className="mr-1.5 h-3.5 w-3.5" />
+                      )}
+                      Save Listing Preferences
+                    </Button>
+                  </div>
                 </form>
               </CardContent>
             </Card>
@@ -1684,97 +1668,138 @@ export function EbaySettingsPanel({
           {/* TAB 7: SYNCHRONIZATION */}
           {activeTab === "sync" && (
             <div className="space-y-4">
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
+              <div className="grid gap-3 md:grid-cols-3">
+                <button
                   type="button"
-                  size="sm"
                   disabled={busy !== null}
                   onClick={handleSyncOrders}
+                  className="flex flex-col items-start gap-2 rounded-xl border bg-card p-4 text-left shadow-2xs transition-all hover:border-primary/40 hover:shadow-xs disabled:opacity-60"
                 >
-                  {busy === "sync_orders" ? (
-                    <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
-                  )}
-                  Sync eBay Orders (14d)
-                </Button>
-                <Button
+                  <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                    {busy === "sync_orders" ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <RefreshCw className="h-4 w-4" />
+                    )}
+                  </span>
+                  <div>
+                    <p className="text-sm font-semibold">Sync eBay Orders (14d)</p>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      Import recent Fulfillment API orders and update stock.
+                    </p>
+                  </div>
+                </button>
+
+                <button
                   type="button"
-                  size="sm"
-                  variant="outline"
                   disabled={busy !== null}
                   onClick={() => handleSyncPolicies()}
+                  className="flex flex-col items-start gap-2 rounded-xl border bg-card p-4 text-left shadow-2xs transition-all hover:border-primary/40 hover:shadow-xs disabled:opacity-60"
                 >
-                  Sync All Policies
-                </Button>
-                <Button
+                  <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-sky-500/10 text-sky-600 dark:text-sky-400">
+                    {busy === "sync_policies" ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Layers className="h-4 w-4" />
+                    )}
+                  </span>
+                  <div>
+                    <p className="text-sm font-semibold">Sync All Policies</p>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      Refresh fulfillment, return, and payment policies from eBay.
+                    </p>
+                  </div>
+                </button>
+
+                <button
                   type="button"
-                  size="sm"
-                  variant="outline"
                   disabled={busy !== null}
                   onClick={handleRefreshHealth}
+                  className="flex flex-col items-start gap-2 rounded-xl border bg-card p-4 text-left shadow-2xs transition-all hover:border-primary/40 hover:shadow-xs disabled:opacity-60"
                 >
-                  Run Health Check
-                </Button>
+                  <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
+                    {busy === "health" ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <ShieldCheck className="h-4 w-4" />
+                    )}
+                  </span>
+                  <div>
+                    <p className="text-sm font-semibold">Run Health Check</p>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      Verify seller identity and refresh encrypted OAuth tokens.
+                    </p>
+                  </div>
+                </button>
               </div>
 
-              <div className="overflow-x-auto rounded-md border">
-                <table className="w-full text-xs">
-                  <thead className="border-b bg-muted/50 text-[11px] text-muted-foreground">
-                    <tr>
-                      <th className="px-3 py-2 text-left font-medium">Type</th>
-                      <th className="px-3 py-2 text-left font-medium">Status</th>
-                      <th className="px-3 py-2 text-right font-medium">Processed</th>
-                      <th className="px-3 py-2 text-right font-medium">Failed</th>
-                      <th className="px-3 py-2 text-left font-medium">Started</th>
-                      <th className="px-3 py-2 text-left font-medium">Notes / Error</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y">
-                    {syncLogs.length === 0 ? (
-                      <TableEmptyRow
-                        colSpan={6}
-                        title="No synchronization runs recorded yet"
-                        description="Run a sync or health check to see activity here."
-                      />
-                    ) : (
-                      syncLogs.map((log) => (
-                        <tr key={log.id}>
-                          <td className="px-3 py-2 capitalize font-medium">
-                            {log.sync_type.replace("_", " ")}
-                          </td>
-                          <td className="px-3 py-2">
-                            <Badge
-                              variant={
-                                log.status === "completed"
-                                  ? "default"
-                                  : log.status === "failed"
-                                    ? "destructive"
-                                    : "secondary"
-                              }
-                              className="text-[10px] capitalize"
-                            >
-                              {log.status}
-                            </Badge>
-                          </td>
-                          <td className="px-3 py-2 text-right tabular-nums">
-                            {log.items_processed}
-                          </td>
-                          <td className="px-3 py-2 text-right tabular-nums">
-                            {log.items_failed}
-                          </td>
-                          <td className="px-3 py-2 text-[11px] text-muted-foreground whitespace-nowrap">
-                            {formatDateTime(log.started_at)}
-                          </td>
-                          <td className="px-3 py-2 text-[11px] text-muted-foreground max-w-xs truncate">
-                            {log.error_message || "OK"}
-                          </td>
+              <Card className="shadow-xs">
+                <CardHeader className="border-b pb-3">
+                  <CardTitle className="text-sm">Synchronization History</CardTitle>
+                </CardHeader>
+                <CardContent className="p-0">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs">
+                      <thead className="border-b bg-muted/40 text-[11px] text-muted-foreground">
+                        <tr>
+                          <th className="px-4 py-2.5 text-left font-medium">Type</th>
+                          <th className="px-3 py-2.5 text-left font-medium">Status</th>
+                          <th className="px-3 py-2.5 text-right font-medium">Processed</th>
+                          <th className="px-3 py-2.5 text-right font-medium">Failed</th>
+                          <th className="px-3 py-2.5 text-left font-medium">Started</th>
+                          <th className="px-4 py-2.5 text-left font-medium">Notes / Error</th>
                         </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
+                      </thead>
+                      <tbody className="divide-y">
+                        {syncLogs.length === 0 ? (
+                          <TableEmptyRow
+                            colSpan={6}
+                            title="No synchronization runs recorded yet"
+                            description="Run a sync or health check to see activity here."
+                          />
+                        ) : (
+                          syncLogs.map((log) => (
+                            <tr key={log.id} className="transition-colors hover:bg-muted/25">
+                              <td className="px-4 py-2.5 font-medium capitalize">
+                                {log.sync_type.replace("_", " ")}
+                              </td>
+                              <td className="px-3 py-2.5">
+                                <span
+                                  className={cn(
+                                    "inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium capitalize leading-none",
+                                    log.status === "completed"
+                                      ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                                      : log.status === "failed"
+                                        ? "border-destructive/30 bg-destructive/10 text-destructive"
+                                        : "border-border bg-muted/60 text-muted-foreground"
+                                  )}
+                                >
+                                  {log.status}
+                                </span>
+                              </td>
+                              <td className="px-3 py-2.5 text-right tabular-nums">
+                                {log.items_processed}
+                              </td>
+                              <td className="px-3 py-2.5 text-right tabular-nums">
+                                {log.items_failed}
+                              </td>
+                              <td
+                                className="px-3 py-2.5 text-[11px] text-muted-foreground whitespace-nowrap"
+                                title={formatFullDateTime(log.started_at)}
+                              >
+                                {formatRelativeSync(log.started_at)}
+                              </td>
+                              <td className="max-w-xs truncate px-4 py-2.5 text-[11px] text-muted-foreground">
+                                {log.error_message || "OK"}
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </CardContent>
+              </Card>
             </div>
           )}
         </>
@@ -2306,6 +2331,17 @@ export function EbaySettingsPanel({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      {/* REMOVE CONNECTION CONFIRMATION DIALOG */}
+      <RemoveConnectionDialog
+        connection={connection}
+        providerName="eBay"
+        open={confirmRemoveOpen}
+        busy={busy === "remove"}
+        onOpenChange={(open) => {
+          if (!open && busy !== "remove") setConfirmRemoveOpen(false);
+        }}
+        onConfirm={handleRemoveConnection}
+      />
     </div>
   );
 }

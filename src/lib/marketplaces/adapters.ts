@@ -17,6 +17,7 @@ export interface ExportListingRow {
   estimated_market_value: number | null;
   currency: string;
   description?: string;
+  image_url?: string | null;
 }
 
 const CONDITION_MAP_TCGPLAYER: Record<string, string> = {
@@ -375,9 +376,33 @@ export function exportWooCommerceCsv(rows: ExportListingRow[]): string {
   return [headers.join(","), ...lines].join("\n");
 }
 
+export function exportEbaySellerHubDraftsCsv(
+  rows: ExportListingRow[],
+  region?: string | null
+): { csv: string; filename: string } {
+  return {
+    csv: exportListingsToMarketplaceCsv(
+      rows.map((r) => ({
+        sku: r.sku,
+        title: r.title,
+        listing_price: r.listing_price,
+        currency: r.currency,
+        quantity: r.quantity,
+        game_slug: r.game_slug,
+        condition: r.condition,
+        description: r.description,
+        image_url: r.image_url ?? null,
+      })),
+      { action: "Draft", region }
+    ),
+    filename: "deckledger-ebay-sellerhub-drafts.csv",
+  };
+}
+
 export function exportListingsForProvider(
   provider: MarketplaceProvider,
-  rows: ExportListingRow[]
+  rows: ExportListingRow[],
+  options?: { ebayAction?: "Add" | "Draft"; ebayRegion?: string | null }
 ): { csv: string; filename: string } {
   switch (provider) {
     case "tcgplayer":
@@ -421,7 +446,8 @@ export function exportListingsForProvider(
         filename: "deckledger-woocommerce-products.csv",
       };
     case "ebay":
-    default:
+    default: {
+      const action = options?.ebayAction ?? "Add";
       return {
         csv: exportListingsToMarketplaceCsv(
           rows.map((r) => ({
@@ -433,9 +459,15 @@ export function exportListingsForProvider(
             game_slug: r.game_slug,
             condition: r.condition,
             description: r.description,
-          }))
+            image_url: r.image_url ?? null,
+          })),
+          { action, region: options?.ebayRegion }
         ),
-        filename: "deckledger-ebay-sellerhub.csv",
+        filename:
+          action === "Draft"
+            ? "deckledger-ebay-sellerhub-drafts.csv"
+            : "deckledger-ebay-sellerhub.csv",
       };
+    }
   }
 }

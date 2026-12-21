@@ -6,10 +6,12 @@ import {
 import {
   computeEbayChallengeResponse,
   computeProfilePrice,
+  exportListingsToMarketplaceCsv,
   getEbayMarketplaceInfo,
   mapConditionToEbayInventoryCondition,
 } from "@/lib/marketplaces/ebay";
 import {
+  createEbayItemDraft,
   fetchEbayPoliciesForMarketplace,
   type FetchLike,
 } from "@/lib/marketplaces/ebay-api";
@@ -328,5 +330,76 @@ describe("Phase 1 eBay Marketplace Integration", () => {
         "https://deckvault-cameron-0004.vercel.app/api/marketplaces/ebay/notifications/account-deletion"
       )
     ).toBe(hash);
+  });
+
+  it("exports Seller Hub Drafts CSV with Draft action, regional SiteID, and PicURL", () => {
+    const csv = exportListingsToMarketplaceCsv(
+      [
+        {
+          sku: "DL-POK-001",
+          title: "Pikachu #65/202 Sword & Shield NM",
+          listing_price: 2.5,
+          currency: "CAD",
+          quantity: 1,
+          game_slug: "pokemon",
+          image_url: "https://example.com/pikachu.jpg",
+          description: "Card: Pikachu",
+        },
+      ],
+      { action: "Draft", region: "CA" }
+    );
+    const lines = csv.split("\n");
+    expect(lines[0]).toContain("Action(SiteID=Canada|Country=CA|Currency=CAD|Version=1193)");
+    expect(lines[0]).toContain("PicURL");
+    expect(lines[1]).toMatch(/^Draft,DL-POK-001,183454,/);
+    expect(lines[1]).toContain("https://example.com/pikachu.jpg");
+  });
+
+  it("calls eBay Listing API /sell/listing/v1_beta/item_draft and handles 403 scope errors gracefully", async () => {
+    const okFetch: FetchLike = async (input, init) => {
+      expect(String(input)).toContain("/sell/listing/v1_beta/item_draft");
+      expect(init?.method).toBe("POST");
+      return new Response(
+        JSON.stringify({
+          itemDraftId: "DRAFT-12345",
+          sellFlowUrl: "https://www.ebay.com/sl/list?draftId=DRAFT-12345",
+        }),
+        { status: 201 }
+      );
+    };
+    const okRes = await createEbayItemDraft({
+      accessToken: "token",
+      marketplaceId: "EBAY_US",
+      sku: "DL-POK-001",
+      title: "Pikachu NM",
+      description: "Card: Pikachu",
+      categoryId: "183454",
+      condition: "LIKE_NEW",
+      price: 5.0,
+      currency: "USD",
+      fetchImpl: okFetch,
+    });
+    expect(okRes.ok).toBe(true);
+    expect(okRes.data?.itemDraftId).toBe("DRAFT-12345");
+
+    const forbiddenFetch: FetchLike = async () =>
+      new Response(
+        JSON.stringify({ errors: [{ message: "Access denied" }] }),
+        { status: 403 }
+      );
+    const errRes = await createEbayItemDraft({
+      accessToken: "token",
+      marketplaceId: "EBAY_US",
+      sku: "DL-POK-001",
+      title: "Pikachu NM",
+      description: "Card: Pikachu",
+      categoryId: "183454",
+      condition: "LIKE_NEW",
+      price: 5.0,
+      currency: "USD",
+      fetchImpl: forbiddenFetch,
+    });
+    expect(errRes.ok).toBe(false);
+    expect(errRes.error?.message).toContain("sell.item.draft");
   });
 });

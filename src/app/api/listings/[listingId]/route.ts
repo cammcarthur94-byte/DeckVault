@@ -7,6 +7,11 @@ import {
   getConnectionListingLimitStatus,
   getListingLimitBlockMessage,
 } from "@/lib/marketplaces/listing-limits";
+import {
+  publishSingleEbayListingRow,
+  withdrawSingleEbayListingRow,
+  type InventoryItemForPublish,
+} from "@/lib/marketplaces/ebay-workflows";
 import type { MarketplaceConnectionRecord } from "@/lib/marketplaces/types";
 
 const patchListingSchema = z.object({
@@ -43,7 +48,7 @@ export async function PATCH(
   const { data: listing } = await supabase
     .from("marketplace_listings")
     .select(
-      "*, connection:marketplace_connections(*), inventory_item:inventory_items(id, quantity, reserved_quantity)"
+      "*, connection:marketplace_connections(*), inventory_item:inventory_items(id, sku, card_name, game_slug, set_name, card_number, rarity, finish, condition, language, quantity, reserved_quantity, listing_price, estimated_market_value, currency, image_url, card_catalog:card_catalog(image_url))"
     )
     .eq("id", listingId)
     .eq("business_id", tenant.activeBusiness.id)
@@ -126,7 +131,8 @@ export async function PATCH(
       if (limitStatus.effectiveRemaining !== null && limitStatus.effectiveRemaining <= 0) {
         return NextResponse.json(
           {
-            error: getListingLimitBlockMessage(limitStatus),
+            error: `${getListingLimitBlockMessage(limitStatus)} Modify your listing limits to continue.`,
+            limitExceeded: true,
             limitStatus,
           },
           { status: 429 }
@@ -135,10 +141,89 @@ export async function PATCH(
     }
 
     const nowIso = new Date().toISOString();
+    let externalOfferId: string | null = listing.external_offer_id ?? null;
+    let externalListingId: string | null = listing.external_listing_id ?? null;
+    let resolvedMarketplaceId: string | null = listing.marketplace_id ?? null;
+
+    // Actually publish via eBay Sell Inventory API for connected eBay accounts
+    if (conn.provider === "ebay") {
+      const catalogRef = Array.isArray(inv?.card_catalog)
+        ? inv.card_catalog[0]
+        : inv?.card_catalog;
+      const invForPublish: InventoryItemForPublish | null = inv
+        ? {
+            id: inv.id,
+            sku: inv.sku ?? listing.sku,
+            card_name: inv.card_name ?? listing.title,
+            game_slug: inv.game_slug ?? "pokemon",
+            set_name: inv.set_name ?? null,
+            card_number: inv.card_number ?? null,
+            rarity: inv.rarity ?? null,
+            finish: inv.finish ?? null,
+            condition: inv.condition ?? "near_mint",
+            language: inv.language ?? "en",
+            quantity: Number(inv.quantity ?? listing.quantity),
+            reserved_quantity: Number(inv.reserved_quantity ?? 0),
+            listing_price:
+              inv.listing_price !== null && inv.listing_price !== undefined
+                ? Number(inv.listing_price)
+                : Number(listing.listing_price),
+            estimated_market_value:
+              inv.estimated_market_value !== null &&
+              inv.estimated_market_value !== undefined
+                ? Number(inv.estimated_market_value)
+                : null,
+            currency: inv.currency ?? listing.currency ?? "USD",
+            image_url: inv.image_url ?? catalogRef?.image_url ?? null,
+          }
+        : null;
+
+      const ebayPub = await publishSingleEbayListingRow(supabase, {
+        businessId: tenant.activeBusiness.id,
+        connection: conn as MarketplaceConnectionRecord,
+        listing: {
+          id: listing.id,
+          sku: listing.sku,
+          title: parsed.data.title ?? listing.title,
+          listing_price: effectivePrice,
+          currency: listing.currency ?? "USD",
+          quantity: parsed.data.quantity ?? listing.quantity,
+          marketplace_id: listing.marketplace_id ?? null,
+          external_offer_id: listing.external_offer_id ?? null,
+          external_listing_id: listing.external_listing_id ?? null,
+          selling_profile_id: listing.selling_profile_id ?? null,
+        },
+        inventoryItem: invForPublish,
+      });
+
+      if (!ebayPub.ok) {
+        await supabase
+          .from("marketplace_listings")
+          .update({
+            ...(ebayPub.offerId ? { external_offer_id: ebayPub.offerId } : {}),
+            last_error: ebayPub.error || "Failed to publish listing to eBay.",
+            last_synced_at: nowIso,
+          })
+          .eq("id", listingId);
+
+        return NextResponse.json(
+          { error: ebayPub.error || "Failed to publish listing to eBay." },
+          { status: 400 }
+        );
+      }
+
+      externalOfferId = ebayPub.offerId ?? externalOfferId;
+      externalListingId = ebayPub.listingId ?? externalListingId;
+      resolvedMarketplaceId = ebayPub.marketplaceId ?? resolvedMarketplaceId;
+    }
+
     const { data: updated, error } = await supabase
       .from("marketplace_listings")
       .update({
         status: "active",
+        ...(externalOfferId ? { external_offer_id: externalOfferId } : {}),
+        ...(externalListingId ? { external_listing_id: externalListingId } : {}),
+        ...(resolvedMarketplaceId ? { marketplace_id: resolvedMarketplaceId } : {}),
         last_synced_at: nowIso,
         last_error: null,
       })
@@ -175,11 +260,38 @@ export async function PATCH(
   }
 
   if (parsed.data.action === "end") {
+    if (
+      conn?.provider === "ebay" &&
+      conn.status === "connected" &&
+      listing.external_offer_id
+    ) {
+      const withdrawRes = await withdrawSingleEbayListingRow(supabase, {
+        businessId: tenant.activeBusiness.id,
+        connection: conn as MarketplaceConnectionRecord,
+        offerId: listing.external_offer_id,
+        marketplaceId: listing.marketplace_id ?? null,
+      });
+      if (!withdrawRes.ok) {
+        await supabase
+          .from("marketplace_listings")
+          .update({
+            last_error: withdrawRes.error || "Failed to end listing on eBay.",
+            last_synced_at: new Date().toISOString(),
+          })
+          .eq("id", listingId);
+        return NextResponse.json(
+          { error: withdrawRes.error || "Failed to end listing on eBay." },
+          { status: 400 }
+        );
+      }
+    }
+
     const { data: updated, error } = await supabase
       .from("marketplace_listings")
       .update({
         status: "ended",
         last_synced_at: new Date().toISOString(),
+        last_error: null,
       })
       .eq("id", listingId)
       .select("*")

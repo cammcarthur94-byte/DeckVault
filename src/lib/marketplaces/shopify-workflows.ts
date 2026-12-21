@@ -10,13 +10,78 @@ import {
   createShopifyCardProduct,
   fetchShopifyLocations,
   fetchShopifyOrders,
+  fetchShopifyPublications,
   fetchShopifyShopInfo,
+  publishShopifyProductToPublications,
   refreshShopifyAccessToken,
   setShopifyInventoryQuantity,
   updateShopifyCardProduct,
   type FetchLike,
   type ShopifyLocation,
+  type ShopifyPublication,
 } from "@/lib/marketplaces/shopify-api";
+
+function isPublicationsScopeError(
+  error?: { code?: string; message?: string } | null
+): boolean {
+  if (!error) return false;
+  const code = (error.code ?? "").toUpperCase();
+  const msg = (error.message ?? "").toLowerCase();
+  return (
+    code === "ACCESS_DENIED" ||
+    msg.includes("access denied") ||
+    msg.includes("read_publications") ||
+    msg.includes("write_publications")
+  );
+}
+
+async function resolveTargetPublicationIds(
+  shopDomain: string,
+  accessToken: string,
+  settings: Record<string, unknown>,
+  fetchImpl?: FetchLike
+): Promise<{
+  publicationIds: string[];
+  scopeMissing: boolean;
+  error?: string;
+}> {
+  if (Array.isArray(settings.selectedPublicationIds)) {
+    const ids = settings.selectedPublicationIds.filter(
+      (id): id is string => typeof id === "string" && id.length > 0
+    );
+    return { publicationIds: ids, scopeMissing: false };
+  }
+
+  if (
+    Array.isArray(settings.shopifyPublications) &&
+    settings.shopifyPublications.length > 0
+  ) {
+    const ids = (settings.shopifyPublications as ShopifyPublication[])
+      .map((p) => p?.id)
+      .filter((id): id is string => typeof id === "string" && id.length > 0);
+    if (ids.length > 0) {
+      return { publicationIds: ids, scopeMissing: false };
+    }
+  }
+
+  const pubRes = await fetchShopifyPublications(
+    shopDomain,
+    accessToken,
+    fetchImpl
+  );
+  if (!pubRes.ok || !pubRes.data) {
+    return {
+      publicationIds: [],
+      scopeMissing: isPublicationsScopeError(pubRes.error),
+      error: pubRes.error?.message,
+    };
+  }
+
+  return {
+    publicationIds: pubRes.data.map((p) => p.id),
+    scopeMissing: false,
+  };
+}
 
 export async function getValidShopifyConnection(
   supabase: SupabaseClient,
@@ -147,6 +212,8 @@ export async function syncShopifyStoreAndLocations(
   shopDomain?: string;
   currency?: string;
   locations?: ShopifyLocation[];
+  publications?: ShopifyPublication[];
+  publicationsScopeMissing?: boolean;
   defaultLocationId?: string | null;
   error?: string;
 }> {
@@ -155,9 +222,10 @@ export async function syncShopifyStoreAndLocations(
     return { ok: false, error: ctx.error };
   }
 
-  const [shopRes, locRes] = await Promise.all([
+  const [shopRes, locRes, pubRes] = await Promise.all([
     fetchShopifyShopInfo(ctx.shopDomain, ctx.accessToken, fetchImpl),
     fetchShopifyLocations(ctx.shopDomain, ctx.accessToken, fetchImpl),
+    fetchShopifyPublications(ctx.shopDomain, ctx.accessToken, fetchImpl),
   ]);
 
   if (!shopRes.ok || !shopRes.data) {
@@ -189,6 +257,23 @@ export async function syncShopifyStoreAndLocations(
         activeLocations[0]?.id ??
         null;
 
+  const publicationsScopeMissing =
+    !pubRes.ok && isPublicationsScopeError(pubRes.error);
+  const publications =
+    pubRes.ok && pubRes.data
+      ? pubRes.data
+      : Array.isArray(prevSettings.shopifyPublications)
+        ? (prevSettings.shopifyPublications as ShopifyPublication[])
+        : [];
+  const validPubIds = new Set(publications.map((p) => p.id));
+  const selectedPublicationIds = Array.isArray(
+    prevSettings.selectedPublicationIds
+  )
+    ? (prevSettings.selectedPublicationIds as string[]).filter((id) =>
+        validPubIds.size > 0 ? validPubIds.has(id) : true
+      )
+    : publications.map((p) => p.id);
+
   const nowIso = new Date().toISOString();
   await supabase
     .from("marketplace_connections")
@@ -204,6 +289,9 @@ export async function syncShopifyStoreAndLocations(
         primaryDomain: shopRes.data.primaryDomain?.host ?? null,
         shopifyLocations: locations,
         defaultLocationId,
+        shopifyPublications: publications,
+        selectedPublicationIds,
+        publicationsScopeMissing,
       },
       last_synced_at: nowIso,
       auth_error: null,
@@ -218,6 +306,8 @@ export async function syncShopifyStoreAndLocations(
     shopDomain: shopRes.data.myshopifyDomain || ctx.shopDomain,
     currency: shopRes.data.currencyCode,
     locations,
+    publications,
+    publicationsScopeMissing,
     defaultLocationId,
   };
 }
@@ -240,6 +330,8 @@ export async function publishInventoryItemToShopify(
   shopifyProductId?: string;
   shopifyVariantId?: string | null;
   shopifyInventoryItemId?: string | null;
+  publishedToCatalogs?: boolean;
+  publishWarning?: string | null;
   error?: string;
 }> {
   const ctx = await getValidShopifyConnection(supabase, businessId, connectionId);
@@ -369,6 +461,37 @@ export async function publishInventoryItemToShopify(
       return { ok: false, error: upd.error?.message || "Update failed." };
     }
 
+    let publishedToCatalogs = false;
+    let publishWarning: string | null = null;
+    if (desiredStatus === "ACTIVE") {
+      const targetPubs = await resolveTargetPublicationIds(
+        ctx.shopDomain,
+        ctx.accessToken,
+        settings,
+        fetchImpl
+      );
+      if (targetPubs.scopeMissing) {
+        publishWarning =
+          "Product updated in Shopify, but missing read_publications/write_publications scope to add to sales channels & catalogs. Click Reconnect OAuth to grant publishing permissions.";
+      } else if (targetPubs.publicationIds.length > 0) {
+        const pubRes = await publishShopifyProductToPublications(
+          ctx.shopDomain,
+          ctx.accessToken,
+          upd.data.productId,
+          targetPubs.publicationIds,
+          fetchImpl
+        );
+        if (pubRes.ok) {
+          publishedToCatalogs = true;
+        } else {
+          publishWarning = isPublicationsScopeError(pubRes.error)
+            ? "Product updated in Shopify, but missing write_publications scope to publish to catalogs. Click Reconnect OAuth to grant publishing permissions."
+            : pubRes.error?.message ||
+              "Product updated, but could not publish to Shopify sales channels.";
+        }
+      }
+    }
+
     const updatedMeta = {
       ...syncMeta,
       shopifyProductId: upd.data.productId,
@@ -379,6 +502,8 @@ export async function publishInventoryItemToShopify(
       shopifyLocationId: locationId,
       shopDomain: ctx.shopDomain,
       imageUrl: payload.imageUrl,
+      publishedToCatalogs,
+      ...(publishWarning ? { publishWarning } : { publishWarning: null }),
     };
 
     let listingRowId = existingListing?.id;
@@ -431,6 +556,8 @@ export async function publishInventoryItemToShopify(
       shopifyProductId: upd.data.productId,
       shopifyVariantId: upd.data.variantId,
       shopifyInventoryItemId: upd.data.inventoryItemId,
+      publishedToCatalogs,
+      publishWarning,
     };
   }
 
@@ -464,6 +591,37 @@ export async function publishInventoryItemToShopify(
     };
   }
 
+  let publishedToCatalogs = false;
+  let publishWarning: string | null = null;
+  if (desiredStatus === "ACTIVE") {
+    const targetPubs = await resolveTargetPublicationIds(
+      ctx.shopDomain,
+      ctx.accessToken,
+      settings,
+      fetchImpl
+    );
+    if (targetPubs.scopeMissing) {
+      publishWarning =
+        "Product created in Shopify, but missing read_publications/write_publications scope to add to sales channels & catalogs. Click Reconnect OAuth to grant publishing permissions.";
+    } else if (targetPubs.publicationIds.length > 0) {
+      const pubRes = await publishShopifyProductToPublications(
+        ctx.shopDomain,
+        ctx.accessToken,
+        created.data.productId,
+        targetPubs.publicationIds,
+        fetchImpl
+      );
+      if (pubRes.ok) {
+        publishedToCatalogs = true;
+      } else {
+        publishWarning = isPublicationsScopeError(pubRes.error)
+          ? "Product created in Shopify, but missing write_publications scope to publish to catalogs. Click Reconnect OAuth to grant publishing permissions."
+          : pubRes.error?.message ||
+            "Product created, but could not publish to Shopify sales channels.";
+      }
+    }
+  }
+
   const { data: inserted } = await supabase
     .from("marketplace_listings")
     .insert({
@@ -491,6 +649,8 @@ export async function publishInventoryItemToShopify(
         shopifyLocationId: locationId,
         shopDomain: ctx.shopDomain,
         imageUrl: payload.imageUrl,
+        publishedToCatalogs,
+        publishWarning,
       },
     })
     .select("id")
@@ -512,6 +672,131 @@ export async function publishInventoryItemToShopify(
     shopifyProductId: created.data.productId,
     shopifyVariantId: created.data.variantId,
     shopifyInventoryItemId: created.data.inventoryItemId,
+    publishedToCatalogs,
+    publishWarning,
+  };
+}
+
+/**
+ * Publishes all active linked Shopify products for this connection to the
+ * configured Shopify sales channels and market catalogs.
+ */
+export async function publishLinkedProductsToShopifyCatalogs(
+  supabase: SupabaseClient,
+  businessId: string,
+  connectionId: string,
+  fetchImpl?: FetchLike
+): Promise<{
+  ok: boolean;
+  publishedCount: number;
+  failedCount: number;
+  errors: string[];
+  scopeMissing?: boolean;
+}> {
+  const ctx = await getValidShopifyConnection(supabase, businessId, connectionId);
+  if (!ctx.ok || !ctx.shopDomain || !ctx.accessToken || !ctx.connection) {
+    return {
+      ok: false,
+      publishedCount: 0,
+      failedCount: 0,
+      errors: [ctx.error || "Invalid Shopify connection."],
+    };
+  }
+
+  const settings =
+    (ctx.connection.settings as Record<string, unknown> | null) ?? {};
+  const targetPubs = await resolveTargetPublicationIds(
+    ctx.shopDomain,
+    ctx.accessToken,
+    settings,
+    fetchImpl
+  );
+
+  if (targetPubs.scopeMissing) {
+    return {
+      ok: false,
+      publishedCount: 0,
+      failedCount: 0,
+      scopeMissing: true,
+      errors: [
+        "Missing read_publications / write_publications scopes. Click Reconnect OAuth to grant Shopify catalog publishing permissions.",
+      ],
+    };
+  }
+
+  if (targetPubs.publicationIds.length === 0) {
+    return {
+      ok: false,
+      publishedCount: 0,
+      failedCount: 0,
+      errors: [
+        "No Shopify sales channels or catalogs are selected. Enable at least one channel in Settings.",
+      ],
+    };
+  }
+
+  const { data: listings } = await supabase
+    .from("marketplace_listings")
+    .select("id, sku, external_product_id, external_listing_id, metadata")
+    .eq("business_id", businessId)
+    .eq("connection_id", connectionId)
+    .eq("status", "active");
+
+  let publishedCount = 0;
+  let failedCount = 0;
+  const errors: string[] = [];
+
+  for (const row of listings ?? []) {
+    const productId = row.external_product_id || row.external_listing_id;
+    if (!productId || !String(productId).startsWith("gid://shopify/Product/")) {
+      continue;
+    }
+
+    const res = await publishShopifyProductToPublications(
+      ctx.shopDomain,
+      ctx.accessToken,
+      String(productId),
+      targetPubs.publicationIds,
+      fetchImpl
+    );
+
+    if (res.ok) {
+      publishedCount += 1;
+      const meta = (row.metadata as Record<string, unknown> | null) ?? {};
+      await supabase
+        .from("marketplace_listings")
+        .update({
+          metadata: {
+            ...meta,
+            publishedToCatalogs: true,
+            publishWarning: null,
+          },
+          last_synced_at: new Date().toISOString(),
+        })
+        .eq("id", row.id);
+    } else {
+      failedCount += 1;
+      const msg = res.error?.message || "Failed to publish to catalogs";
+      errors.push(`${row.sku}: ${msg}`);
+      if (isPublicationsScopeError(res.error)) {
+        return {
+          ok: false,
+          publishedCount,
+          failedCount,
+          scopeMissing: true,
+          errors: [
+            "Missing write_publications scope. Click Reconnect OAuth to grant Shopify catalog publishing permissions.",
+          ],
+        };
+      }
+    }
+  }
+
+  return {
+    ok: failedCount === 0,
+    publishedCount,
+    failedCount,
+    errors,
   };
 }
 

@@ -4,6 +4,11 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import { generateEbayListingTitle } from "@/lib/marketplaces/ebay";
+import {
+  getConnectionListingLimitStatus,
+  getListingLimitBlockMessage,
+} from "@/lib/marketplaces/listing-limits";
+import type { MarketplaceConnectionRecord } from "@/lib/marketplaces/types";
 
 const createListingsSchema = z.object({
   connectionId: z.string().uuid("Select a marketplace connection"),
@@ -32,8 +37,8 @@ export async function GET(request: Request) {
     .select(
       `
       *,
-      connection:marketplace_connections(id, provider, region, status),
-      inventory_item:inventory_items(id, card_name, game_slug, set_name, card_number, condition, quantity, reserved_quantity)
+      connection:marketplace_connections(id, provider, region, status, account_identifier, shop_domain),
+      inventory_item:inventory_items(id, card_name, game_slug, set_name, card_number, condition, quantity, reserved_quantity, image_url, card_catalog:card_catalog(image_url))
     `
     )
     .eq("business_id", tenant.activeBusiness.id)
@@ -78,7 +83,7 @@ export async function POST(request: Request) {
   const [{ data: connection }, { data: invItems }] = await Promise.all([
     supabase
       .from("marketplace_connections")
-      .select("id, provider, region, status")
+      .select("id, provider, region, status, settings, account_identifier, shop_domain")
       .eq("id", parsed.data.connectionId)
       .eq("business_id", tenant.activeBusiness.id)
       .maybeSingle(),
@@ -93,6 +98,39 @@ export async function POST(request: Request) {
     return NextResponse.json(
       { error: "Marketplace connection not found." },
       { status: 404 }
+    );
+  }
+
+  const eligibleItems = (invItems ?? []).filter(
+    (item) => Math.max(0, item.quantity - item.reserved_quantity) > 0
+  );
+
+  const limitStatus = await getConnectionListingLimitStatus(
+    supabase,
+    tenant.activeBusiness.id,
+    connection as Pick<
+      MarketplaceConnectionRecord,
+      "id" | "provider" | "region" | "settings" | "account_identifier" | "shop_domain"
+    >
+  );
+
+  if (
+    limitStatus.effectiveRemaining !== null &&
+    eligibleItems.length > limitStatus.effectiveRemaining
+  ) {
+    const providerLabel = connection.provider.replace(/_/g, " ").toUpperCase();
+    const baseMsg =
+      limitStatus.effectiveRemaining <= 0
+        ? getListingLimitBlockMessage(limitStatus, providerLabel)
+        : `Cannot compose ${eligibleItems.length} listings for ${providerLabel}: only ${limitStatus.effectiveRemaining} listing${limitStatus.effectiveRemaining === 1 ? "" : "s"} remaining in the current limit period.`;
+    return NextResponse.json(
+      {
+        error: `${baseMsg} Modify your listing limits to continue.`,
+        limitExceeded: true,
+        limitStatus,
+        requestedCount: eligibleItems.length,
+      },
+      { status: 429 }
     );
   }
 

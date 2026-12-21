@@ -10,6 +10,7 @@ import {
 import {
   exchangeShopifyAuthorizationCode,
   fetchShopifyLocations,
+  fetchShopifyPublications,
   fetchShopifyShopInfo,
 } from "@/lib/marketplaces/shopify-api";
 import { saveEncryptedCredentials } from "@/lib/marketplaces/credentials";
@@ -82,14 +83,17 @@ export async function GET(request: Request) {
     ? tokenRes.data.scope.split(",").map((s) => s.trim()).filter(Boolean)
     : [...SHOPIFY_OAUTH_SCOPES_LIST];
 
-  const [shopRes, locRes] = await Promise.all([
+  const [shopRes, locRes, pubRes] = await Promise.all([
     fetchShopifyShopInfo(returnedShop, accessToken),
     fetchShopifyLocations(returnedShop, accessToken),
+    fetchShopifyPublications(returnedShop, accessToken),
   ]);
 
   const shopName = shopRes.ok && shopRes.data?.name ? shopRes.data.name : returnedShop;
   const currency = shopRes.ok && shopRes.data?.currencyCode ? shopRes.data.currencyCode : "USD";
   const locations = locRes.ok && locRes.data ? locRes.data : [];
+  const publications = pubRes.ok && pubRes.data ? pubRes.data : [];
+  const publicationsScopeMissing = !pubRes.ok;
   const activeLocs = locations.filter((l) => l.isActive);
   const defaultLocationId =
     activeLocs.find((l) => l.fulfillsOnlineOrders)?.id ??
@@ -114,6 +118,9 @@ export async function GET(request: Request) {
     primaryDomain: shopRes.data?.primaryDomain?.host ?? null,
     shopifyLocations: locations,
     defaultLocationId,
+    shopifyPublications: publications,
+    selectedPublicationIds: publications.map((p) => p.id),
+    publicationsScopeMissing,
     defaultProductStatus: "ACTIVE",
     autoSyncInventory: true,
   };
