@@ -8,7 +8,12 @@ import {
   normalizeGameSlug,
 } from "@/lib/scanning/game-detection";
 import { extractDeterministicOcrSignals } from "@/lib/scanning/ocr-signals";
-import { resolveSetFromSymbols } from "@/lib/scanning/symbol-catalog";
+import {
+  inferRarityFromCardIdentifiers,
+  isSecretRareNumber,
+  normalizeRaritySymbol,
+  resolveSetFromSymbols,
+} from "@/lib/scanning/symbol-catalog";
 import { withExponentialBackoff } from "@/lib/reliability/retry";
 
 // Concise metadata-only prompt: explicitly forbids transcribing full rules/flavor text
@@ -54,7 +59,16 @@ Rules:
     - 1 HOLLOW/OUTLINED gold star / JP "S" = Shiny Rare (report "one hollow gold star" or "S")
     - 2 HOLLOW/OUTLINED gold stars / JP "SSR" = Shiny Ultra Rare (report "two hollow gold stars" or "SSR")
     - Black star with "PROMO" / JP boxed "PROMO" = Black Star Promo (report "black star promo")
-    - Note: Any card with collector number numerator > set denominator (e.g. 152/151) is also a Secret Rare (no unique symbol).
+    - CRITICAL — Cross-check RARITY using CARD IDENTIFIERS (never leave raritySymbol null when card identifiers reveal it!):
+      * Collector number <= set denominator (e.g. 057/191) + lowercase "ex" in cardName => ALWAYS Double Rare ("two black stars"), even if the Tera/crystal border looks shiny or full-bleed!
+      * Collector number <= set denominator + "V" / "VMAX" / "VSTAR" / "GX" / "EX" => Double Rare / Holo Rare V.
+      * Collector number > set denominator (e.g. 223/217, 276/217, 152/151) => NEVER Common/Uncommon/Double Rare:
+        - Non-ex full-scene illustration => Illustration Rare ("one solid gold star")
+        - ex/V/VMAX full-scene illustration => Special Illustration Rare ("two solid gold stars")
+        - Full-art textured solid-background ex/Trainer => Ultra Rare ("two silver stars")
+        - Gold metallic card => Hyper Rare ("three solid gold stars")
+      * Promo prefix in cardNumber (SWSH###, SVP ###, SM###, XY###, PR-SV) => "black star promo".
+      * Pink/magenta card border or "ACE SPEC" banner => "pink star".
   * MTG: expansion icon color ("black symbol"=Common, "silver symbol"=Uncommon, "gold symbol"=Rare, "orange-red symbol"=Mythic) plus bottom-left letter (C/U/R/M).
   * Lorcana: bottom-center icon ("grey circle", "white book", "bronze triangle", "silver diamond", "gold pentagon", "rainbow hexagon").
 - Inspect stamps & frame cues for editionHint/variantHints: 1st_edition stamp, shadowless, e_reader bottom-left logo, reverse_holo (holo text box or set-logo art stamp), 25th_anniversary stamp, prerelease, promo, full_art, alt_art, borderless, showcase.
@@ -191,16 +205,48 @@ function parseVisionJson(
     setSymbolDescription: parsed.setSymbolDescription?.trim() || null,
   });
 
+  const resolvedCardName =
+    parsed.cardName?.trim() || localOcr?.nameCandidate || null;
+  const resolvedSetCode = setCode || resolvedSet.canonicalSetCode || null;
+  const identifierRarity = inferRarityFromCardIdentifiers({
+    gameSlug: resolvedGame,
+    cardName: resolvedCardName,
+    cardNumber,
+    setCode: resolvedSetCode,
+    variantHints: mergedVariants,
+  });
+
+  // Start with Vision/OCR rarity symbol, falling back to deterministic identifier inference.
+  let finalRaritySymbol =
+    parsed.raritySymbol?.trim() ||
+    det.raritySymbols[0] ||
+    identifierRarity ||
+    null;
+
+  // Correct a common glare misread: regular-numbered Pokémon `ex` cards (num <= total)
+  // are Double Rare (★★), never Ultra Rare (which only appears at num > total).
+  if (
+    resolvedGame === "pokemon" &&
+    finalRaritySymbol &&
+    normalizeRaritySymbol(finalRaritySymbol, language) === "ultra_rare" &&
+    resolvedCardName &&
+    /\bex$/.test(resolvedCardName) &&
+    cardNumber &&
+    cardNumber.includes("/") &&
+    !isSecretRareNumber(cardNumber)
+  ) {
+    finalRaritySymbol = "double rare";
+  }
+
   return {
     provider,
     gameSlug: resolvedGame,
-    cardName:
-      parsed.cardName?.trim() || localOcr?.nameCandidate || null,
+    cardName: resolvedCardName,
     cardNumber,
     setName: parsed.setName?.trim() || resolvedSet.canonicalSetName || null,
-    setCode: setCode || resolvedSet.canonicalSetCode || null,
+    setCode: resolvedSetCode,
     setSymbolDescription: parsed.setSymbolDescription?.trim() || null,
-    raritySymbol: parsed.raritySymbol?.trim() || det.raritySymbols[0] || null,
+    raritySymbol: finalRaritySymbol,
     language,
     finishHint: parsed.finishHint?.trim() || null,
     editionHint: parsed.editionHint?.trim() || null,

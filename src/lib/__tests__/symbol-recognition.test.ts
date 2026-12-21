@@ -2,11 +2,13 @@ import { describe, expect, it } from "vitest";
 import {
   areRaritiesCompatible,
   areSetCodesEquivalent,
+  inferRarityFromCardIdentifiers,
   isSecretRareNumber,
   matchesSetSymbolDescription,
   normalizeRaritySymbol,
   resolveSetFromSymbols,
 } from "@/lib/scanning/symbol-catalog";
+import { extractTcgdexPricing } from "@/lib/scanning/catalog-adapters";
 import {
   evaluateRecognitionDecision,
   scoreCandidate,
@@ -396,5 +398,85 @@ describe("Set Symbol, Printed Code Alias, and Rarity Symbol Recognition", () => 
     const decision = evaluateRecognitionDecision(extraction, [basePikachu], "tcgdex");
     expect(decision.status).toBe("matched");
     expect(decision.bestMatch?.externalId).toBe("base1-58");
+  });
+
+  it("infers Pokémon rarity deterministically from card identifiers when rarity symbols are missing", () => {
+    expect(
+      inferRarityFromCardIdentifiers({
+        gameSlug: "pokemon",
+        cardName: "Pikachu ex",
+        cardNumber: "057/191",
+      })
+    ).toBe("double rare");
+
+    expect(
+      inferRarityFromCardIdentifiers({
+        gameSlug: "pokemon",
+        cardName: "Pikachu ex",
+        cardNumber: "276/217",
+        variantHints: ["alt_art"],
+      })
+    ).toBe("special illustration rare");
+
+    expect(
+      inferRarityFromCardIdentifiers({
+        gameSlug: "pokemon",
+        cardName: "Numel",
+        cardNumber: "223/217",
+        variantHints: ["alt_art"],
+      })
+    ).toBe("illustration rare");
+
+    expect(
+      inferRarityFromCardIdentifiers({
+        gameSlug: "pokemon",
+        cardName: "Pikachu",
+        cardNumber: "SVP 088",
+      })
+    ).toBe("black star promo");
+
+    expect(
+      inferRarityFromCardIdentifiers({
+        gameSlug: "pokemon",
+        cardName: "Prime Catcher",
+        cardNumber: "157/162",
+        variantHints: ["ace_spec"],
+      })
+    ).toBe("ace spec rare");
+  });
+
+  it("extracts live TCGplayer USD and Cardmarket EUR market prices per finish from TCGdex", () => {
+    const tcgResult = extractTcgdexPricing(
+      {
+        tcgplayer: {
+          unit: "USD",
+          updated: "2026-12-21T00:54:32Z",
+          normal: { marketPrice: 0.24, midPrice: 0.27 },
+          "reverse-holofoil": { marketPrice: 0.8, midPrice: 0.78 },
+        },
+      },
+      "reverseHolofoil",
+      "2026-12-21T01:00:00Z"
+    );
+    expect(tcgResult.marketValue).toBe(0.8);
+    expect(tcgResult.currency).toBe("USD");
+    expect(tcgResult.priceSource).toBe("TCGdex (TCGplayer)");
+    expect(tcgResult.finishPrices).toEqual({ normal: 0.24, reverseHolofoil: 0.8 });
+
+    const cmFallback = extractTcgdexPricing(
+      {
+        cardmarket: {
+          unit: "EUR",
+          updated: "2026-12-21T00:54:15Z",
+          trend: 4.3,
+          avg: 4.12,
+        },
+      },
+      "holofoil",
+      "2026-12-21T01:00:00Z"
+    );
+    expect(cmFallback.marketValue).toBe(4.3);
+    expect(cmFallback.currency).toBe("EUR");
+    expect(cmFallback.priceSource).toBe("TCGdex (Cardmarket)");
   });
 });

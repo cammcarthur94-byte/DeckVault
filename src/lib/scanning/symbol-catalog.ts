@@ -776,3 +776,89 @@ export function areRaritiesCompatible(
 
   return false;
 }
+
+/**
+ * Deterministically infers a card's rarity from its printed card identifiers
+ * (collector number vs set denominator, Pokémon mechanic suffixes like ex/V/VMAX/GX/EX,
+ * promo codes, and frame/variant hints) when the tiny rarity symbol is missing,
+ * glare-obscured, or ambiguous.
+ */
+export function inferRarityFromCardIdentifiers(input: {
+  gameSlug?: string | null;
+  cardName?: string | null;
+  cardNumber?: string | null;
+  setCode?: string | null;
+  variantHints?: string[] | null;
+}): string | null {
+  const game = (input.gameSlug ?? "").toLowerCase();
+  if (game && game !== "pokemon") return null;
+
+  const name = (input.cardName ?? "").trim();
+  const numRaw = (input.cardNumber ?? "").trim();
+  const setCode = (input.setCode ?? "").trim().toUpperCase();
+  const variants = new Set(
+    (input.variantHints ?? []).map((v) => v.toLowerCase().trim())
+  );
+
+  // 1. Promo identifiers
+  if (
+    variants.has("promo") ||
+    /^(SWSH|SVP|SM|XY|BW|DP|PR-)\d*/i.test(numRaw) ||
+    setCode === "SWSHP" ||
+    setCode === "SVP" ||
+    setCode === "PR-SV" ||
+    setCode === "PR-SW"
+  ) {
+    return "black star promo";
+  }
+
+  // 2. ACE SPEC / Radiant
+  if (/\bace\s*spec\b/i.test(name) || variants.has("ace_spec")) {
+    return "ace spec rare";
+  }
+  if (/^radiant\s+/i.test(name)) {
+    return "shiny rare";
+  }
+
+  // Parse collector number fraction (e.g. "057/191", "276/217")
+  let numVal: number | null = null;
+  let totalVal: number | null = null;
+  const fracMatch = numRaw.match(/^0*(\d+)\s*\/\s*0*(\d+)$/);
+  if (fracMatch) {
+    numVal = Number.parseInt(fracMatch[1], 10);
+    totalVal = Number.parseInt(fracMatch[2], 10);
+  }
+  const isSecretNumber =
+    numVal !== null && totalVal !== null && totalVal > 0 && numVal > totalVal;
+  const isRegularNumber =
+    numVal !== null && totalVal !== null && totalVal > 0 && numVal <= totalVal;
+
+  const isLowercaseEx = /\bex$/i.test(name) && /\bex$/.test(name);
+  const isUltraMechanic = /\b(V|VMAX|VSTAR|GX|EX|ex)$/.test(name);
+
+  // 3. Secret Rare range (numerator > set denominator)
+  if (isSecretNumber) {
+    if (variants.has("gold") || variants.has("hyper_rare")) {
+      return "hyper rare";
+    }
+    if (isUltraMechanic && variants.has("alt_art")) {
+      return "special illustration rare";
+    }
+    if (isUltraMechanic && variants.has("full_art")) {
+      return "ultra rare";
+    }
+    if (!isUltraMechanic && (variants.has("alt_art") || variants.has("full_art"))) {
+      return "illustration rare";
+    }
+    return "secret rare";
+  }
+
+  // 4. Regular set range (numerator <= denominator) with mechanic suffix
+  if (isRegularNumber || numVal === null) {
+    if (isLowercaseEx || isUltraMechanic) {
+      return "double rare";
+    }
+  }
+
+  return null;
+}

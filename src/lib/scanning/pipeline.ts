@@ -194,7 +194,10 @@ export async function runHybridRecognitionPipeline(input: {
         cachedCards,
         `supabase_cache:${cachedCards[0].externalProvider}`
       );
-      if (cachedDecision.status === "matched") {
+      if (
+        cachedDecision.status === "matched" &&
+        cachedDecision.bestMatch?.marketValue !== null
+      ) {
         cachedDecision.processingTimeMs = Date.now() - startMs;
         return cachedDecision;
       }

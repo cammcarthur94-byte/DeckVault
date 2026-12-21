@@ -843,6 +843,14 @@ interface TcgdexCardBrief {
   image?: string;
 }
 
+interface TcgdexTcgplayerTier {
+  lowPrice?: number | null;
+  midPrice?: number | null;
+  highPrice?: number | null;
+  marketPrice?: number | null;
+  directLowPrice?: number | null;
+}
+
 interface TcgdexCardDetail {
   id: string;
   localId?: string;
@@ -855,6 +863,30 @@ interface TcgdexCardDetail {
     reverse?: boolean;
     holo?: boolean;
     firstEdition?: boolean;
+  };
+  pricing?: {
+    tcgplayer?: {
+      unit?: string;
+      updated?: string;
+      normal?: TcgdexTcgplayerTier;
+      holofoil?: TcgdexTcgplayerTier;
+      "reverse-holofoil"?: TcgdexTcgplayerTier;
+      "1st-edition-holofoil"?: TcgdexTcgplayerTier;
+      "1st-edition-normal"?: TcgdexTcgplayerTier;
+      "1st-edition"?: TcgdexTcgplayerTier;
+      "unlimited-holofoil"?: TcgdexTcgplayerTier;
+      unlimited?: TcgdexTcgplayerTier;
+      [key: string]: unknown;
+    };
+    cardmarket?: {
+      unit?: string;
+      updated?: string;
+      avg?: number | null;
+      low?: number | null;
+      trend?: number | null;
+      "avg-holo"?: number | null;
+      "trend-holo"?: number | null;
+    };
   };
   set?: {
     id?: string;
@@ -987,6 +1019,101 @@ async function getTcgdexCardDetail(
     expiresAt: Date.now() + TCGDEX_CACHE_TTL_MS,
   });
   return res.data;
+}
+
+export function extractTcgdexPricing(
+  pricing: TcgdexCardDetail["pricing"],
+  selectedFinish: string,
+  nowIso: string
+): {
+  finishPrices: Record<string, number | null>;
+  marketValue: number | null;
+  currency: string | null;
+  priceSource: string | null;
+  priceRetrievedAt: string | null;
+} {
+  const finishPrices: Record<string, number | null> = {};
+  const tcg = pricing?.tcgplayer;
+
+  if (tcg && typeof tcg === "object") {
+    const keyMap: Record<string, string> = {
+      normal: "normal",
+      unlimited: "normal",
+      holofoil: "holofoil",
+      "unlimited-holofoil": "holofoil",
+      "reverse-holofoil": "reverseHolofoil",
+      reverseHolofoil: "reverseHolofoil",
+      "1st-edition-holofoil": "1stEdition",
+      "1st-edition-normal": "1stEdition",
+      "1st-edition": "1stEdition",
+    };
+
+    for (const [rawKey, val] of Object.entries(tcg)) {
+      if (!val || typeof val !== "object") continue;
+      const tier = val as TcgdexTcgplayerTier;
+      const candidate =
+        typeof tier.marketPrice === "number" && tier.marketPrice > 0
+          ? tier.marketPrice
+          : typeof tier.midPrice === "number" && tier.midPrice > 0
+            ? tier.midPrice
+            : typeof tier.lowPrice === "number" && tier.lowPrice > 0
+              ? tier.lowPrice
+              : null;
+      if (candidate !== null) {
+        const mappedKey = keyMap[rawKey] ?? rawKey;
+        if (finishPrices[mappedKey] == null) {
+          finishPrices[mappedKey] = Number(candidate.toFixed(2));
+        }
+      }
+    }
+
+    const directMatch = finishPrices[selectedFinish];
+    const firstAvailable = Object.values(finishPrices).find(
+      (v): v is number => typeof v === "number" && v > 0
+    );
+    const chosen =
+      typeof directMatch === "number" && directMatch > 0
+        ? directMatch
+        : (firstAvailable ?? null);
+
+    if (chosen !== null) {
+      return {
+        finishPrices,
+        marketValue: chosen,
+        currency: tcg.unit?.toUpperCase() || "USD",
+        priceSource: "TCGdex (TCGplayer)",
+        priceRetrievedAt: tcg.updated || nowIso,
+      };
+    }
+  }
+
+  const cm = pricing?.cardmarket;
+  if (cm && typeof cm === "object") {
+    const isHolo =
+      selectedFinish.toLowerCase().includes("holo") ||
+      selectedFinish.toLowerCase().includes("reverse");
+    const cmVal =
+      (isHolo
+        ? (cm["trend-holo"] ?? cm["avg-holo"] ?? cm.trend ?? cm.avg ?? cm.low)
+        : (cm.trend ?? cm.avg ?? cm.low)) ?? null;
+    if (typeof cmVal === "number" && cmVal > 0) {
+      return {
+        finishPrices,
+        marketValue: Number(cmVal.toFixed(2)),
+        currency: cm.unit?.toUpperCase() || "EUR",
+        priceSource: "TCGdex (Cardmarket)",
+        priceRetrievedAt: cm.updated || nowIso,
+      };
+    }
+  }
+
+  return {
+    finishPrices,
+    marketValue: null,
+    currency: null,
+    priceSource: null,
+    priceRetrievedAt: null,
+  };
 }
 
 export function inferTcgdexPrinting(rarity: string | null | undefined): string {
@@ -1160,6 +1287,11 @@ async function searchPokemonTcgdex(
         ? "1st Edition"
         : null;
 
+    const nowIso = new Date().toISOString();
+    const extractedPricing = extractTcgdexPricing(d.pricing, finish, nowIso);
+    const cleanRarity =
+      d.rarity && d.rarity.toLowerCase() !== "none" ? d.rarity : null;
+
     const imageBase = d.image || c.image;
     cards.push({
       gameSlug: "pokemon",
@@ -1170,21 +1302,21 @@ async function searchPokemonTcgdex(
       setCode,
       setSymbolUrl: null,
       cardNumber,
-      rarity: d.rarity ?? null,
+      rarity: cleanRarity,
       raritySymbol: null,
       language: lang,
-      printing: inferTcgdexPrinting(d.rarity),
+      printing: inferTcgdexPrinting(cleanRarity),
       finish,
       edition,
       imageUrl: imageBase ? `${imageBase}/low.png` : null,
       releaseYear,
-      marketValue: null,
-      currency: null,
-      priceSource: null,
-      priceRetrievedAt: null,
+      marketValue: extractedPricing.marketValue,
+      currency: extractedPricing.currency,
+      priceSource: extractedPricing.priceSource,
+      priceRetrievedAt: extractedPricing.priceRetrievedAt,
       metadata: {
         availableFinishes,
-        finishPrices: {},
+        finishPrices: extractedPricing.finishPrices,
         artist: d.illustrator ?? null,
       },
     } satisfies CatalogCardResult);
