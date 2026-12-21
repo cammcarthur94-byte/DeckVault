@@ -5,6 +5,7 @@ import { getTenantContext } from "@/lib/tenant/context";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { MARKETPLACE_REGISTRY } from "@/lib/marketplaces/registry";
 import { getEbayConfig } from "@/lib/marketplaces/ebay";
+import { getShopifyConfig } from "@/lib/marketplaces/shopify";
 import type { MarketplaceConnectionRecord } from "@/lib/marketplaces/types";
 import { MarketplacesWorkspace } from "@/components/marketplaces/marketplaces-workspace";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -39,6 +40,7 @@ async function MarketplacesContent() {
     : { data: [] };
 
   const ebay = getEbayConfig();
+  const shopify = getShopifyConfig();
 
   return (
     <MarketplacesWorkspace
@@ -46,6 +48,9 @@ async function MarketplacesContent() {
       registry={MARKETPLACE_REGISTRY}
       ebayOAuthReady={ebay.isConfigured}
       ebayEnvironment={ebay.environment}
+      shopifyOAuthReady={shopify.isConfigured}
+      shopifyWebhookUrl={shopify.webhookUrl}
+      shopifyRedirectUri={shopify.redirectUri}
       businessName={tenant.activeBusiness.name}
     />
   );

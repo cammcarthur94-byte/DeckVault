@@ -30,11 +30,13 @@ import {
   parseListingLimits,
 } from "@/lib/marketplaces/listing-limits";
 import { EbaySettingsPanel } from "@/components/marketplaces/ebay-settings-panel";
+import { ShopifySettingsPanel } from "@/components/marketplaces/shopify-settings-panel";
 import { MarketplaceIcon } from "@/components/marketplaces/marketplace-icon";
 import { MarketplaceIntegrationPanel } from "@/components/marketplaces/marketplace-integration-panel";
 import { PageHeader } from "@/components/shared/page-header";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { Input } from "@/components/ui/input";
 import {
   Card,
   CardContent,
@@ -56,11 +58,13 @@ interface MarketplacesWorkspaceProps {
   registry: readonly MarketplaceDefinition[];
   ebayOAuthReady: boolean;
   ebayEnvironment: "sandbox" | "production";
+  shopifyOAuthReady: boolean;
+  shopifyWebhookUrl: string;
+  shopifyRedirectUri: string;
   businessName: string;
 }
 
 const STORE_PLATFORM_PROVIDERS: MarketplaceProvider[] = [
-  "shopify",
   "square",
   "wix",
   "woocommerce",
@@ -231,11 +235,15 @@ export function MarketplacesWorkspace({
   registry,
   ebayOAuthReady,
   ebayEnvironment,
+  shopifyOAuthReady,
+  shopifyWebhookUrl,
+  shopifyRedirectUri,
   businessName,
 }: MarketplacesWorkspaceProps) {
   const [connections, setConnections] =
     useState<MarketplaceConnectionRecord[]>(initialConnections);
   const [selectedEbayRegion, setSelectedEbayRegion] = useState("US");
+  const [shopifyDomainInput, setShopifyDomainInput] = useState("");
   const [managingConnectionId, setManagingConnectionId] = useState<
     string | null
   >(null);
@@ -272,11 +280,19 @@ export function MarketplacesWorkspace({
           "eBay account connected, OAuth tokens encrypted, and initial Business Policies synced."
         );
         if (connId) setManagingConnectionId(connId);
+      } else if (connected === "shopify") {
+        await refreshConnections();
+        if (cancelled) return;
+        setInfo(
+          "Shopify store connected, OAuth access token encrypted, and store locations synced."
+        );
+        if (connId) setManagingConnectionId(connId);
       } else if (oauthErr) {
+        const providerLabel = oauthErr.startsWith("shopify") ? "Shopify" : "eBay";
         setError(
           detail
-            ? `eBay OAuth error (${oauthErr}): ${detail}`
-            : `eBay OAuth error: ${oauthErr.replace(/_/g, " ")}`
+            ? `${providerLabel} OAuth error (${oauthErr}): ${detail}`
+            : `${providerLabel} OAuth error: ${oauthErr.replace(/_/g, " ")}`
         );
       }
     });
@@ -381,6 +397,18 @@ export function MarketplacesWorkspace({
     );
   }
 
+  if (managingConnection && managingConnection.provider === "shopify") {
+    return (
+      <ShopifySettingsPanel
+        connection={managingConnection}
+        shopifyOAuthReady={shopifyOAuthReady}
+        webhookUrl={shopifyWebhookUrl}
+        onBack={() => setManagingConnectionId(null)}
+        onConnectionChanged={refreshConnections}
+      />
+    );
+  }
+
   if (managingConnection) {
     return (
       <MarketplaceIntegrationPanel
@@ -396,12 +424,15 @@ export function MarketplacesWorkspace({
   }
 
   const ebayConnections = connections.filter((c) => c.provider === "ebay");
+  const shopifyConnections = connections.filter((c) => c.provider === "shopify");
   const storeDefs = registry.filter((r) =>
     STORE_PLATFORM_PROVIDERS.includes(r.provider)
   );
   const otherDefs = registry.filter(
     (r) =>
-      r.provider !== "ebay" && !STORE_PLATFORM_PROVIDERS.includes(r.provider)
+      r.provider !== "ebay" &&
+      r.provider !== "shopify" &&
+      !STORE_PLATFORM_PROVIDERS.includes(r.provider)
   );
   const activeConnections = connections.filter(
     (c) => c.status === "connected" || c.status === "csv_only"
@@ -761,6 +792,223 @@ export function MarketplacesWorkspace({
               >
                 <Settings2 className="mr-1.5 h-3.5 w-3.5" />
                 Open Integration Settings
+              </Button>
+            )}
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* Primary Shopify Store Integration Card */}
+      <Card className="overflow-hidden shadow-xs">
+        <CardHeader className="border-b bg-muted/20 pb-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <MarketplaceIcon provider="shopify" size="lg" />
+              <div>
+                <div className="flex items-center gap-2">
+                  <CardTitle className="text-base">Shopify</CardTitle>
+                  <Badge variant="outline" className="text-[10px]">
+                    Admin GraphQL 2026-04
+                  </Badge>
+                  <Badge
+                    variant={
+                      shopifyConnections.some((c) => c.status === "connected")
+                        ? "default"
+                        : "secondary"
+                    }
+                    className="text-[10px]"
+                  >
+                    {shopifyConnections.some((c) => c.status === "connected")
+                      ? `${shopifyConnections.filter((c) => c.status === "connected").length} Connected`
+                      : "Not Connected"}
+                  </Badge>
+                </div>
+                <CardDescription className="mt-0.5 text-xs">
+                  Connect your Shopify store(s) via OAuth to publish TCG singles,
+                  sync centralized DeckLedger stock, and import orders.
+                </CardDescription>
+              </div>
+            </div>
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              nativeButton={false}
+              render={<a href="/api/listings/export?provider=shopify" download />}
+            >
+              <Download className="mr-1 h-3 w-3" />
+              Shopify CSV
+            </Button>
+          </div>
+        </CardHeader>
+
+        <CardContent className="grid gap-4 p-4 lg:grid-cols-5">
+          <div className="space-y-3 lg:col-span-3">
+            {!shopifyOAuthReady && (
+              <Alert>
+                <AlertTriangle className="h-4 w-4" />
+                <AlertTitle className="text-xs">
+                  Shopify App Credentials Needed
+                </AlertTitle>
+                <AlertDescription className="text-xs space-y-1">
+                  <p>
+                    Set <code>SHOPIFY_CLIENT_ID</code> and{" "}
+                    <code>SHOPIFY_CLIENT_SECRET</code> in your Vercel / local
+                    environment variables, and add this redirect URL in your
+                    Shopify Partners App settings:
+                  </p>
+                  <p className="font-mono text-[11px] break-all">
+                    {shopifyRedirectUri}
+                  </p>
+                </AlertDescription>
+              </Alert>
+            )}
+
+            {shopifyConnections.length > 0 ? (
+              <div className="space-y-2.5">
+                {shopifyConnections.map((conn) => (
+                  <div
+                    key={conn.id}
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3"
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex items-center gap-2">
+                        <span className="truncate text-sm font-medium">
+                          {conn.account_identifier || conn.shop_domain || "Shopify Store"}
+                        </span>
+                        <Badge
+                          variant={statusVariant(conn.status)}
+                          className="text-[10px]"
+                        >
+                          {formatConnectionStatus(conn.status)}
+                        </Badge>
+                        {conn.currency && (
+                          <Badge variant="outline" className="text-[10px]">
+                            {conn.currency}
+                          </Badge>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-muted-foreground">
+                        {conn.shop_domain || "—"} · Last synced:{" "}
+                        {formatSyncTime(conn.last_synced_at)}
+                      </p>
+                      {conn.auth_error && (
+                        <p className="text-[11px] text-destructive">
+                          {conn.auth_error}
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Button
+                        type="button"
+                        size="xs"
+                        onClick={() => setManagingConnectionId(conn.id)}
+                      >
+                        <Settings2 className="mr-1 h-3 w-3" />
+                        Manage Store
+                      </Button>
+                      {shopifyOAuthReady && conn.shop_domain && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          nativeButton={false}
+                          render={
+                            <a
+                              href={`/api/marketplaces/shopify/oauth/start?shop=${encodeURIComponent(conn.shop_domain)}&connectionId=${conn.id}`}
+                            />
+                          }
+                        >
+                          <ExternalLink className="mr-1 h-3 w-3" />
+                          Reconnect
+                        </Button>
+                      )}
+                      {conn.status === "connected" && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          className="text-destructive hover:text-destructive"
+                          disabled={busyId === conn.id}
+                          onClick={() => handleDisconnect(conn)}
+                        >
+                          <Unplug className="mr-1 h-3 w-3" />
+                          Disconnect
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="rounded-lg border border-dashed bg-muted/20 p-4 text-xs text-muted-foreground">
+                No Shopify store is connected yet. Enter your store domain below
+                and authorize via Shopify OAuth.
+              </div>
+            )}
+
+            <form
+              action="/api/marketplaces/shopify/oauth/start"
+              method="GET"
+              className="flex flex-col gap-2 border-t pt-3 sm:flex-row sm:items-center"
+              onSubmit={(e) => {
+                if (!shopifyDomainInput.trim()) {
+                  e.preventDefault();
+                  setError(
+                    "Enter your Shopify store domain (e.g. your-store.myshopify.com)."
+                  );
+                }
+              }}
+            >
+              <Input
+                name="shop"
+                value={shopifyDomainInput}
+                onChange={(e) => setShopifyDomainInput(e.target.value)}
+                placeholder="your-store.myshopify.com"
+                className="h-9 text-xs sm:w-64"
+                disabled={!shopifyOAuthReady}
+              />
+              <Button
+                type="submit"
+                size="sm"
+                disabled={!shopifyOAuthReady || !shopifyDomainInput.trim()}
+              >
+                <ExternalLink className="mr-1.5 h-3.5 w-3.5" />
+                Connect Shopify Store
+              </Button>
+            </form>
+          </div>
+
+          <div className="space-y-3 rounded-lg border bg-muted/20 p-4 lg:col-span-2">
+            <p className="text-xs font-semibold">Included with Shopify</p>
+            <ul className="space-y-2 text-xs text-muted-foreground">
+              <li className="flex items-start gap-2">
+                <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                Standalone SaaS OAuth with HMAC verification &amp; encrypted tokens
+              </li>
+              <li className="flex items-start gap-2">
+                <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                Publish &amp; update TCG products without duplicates (SKU/variant tracking)
+              </li>
+              <li className="flex items-start gap-2">
+                <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                Centralized stock sync by Shopify fulfillment location
+              </li>
+              <li className="flex items-start gap-2">
+                <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                Order import, cancellation restock &amp; HMAC-verified webhooks
+              </li>
+            </ul>
+            {shopifyConnections.length > 0 && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="w-full"
+                onClick={() => setManagingConnectionId(shopifyConnections[0].id)}
+              >
+                <Settings2 className="mr-1.5 h-3.5 w-3.5" />
+                Open Shopify Settings
               </Button>
             )}
           </div>

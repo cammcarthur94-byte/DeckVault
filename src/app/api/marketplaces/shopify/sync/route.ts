@@ -1,0 +1,227 @@
+import { NextResponse } from "next/server";
+import { z } from "zod";
+import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { getTenantContext } from "@/lib/tenant/context";
+import { canMutateOperationalData } from "@/lib/tenant/permissions";
+import {
+  syncShopifyInventoryLevels,
+  syncShopifyOrdersToDb,
+  syncShopifyStoreAndLocations,
+} from "@/lib/marketplaces/shopify-workflows";
+
+const syncActionSchema = z.object({
+  connectionId: z.string().uuid(),
+  action: z.enum([
+    "health",
+    "locations",
+    "inventory",
+    "orders",
+    "full",
+    "update_settings",
+  ]),
+  settings: z
+    .object({
+      defaultLocationId: z.string().nullable().optional(),
+      defaultProductStatus: z.enum(["ACTIVE", "DRAFT"]).optional(),
+      autoSyncInventory: z.boolean().optional(),
+    })
+    .optional(),
+});
+
+export async function GET(request: Request) {
+  const tenant = await getTenantContext();
+  if (tenant.status !== "ready" || !tenant.activeBusiness) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  const { searchParams } = new URL(request.url);
+  const connectionId = searchParams.get("connectionId");
+  if (!connectionId) {
+    return NextResponse.json(
+      { error: "connectionId query parameter is required." },
+      { status: 400 }
+    );
+  }
+
+  const supabase = await createSupabaseServerClient();
+  if (!supabase) {
+    return NextResponse.json(
+      { error: "Supabase not configured." },
+      { status: 503 }
+    );
+  }
+
+  const [{ data: connection }, { data: listings }, { data: jobs }] =
+    await Promise.all([
+      supabase
+        .from("marketplace_connections")
+        .select("*")
+        .eq("id", connectionId)
+        .eq("business_id", tenant.activeBusiness.id)
+        .eq("provider", "shopify")
+        .maybeSingle(),
+      supabase
+        .from("marketplace_listings")
+        .select(
+          "id, inventory_item_id, external_listing_id, sku, title, price, currency, quantity_listed, status, last_synced_at, last_error, sync_payload"
+        )
+        .eq("business_id", tenant.activeBusiness.id)
+        .eq("connection_id", connectionId)
+        .eq("marketplace", "shopify")
+        .order("updated_at", { ascending: false })
+        .limit(100),
+      supabase
+        .from("marketplace_sync_jobs")
+        .select("*")
+        .eq("business_id", tenant.activeBusiness.id)
+        .eq("connection_id", connectionId)
+        .order("created_at", { ascending: false })
+        .limit(20),
+    ]);
+
+  if (!connection) {
+    return NextResponse.json(
+      { error: "Shopify connection not found." },
+      { status: 404 }
+    );
+  }
+
+  return NextResponse.json({
+    connection,
+    listings: listings ?? [],
+    jobs: jobs ?? [],
+  });
+}
+
+export async function POST(request: Request) {
+  const tenant = await getTenantContext();
+  if (tenant.status !== "ready" || !tenant.activeBusiness) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+  if (!canMutateOperationalData(tenant.activeRole)) {
+    return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+  }
+
+  const body = await request.json().catch(() => null);
+  const parsed = syncActionSchema.safeParse(body);
+  if (!parsed.success) {
+    return NextResponse.json(
+      { error: "Invalid Shopify sync payload." },
+      { status: 400 }
+    );
+  }
+
+  const supabase = await createSupabaseServerClient();
+  if (!supabase) {
+    return NextResponse.json(
+      { error: "Supabase not configured." },
+      { status: 503 }
+    );
+  }
+
+  const businessId = tenant.activeBusiness.id;
+  const { connectionId, action, settings } = parsed.data;
+
+  if (action === "update_settings" && settings) {
+    const { data: conn } = await supabase
+      .from("marketplace_connections")
+      .select("id, settings")
+      .eq("id", connectionId)
+      .eq("business_id", businessId)
+      .maybeSingle();
+
+    if (!conn) {
+      return NextResponse.json(
+        { error: "Shopify connection not found." },
+        { status: 404 }
+      );
+    }
+
+    const merged = {
+      ...((conn.settings as Record<string, unknown>) ?? {}),
+      ...settings,
+    };
+
+    await supabase
+      .from("marketplace_connections")
+      .update({ settings: merged })
+      .eq("id", connectionId)
+      .eq("business_id", businessId);
+
+    return NextResponse.json({ ok: true, settings: merged });
+  }
+
+  const startedAt = new Date().toISOString();
+  const { data: jobRow } = await supabase
+    .from("marketplace_sync_jobs")
+    .insert({
+      business_id: businessId,
+      connection_id: connectionId,
+      provider: "shopify",
+      job_type: action,
+      status: "running",
+      started_at: startedAt,
+    })
+    .select("id")
+    .single();
+
+  const summary: Record<string, unknown> = {};
+  let overallOk = true;
+  let errorMessage: string | null = null;
+
+  if (action === "health" || action === "locations" || action === "full") {
+    const storeRes = await syncShopifyStoreAndLocations(
+      supabase,
+      businessId,
+      connectionId
+    );
+    summary.store = storeRes;
+    if (!storeRes.ok) {
+      overallOk = false;
+      errorMessage = storeRes.error || "Store health check failed.";
+    }
+  }
+
+  if ((action === "inventory" || action === "full") && overallOk) {
+    const invRes = await syncShopifyInventoryLevels(
+      supabase,
+      businessId,
+      connectionId
+    );
+    summary.inventory = invRes;
+    if (!invRes.ok) {
+      overallOk = false;
+      errorMessage = invRes.errors.join("; ") || "Inventory sync had errors.";
+    }
+  }
+
+  if ((action === "orders" || action === "full") && overallOk) {
+    const ordRes = await syncShopifyOrdersToDb(
+      supabase,
+      businessId,
+      connectionId
+    );
+    summary.orders = ordRes;
+    if (!ordRes.ok) {
+      overallOk = false;
+      errorMessage = ordRes.error || "Order sync failed.";
+    }
+  }
+
+  if (jobRow?.id) {
+    await supabase
+      .from("marketplace_sync_jobs")
+      .update({
+        status: overallOk ? "completed" : "failed",
+        summary,
+        error_message: errorMessage,
+        completed_at: new Date().toISOString(),
+      })
+      .eq("id", jobRow.id);
+  }
+
+  return NextResponse.json(
+    { ok: overallOk, summary, error: errorMessage },
+    { status: overallOk ? 200 : 422 }
+  );
+}

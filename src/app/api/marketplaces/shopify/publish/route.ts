@@ -1,0 +1,84 @@
+import { NextResponse } from "next/server";
+import { z } from "zod";
+import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { getTenantContext } from "@/lib/tenant/context";
+import { canMutateOperationalData } from "@/lib/tenant/permissions";
+import { publishInventoryItemToShopify } from "@/lib/marketplaces/shopify-workflows";
+
+const publishSchema = z.object({
+  connectionId: z.string().uuid(),
+  inventoryItemIds: z.array(z.string().uuid()).min(1).max(50),
+  status: z.enum(["ACTIVE", "DRAFT"]).optional(),
+  locationId: z.string().nullable().optional(),
+  overridePrice: z.number().min(0).nullable().optional(),
+});
+
+export async function POST(request: Request) {
+  const tenant = await getTenantContext();
+  if (tenant.status !== "ready" || !tenant.activeBusiness) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+  if (!canMutateOperationalData(tenant.activeRole)) {
+    return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+  }
+
+  const body = await request.json().catch(() => null);
+  const parsed = publishSchema.safeParse(body);
+  if (!parsed.success) {
+    return NextResponse.json(
+      { error: "Invalid Shopify publish request." },
+      { status: 400 }
+    );
+  }
+
+  const supabase = await createSupabaseServerClient();
+  if (!supabase) {
+    return NextResponse.json(
+      { error: "Supabase not configured." },
+      { status: 503 }
+    );
+  }
+
+  const { connectionId, inventoryItemIds, status, locationId, overridePrice } =
+    parsed.data;
+  const businessId = tenant.activeBusiness.id;
+
+  const results: Array<{
+    inventoryItemId: string;
+    ok: boolean;
+    action?: "created" | "updated";
+    shopifyProductId?: string;
+    error?: string;
+  }> = [];
+
+  for (const itemId of inventoryItemIds) {
+    const res = await publishInventoryItemToShopify(
+      supabase,
+      businessId,
+      connectionId,
+      itemId,
+      {
+        status,
+        locationId,
+        overridePrice: inventoryItemIds.length === 1 ? overridePrice : undefined,
+      }
+    );
+    results.push({
+      inventoryItemId: itemId,
+      ok: res.ok,
+      action: res.action,
+      shopifyProductId: res.shopifyProductId,
+      error: res.error,
+    });
+  }
+
+  const succeeded = results.filter((r) => r.ok).length;
+  const failed = results.length - succeeded;
+
+  return NextResponse.json({
+    ok: failed === 0,
+    succeeded,
+    failed,
+    results,
+  });
+}

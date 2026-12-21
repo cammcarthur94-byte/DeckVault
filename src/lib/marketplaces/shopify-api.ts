@@ -1,0 +1,771 @@
+import {
+  SHOPIFY_API_VERSION,
+  getShopifyConfig,
+} from "@/lib/marketplaces/shopify";
+
+export type FetchLike = typeof fetch;
+
+export interface ShopifyApiError {
+  status: number;
+  code: string;
+  message: string;
+  retryable: boolean;
+}
+
+export interface ShopifyApiResult<T> {
+  ok: boolean;
+  data?: T;
+  error?: ShopifyApiError;
+}
+
+export interface ShopifyTokenResponse {
+  access_token: string;
+  scope: string;
+}
+
+export interface ShopifyShopInfo {
+  id: string;
+  name: string;
+  myshopifyDomain: string;
+  primaryDomain?: { host: string } | null;
+  currencyCode: string;
+}
+
+export interface ShopifyLocation {
+  id: string;
+  name: string;
+  isActive: boolean;
+  fulfillsOnlineOrders: boolean;
+  address?: {
+    city?: string | null;
+    provinceCode?: string | null;
+    countryCode?: string | null;
+  } | null;
+}
+
+export interface ShopifyProductNode {
+  id: string;
+  title: string;
+  handle: string;
+  status: string;
+  productType?: string | null;
+  totalInventory?: number | null;
+  updatedAt?: string | null;
+  variants: {
+    nodes: Array<{
+      id: string;
+      sku: string | null;
+      price: string;
+      inventoryQuantity?: number | null;
+      inventoryItem?: { id: string } | null;
+    }>;
+  };
+}
+
+export interface ShopifyOrderNode {
+  id: string;
+  name: string;
+  createdAt: string;
+  displayFinancialStatus: string | null;
+  displayFulfillmentStatus: string | null;
+  cancelledAt: string | null;
+  totalPriceSet: {
+    shopMoney: { amount: string; currencyCode: string };
+  };
+  lineItems: {
+    nodes: Array<{
+      id: string;
+      sku: string | null;
+      title: string;
+      quantity: number;
+      variant?: { id: string } | null;
+      originalUnitPriceSet: {
+        shopMoney: { amount: string; currencyCode: string };
+      };
+    }>;
+  };
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export async function exchangeShopifyAuthorizationCode(
+  shopDomain: string,
+  code: string,
+  fetchImpl: FetchLike = fetch
+): Promise<ShopifyApiResult<ShopifyTokenResponse>> {
+  const cfg = getShopifyConfig();
+  if (!cfg.clientId || !cfg.clientSecret) {
+    return {
+      ok: false,
+      error: {
+        status: 503,
+        code: "SHOPIFY_NOT_CONFIGURED",
+        message: "SHOPIFY_CLIENT_ID and SHOPIFY_CLIENT_SECRET must be configured.",
+        retryable: false,
+      },
+    };
+  }
+
+  try {
+    const res = await fetchImpl(
+      `https://${shopDomain}/admin/oauth/access_token`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({
+          client_id: cfg.clientId,
+          client_secret: cfg.clientSecret,
+          code,
+        }),
+        cache: "no-store",
+      }
+    );
+
+    const text = await res.text();
+    const json = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    if (!res.ok || typeof json.access_token !== "string") {
+      return {
+        ok: false,
+        error: {
+          status: res.status,
+          code: "SHOPIFY_TOKEN_EXCHANGE_FAILED",
+          message:
+            (typeof json.error_description === "string"
+              ? json.error_description
+              : typeof json.error === "string"
+                ? json.error
+                : null) || `Shopify token exchange failed (HTTP ${res.status})`,
+          retryable: res.status >= 500 || res.status === 429,
+        },
+      };
+    }
+
+    return {
+      ok: true,
+      data: {
+        access_token: json.access_token,
+        scope: typeof json.scope === "string" ? json.scope : "",
+      },
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: {
+        status: 0,
+        code: "SHOPIFY_NETWORK_ERROR",
+        message: err instanceof Error ? err.message : "Network error contacting Shopify",
+        retryable: true,
+      },
+    };
+  }
+}
+
+/**
+ * Executes a Shopify Admin GraphQL API (2026-04) request with automatic retry
+ * on HTTP 429 / 5xx and GraphQL THROTTLED errors.
+ */
+export async function shopifyGraphql<T>(
+  shopDomain: string,
+  accessToken: string,
+  query: string,
+  variables: Record<string, unknown> = {},
+  fetchImpl: FetchLike = fetch
+): Promise<ShopifyApiResult<T>> {
+  const endpoint = `https://${shopDomain}/admin/api/${SHOPIFY_API_VERSION}/graphql.json`;
+  const maxAttempts = 3;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const res = await fetchImpl(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          "X-Shopify-Access-Token": accessToken,
+        },
+        body: JSON.stringify({ query, variables }),
+        cache: "no-store",
+      });
+
+      if ((res.status === 429 || res.status >= 500) && attempt < maxAttempts) {
+        const retryAfterSec = Number(res.headers.get("retry-after") || "0");
+        const delayMs =
+          retryAfterSec > 0 ? retryAfterSec * 1000 : 400 * Math.pow(2, attempt - 1);
+        await sleep(Math.min(delayMs, 4000));
+        continue;
+      }
+
+      const rawText = await res.text();
+      if (!res.ok) {
+        return {
+          ok: false,
+          error: {
+            status: res.status,
+            code: res.status === 401 ? "SHOPIFY_UNAUTHORIZED" : `HTTP_${res.status}`,
+            message:
+              res.status === 401
+                ? "Shopify access token was revoked or is invalid. Reconnect your Shopify store."
+                : `Shopify Admin API HTTP ${res.status}: ${rawText.slice(0, 200)}`,
+            retryable: res.status === 429 || res.status >= 500,
+          },
+        };
+      }
+
+      const parsed = JSON.parse(rawText) as {
+        data?: T;
+        errors?: Array<{ message?: string; extensions?: { code?: string } }>;
+      };
+
+      const throttled = parsed.errors?.some(
+        (e) => e.extensions?.code === "THROTTLED"
+      );
+      if (throttled && attempt < maxAttempts) {
+        await sleep(600 * attempt);
+        continue;
+      }
+
+      if (parsed.errors && parsed.errors.length > 0 && !parsed.data) {
+        return {
+          ok: false,
+          error: {
+            status: 400,
+            code: parsed.errors[0]?.extensions?.code || "GRAPHQL_ERROR",
+            message: parsed.errors.map((e) => e.message).filter(Boolean).join("; "),
+            retryable: Boolean(throttled),
+          },
+        };
+      }
+
+      return { ok: true, data: parsed.data };
+    } catch (err) {
+      if (attempt < maxAttempts) {
+        await sleep(350 * attempt);
+        continue;
+      }
+      return {
+        ok: false,
+        error: {
+          status: 0,
+          code: "SHOPIFY_NETWORK_ERROR",
+          message: err instanceof Error ? err.message : "Network error calling Shopify GraphQL",
+          retryable: true,
+        },
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    error: {
+      status: 503,
+      code: "SHOPIFY_RETRY_EXHAUSTED",
+      message: "Shopify API request failed after retries.",
+      retryable: true,
+    },
+  };
+}
+
+export async function fetchShopifyShopInfo(
+  shopDomain: string,
+  accessToken: string,
+  fetchImpl?: FetchLike
+): Promise<ShopifyApiResult<ShopifyShopInfo>> {
+  const res = await shopifyGraphql<{ shop: ShopifyShopInfo }>(
+    shopDomain,
+    accessToken,
+    `query ShopInfo {
+      shop {
+        id
+        name
+        myshopifyDomain
+        primaryDomain { host }
+        currencyCode
+      }
+    }`,
+    {},
+    fetchImpl
+  );
+  if (!res.ok || !res.data?.shop) {
+    return { ok: false, error: res.error };
+  }
+  return { ok: true, data: res.data.shop };
+}
+
+export async function fetchShopifyLocations(
+  shopDomain: string,
+  accessToken: string,
+  fetchImpl?: FetchLike
+): Promise<ShopifyApiResult<ShopifyLocation[]>> {
+  const res = await shopifyGraphql<{ locations: { nodes: ShopifyLocation[] } }>(
+    shopDomain,
+    accessToken,
+    `query LocationsList {
+      locations(first: 25) {
+        nodes {
+          id
+          name
+          isActive
+          fulfillsOnlineOrders
+          address {
+            city
+            provinceCode
+            countryCode
+          }
+        }
+      }
+    }`,
+    {},
+    fetchImpl
+  );
+  if (!res.ok || !res.data?.locations) {
+    return { ok: false, error: res.error };
+  }
+  return { ok: true, data: res.data.locations.nodes };
+}
+
+export async function fetchShopifyProducts(
+  shopDomain: string,
+  accessToken: string,
+  first = 25,
+  queryFilter?: string,
+  fetchImpl?: FetchLike
+): Promise<ShopifyApiResult<ShopifyProductNode[]>> {
+  const res = await shopifyGraphql<{ products: { nodes: ShopifyProductNode[] } }>(
+    shopDomain,
+    accessToken,
+    `query ShopProducts($first: Int!, $query: String) {
+      products(first: $first, query: $query, sortKey: UPDATED_AT, reverse: true) {
+        nodes {
+          id
+          title
+          handle
+          status
+          productType
+          totalInventory
+          updatedAt
+          variants(first: 5) {
+            nodes {
+              id
+              sku
+              price
+              inventoryQuantity
+              inventoryItem { id }
+            }
+          }
+        }
+      }
+    }`,
+    { first, query: queryFilter || null },
+    fetchImpl
+  );
+  if (!res.ok || !res.data?.products) {
+    return { ok: false, error: res.error };
+  }
+  return { ok: true, data: res.data.products.nodes };
+}
+
+export async function createShopifyCardProduct(
+  shopDomain: string,
+  accessToken: string,
+  input: {
+    title: string;
+    descriptionHtml: string;
+    productType: string;
+    vendor: string;
+    tags: string[];
+    status: "ACTIVE" | "DRAFT";
+    sku: string;
+    price: string;
+    availableQuantity: number;
+    locationId?: string | null;
+    imageUrl?: string | null;
+  },
+  fetchImpl?: FetchLike
+): Promise<
+  ShopifyApiResult<{
+    productId: string;
+    variantId: string | null;
+    inventoryItemId: string | null;
+    handle: string;
+    status: string;
+  }>
+> {
+  const media =
+    input.imageUrl && /^https?:\/\//i.test(input.imageUrl)
+      ? [{ originalSource: input.imageUrl, mediaContentType: "IMAGE", alt: input.title }]
+      : undefined;
+
+  const createRes = await shopifyGraphql<{
+    productCreate: {
+      product: ShopifyProductNode | null;
+      userErrors: Array<{ field?: string[]; message: string }>;
+    };
+  }>(
+    shopDomain,
+    accessToken,
+    `mutation CreateCardProduct($product: ProductCreateInput!, $media: [CreateMediaInput!]) {
+      productCreate(product: $product, media: $media) {
+        product {
+          id
+          title
+          handle
+          status
+          variants(first: 10) {
+            nodes {
+              id
+              sku
+              price
+              inventoryItem { id }
+            }
+          }
+        }
+        userErrors { field message }
+      }
+    }`,
+    {
+      product: {
+        title: input.title,
+        descriptionHtml: input.descriptionHtml,
+        productType: input.productType,
+        vendor: input.vendor,
+        tags: input.tags,
+        status: input.status,
+      },
+      media,
+    },
+    fetchImpl
+  );
+
+  if (!createRes.ok || !createRes.data?.productCreate) {
+    return { ok: false, error: createRes.error };
+  }
+  const createErrors = createRes.data.productCreate.userErrors ?? [];
+  const product = createRes.data.productCreate.product;
+  if (createErrors.length > 0 || !product) {
+    return {
+      ok: false,
+      error: {
+        status: 422,
+        code: "SHOPIFY_PRODUCT_CREATE_ERROR",
+        message:
+          createErrors.map((e) => e.message).join("; ") ||
+          "Shopify did not return a created product.",
+        retryable: false,
+      },
+    };
+  }
+
+  const defaultVariant = product.variants.nodes[0] ?? null;
+  let variantId = defaultVariant?.id ?? null;
+  let inventoryItemId = defaultVariant?.inventoryItem?.id ?? null;
+
+  // Update default variant with SKU, price, and tracked inventory
+  if (variantId) {
+    const varRes = await shopifyGraphql<{
+      productVariantsBulkUpdate: {
+        productVariants: Array<{
+          id: string;
+          sku: string | null;
+          price: string;
+          inventoryItem?: { id: string } | null;
+        }>;
+        userErrors: Array<{ field?: string[]; message: string }>;
+      };
+    }>(
+      shopDomain,
+      accessToken,
+      `mutation UpdateCardVariants($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
+        productVariantsBulkUpdate(productId: $productId, variants: $variants) {
+          productVariants {
+            id
+            sku
+            price
+            inventoryItem { id }
+          }
+          userErrors { field message }
+        }
+      }`,
+      {
+        productId: product.id,
+        variants: [
+          {
+            id: variantId,
+            price: input.price,
+            inventoryItem: { sku: input.sku, tracked: true },
+          },
+        ],
+      },
+      fetchImpl
+    );
+
+    if (varRes.ok && varRes.data?.productVariantsBulkUpdate?.productVariants?.[0]) {
+      const updatedVar = varRes.data.productVariantsBulkUpdate.productVariants[0];
+      variantId = updatedVar.id;
+      inventoryItemId = updatedVar.inventoryItem?.id ?? inventoryItemId;
+    }
+  }
+
+  // Activate & set inventory at the selected Shopify location
+  if (inventoryItemId && input.locationId) {
+    await setShopifyInventoryQuantity(
+      shopDomain,
+      accessToken,
+      inventoryItemId,
+      input.locationId,
+      input.availableQuantity,
+      fetchImpl
+    );
+  }
+
+  return {
+    ok: true,
+    data: {
+      productId: product.id,
+      variantId,
+      inventoryItemId,
+      handle: product.handle,
+      status: product.status,
+    },
+  };
+}
+
+export async function updateShopifyCardProduct(
+  shopDomain: string,
+  accessToken: string,
+  input: {
+    productId: string;
+    variantId?: string | null;
+    inventoryItemId?: string | null;
+    locationId?: string | null;
+    title: string;
+    descriptionHtml: string;
+    productType: string;
+    vendor: string;
+    tags: string[];
+    status: "ACTIVE" | "DRAFT";
+    sku: string;
+    price: string;
+    availableQuantity: number;
+  },
+  fetchImpl?: FetchLike
+): Promise<ShopifyApiResult<{ productId: string; handle: string; status: string }>> {
+  const updRes = await shopifyGraphql<{
+    productUpdate: {
+      product: { id: string; title: string; handle: string; status: string } | null;
+      userErrors: Array<{ field?: string[]; message: string }>;
+    };
+  }>(
+    shopDomain,
+    accessToken,
+    `mutation UpdateCardProduct($product: ProductUpdateInput!) {
+      productUpdate(product: $product) {
+        product {
+          id
+          title
+          handle
+          status
+        }
+        userErrors { field message }
+      }
+    }`,
+    {
+      product: {
+        id: input.productId,
+        title: input.title,
+        descriptionHtml: input.descriptionHtml,
+        productType: input.productType,
+        vendor: input.vendor,
+        tags: input.tags,
+        status: input.status,
+      },
+    },
+    fetchImpl
+  );
+
+  if (!updRes.ok || !updRes.data?.productUpdate) {
+    return { ok: false, error: updRes.error };
+  }
+  const errs = updRes.data.productUpdate.userErrors ?? [];
+  if (errs.length > 0 || !updRes.data.productUpdate.product) {
+    return {
+      ok: false,
+      error: {
+        status: 422,
+        code: "SHOPIFY_PRODUCT_UPDATE_ERROR",
+        message: errs.map((e) => e.message).join("; ") || "Product update failed.",
+        retryable: false,
+      },
+    };
+  }
+
+  if (input.variantId) {
+    await shopifyGraphql(
+      shopDomain,
+      accessToken,
+      `mutation UpdateCardVariants($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
+        productVariantsBulkUpdate(productId: $productId, variants: $variants) {
+          productVariants { id sku price }
+          userErrors { field message }
+        }
+      }`,
+      {
+        productId: input.productId,
+        variants: [
+          {
+            id: input.variantId,
+            price: input.price,
+            inventoryItem: { sku: input.sku, tracked: true },
+          },
+        ],
+      },
+      fetchImpl
+    );
+  }
+
+  if (input.inventoryItemId && input.locationId) {
+    await setShopifyInventoryQuantity(
+      shopDomain,
+      accessToken,
+      input.inventoryItemId,
+      input.locationId,
+      input.availableQuantity,
+      fetchImpl
+    );
+  }
+
+  return {
+    ok: true,
+    data: {
+      productId: updRes.data.productUpdate.product.id,
+      handle: updRes.data.productUpdate.product.handle,
+      status: updRes.data.productUpdate.product.status,
+    },
+  };
+}
+
+export async function setShopifyInventoryQuantity(
+  shopDomain: string,
+  accessToken: string,
+  inventoryItemId: string,
+  locationId: string,
+  quantity: number,
+  fetchImpl?: FetchLike
+): Promise<ShopifyApiResult<{ updated: boolean }>> {
+  const safeQty = Math.max(0, Math.floor(quantity));
+
+  // Ensure item is stocked/activated at the location first (idempotent in Shopify)
+  await shopifyGraphql(
+    shopDomain,
+    accessToken,
+    `mutation ActivateInventoryAtLocation($inventoryItemId: ID!, $locationId: ID!, $available: Int) {
+      inventoryActivate(inventoryItemId: $inventoryItemId, locationId: $locationId, available: $available) {
+        inventoryLevel { id }
+        userErrors { field message }
+      }
+    }`,
+    { inventoryItemId, locationId, available: safeQty },
+    fetchImpl
+  );
+
+  const setRes = await shopifyGraphql<{
+    inventorySetQuantities: {
+      inventoryAdjustmentGroup: { createdAt: string; reason: string } | null;
+      userErrors: Array<{ field?: string[]; message: string }>;
+    };
+  }>(
+    shopDomain,
+    accessToken,
+    `mutation SetCardInventory($input: InventorySetQuantitiesInput!) {
+      inventorySetQuantities(input: $input) {
+        inventoryAdjustmentGroup {
+          createdAt
+          reason
+        }
+        userErrors { field message }
+      }
+    }`,
+    {
+      input: {
+        name: "available",
+        reason: "correction",
+        ignoreCompareQuantity: true,
+        quantities: [
+          {
+            inventoryItemId,
+            locationId,
+            quantity: safeQty,
+          },
+        ],
+      },
+    },
+    fetchImpl
+  );
+
+  if (!setRes.ok || !setRes.data?.inventorySetQuantities) {
+    return { ok: false, error: setRes.error };
+  }
+  const errs = setRes.data.inventorySetQuantities.userErrors ?? [];
+  if (errs.length > 0) {
+    return {
+      ok: false,
+      error: {
+        status: 422,
+        code: "SHOPIFY_INVENTORY_SET_ERROR",
+        message: errs.map((e) => e.message).join("; "),
+        retryable: false,
+      },
+    };
+  }
+  return { ok: true, data: { updated: true } };
+}
+
+export async function fetchShopifyOrders(
+  shopDomain: string,
+  accessToken: string,
+  first = 30,
+  queryFilter?: string,
+  fetchImpl?: FetchLike
+): Promise<ShopifyApiResult<ShopifyOrderNode[]>> {
+  const res = await shopifyGraphql<{ orders: { nodes: ShopifyOrderNode[] } }>(
+    shopDomain,
+    accessToken,
+    `query RecentOrders($first: Int!, $query: String) {
+      orders(first: $first, query: $query, sortKey: CREATED_AT, reverse: true) {
+        nodes {
+          id
+          name
+          createdAt
+          displayFinancialStatus
+          displayFulfillmentStatus
+          cancelledAt
+          totalPriceSet {
+            shopMoney { amount currencyCode }
+          }
+          lineItems(first: 50) {
+            nodes {
+              id
+              sku
+              title
+              quantity
+              variant { id }
+              originalUnitPriceSet {
+                shopMoney { amount currencyCode }
+              }
+            }
+          }
+        }
+      }
+    }`,
+    { first, query: queryFilter || null },
+    fetchImpl
+  );
+  if (!res.ok || !res.data?.orders) {
+    return { ok: false, error: res.error };
+  }
+  return { ok: true, data: res.data.orders.nodes };
+}
