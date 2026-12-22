@@ -1,3 +1,5 @@
+import { calculateMarketplaceEstimatedFees } from "@/lib/marketplaces/fee-schedules";
+
 export interface AnalyticsInventoryRow {
   game_slug: string;
   rarity: string | null;
@@ -10,6 +12,13 @@ export interface AnalyticsInventoryRow {
   acquisition_cost: number | null;
   location_path: string | null;
   currency?: string | null;
+  created_at?: string | null;
+}
+
+export interface AnalyticsOrderItem {
+  quantity: number;
+  unit_price: number;
+  acquisition_cost?: number | null;
 }
 
 export interface AnalyticsOrderRow {
@@ -18,6 +27,8 @@ export interface AnalyticsOrderRow {
   total_value: number;
   order_date: string;
   currency?: string | null;
+  region?: string | null;
+  items?: AnalyticsOrderItem[];
 }
 
 export interface AnalyticsScanRow {
@@ -49,6 +60,9 @@ export interface BusinessAnalyticsReport {
     orderCount: number;
     revenue: number;
     averageOrderValue: number;
+    estimatedFees: number | null;
+    estimatedProfit: number | null;
+    costedOrders: number;
   }>;
   revenueTrend: RevenueTrendPoint[];
   salesTotals: {
@@ -56,6 +70,15 @@ export interface BusinessAnalyticsReport {
     totalRevenue: number;
     averageOrderValue: number | null;
   };
+  profitSummary: {
+    completedOrders: number;
+    ordersWithFeeEstimate: number;
+    ordersWithCostData: number;
+    ordersMissingCostData: number;
+    totalEstimatedFees: number | null;
+    grossProfit: number | null;
+  };
+  inventoryAging: BreakdownBucket[];
   scanningSummary: {
     totalScanned: number;
     matchedOrInventoried: number;
@@ -102,15 +125,24 @@ export function computeBusinessAnalytics(input: {
   orders: AnalyticsOrderRow[];
   scans: AnalyticsScanRow[];
   valuationMode?: InventoryValuationMode;
+  asOf?: string;
 }): BusinessAnalyticsReport {
   const mode: InventoryValuationMode = input.valuationMode ?? "cost_basis";
   const byGame = new Map<string, BreakdownBucket>();
   const byRarity = new Map<string, BreakdownBucket>();
   const byTier = new Map<string, BreakdownBucket>();
   const byLocation = new Map<string, BreakdownBucket>();
+  const byAge = new Map<string, BreakdownBucket>();
+  const asOfMs = Date.parse(input.asOf ?? new Date().toISOString());
 
   for (const row of input.inventory) {
-    const qty = Number(row.quantity ?? 0);
+    // Use available units (on-hand minus reserved) so chart totals match the
+    // shared inventory selector and never value reserved stock.
+    const qty = Math.max(
+      0,
+      Math.floor(Number(row.quantity ?? 0)) -
+        Math.floor(Number(row.reserved_quantity ?? 0))
+    );
     const rawUnitVal =
       mode === "market" ? row.estimated_market_value : row.acquisition_cost;
     const val = rawUnitVal !== null && rawUnitVal !== undefined ? Number(rawUnitVal) : null;
@@ -118,6 +150,18 @@ export function computeBusinessAnalytics(input: {
     addToBucket(byRarity, row.rarity || "Unspecified", qty, val);
     addToBucket(byTier, getValueTier(val, mode), qty, val);
     addToBucket(byLocation, row.location_path || "Unassigned", qty, val);
+
+    const createdMs = row.created_at ? Date.parse(row.created_at) : NaN;
+    let ageKey = "Unknown age";
+    if (Number.isFinite(createdMs) && Number.isFinite(asOfMs)) {
+      const days = Math.max(0, Math.floor((asOfMs - createdMs) / 86_400_000));
+      if (days <= 30) ageKey = "0–30 days";
+      else if (days <= 90) ageKey = "31–90 days";
+      else if (days <= 180) ageKey = "91–180 days";
+      else if (days <= 365) ageKey = "181–365 days";
+      else ageKey = "365+ days";
+    }
+    addToBucket(byAge, ageKey, qty, val);
   }
 
   const sortByValueDesc = (m: Map<string, BreakdownBucket>) =>
@@ -125,16 +169,84 @@ export function computeBusinessAnalytics(input: {
 
   // Sales Overview (exclude canceled orders)
   const validOrders = input.orders.filter((o) => o.order_status !== "canceled");
-  const mktMap = new Map<string, { orderCount: number; revenue: number }>();
+  const mktMap = new Map<
+    string,
+    {
+      orderCount: number;
+      revenue: number;
+      fees: number;
+      feeOrders: number;
+      profit: number;
+      costedOrders: number;
+    }
+  >();
   let totalRevenue = 0;
+  let totalFees = 0;
+  let feeOrders = 0;
+  let totalProfit = 0;
+  let costedOrders = 0;
 
   for (const order of validOrders) {
     const val = Number(order.total_value ?? 0);
     totalRevenue += val;
     const key = order.marketplace.toUpperCase();
-    const prev = mktMap.get(key) ?? { orderCount: 0, revenue: 0 };
+    const prev = mktMap.get(key) ?? {
+      orderCount: 0,
+      revenue: 0,
+      fees: 0,
+      feeOrders: 0,
+      profit: 0,
+      costedOrders: 0,
+    };
     prev.orderCount += 1;
     prev.revenue = Number((prev.revenue + val).toFixed(2));
+
+    const items = order.items ?? [];
+    const hasAllCosts =
+      items.length > 0 &&
+      items.every(
+        (item) =>
+          item.acquisition_cost !== null && item.acquisition_cost !== undefined
+      );
+    const acquisitionCost = hasAllCosts
+      ? Number(
+          items
+            .reduce(
+              (sum, item) =>
+                sum + Number(item.quantity ?? 0) * Number(item.acquisition_cost ?? 0),
+              0
+            )
+            .toFixed(2)
+        )
+      : null;
+    const fee = calculateMarketplaceEstimatedFees({
+      provider: order.marketplace.toLowerCase(),
+      region: order.region || "US",
+      currency: order.currency || "USD",
+      listingPrice: val,
+      acquisitionCost,
+      itemsInOrder: Math.max(
+        1,
+        items.reduce((sum, item) => sum + Number(item.quantity ?? 0), 0)
+      ),
+      sellerPaidShipping: 0,
+    });
+    const estimatedFees = fee.totalEstimatedFees;
+    if (estimatedFees !== null) {
+      totalFees += estimatedFees;
+      feeOrders += 1;
+      prev.fees = Number((prev.fees + estimatedFees).toFixed(2));
+      prev.feeOrders += 1;
+    }
+    if (hasAllCosts && acquisitionCost !== null) {
+      costedOrders += 1;
+      prev.costedOrders += 1;
+      if (estimatedFees !== null) {
+        const orderProfit = val - estimatedFees - acquisitionCost;
+        totalProfit += orderProfit;
+        prev.profit = Number((prev.profit + orderProfit).toFixed(2));
+      }
+    }
     mktMap.set(key, prev);
   }
 
@@ -147,6 +259,13 @@ export function computeBusinessAnalytics(input: {
         stats.orderCount > 0
           ? Number((stats.revenue / stats.orderCount).toFixed(2))
           : 0,
+      estimatedFees:
+        stats.feeOrders > 0 ? Number(stats.fees.toFixed(2)) : null,
+      estimatedProfit:
+        stats.costedOrders > 0 && stats.feeOrders > 0
+          ? Number(stats.profit.toFixed(2))
+          : null,
+      costedOrders: stats.costedOrders,
     }))
     .sort((a, b) => b.revenue - a.revenue);
 
@@ -205,6 +324,16 @@ export function computeBusinessAnalytics(input: {
           ? Number((totalRevenue / validOrders.length).toFixed(2))
           : null,
     },
+    profitSummary: {
+      completedOrders: validOrders.length,
+      ordersWithFeeEstimate: feeOrders,
+      ordersWithCostData: costedOrders,
+      ordersMissingCostData: Math.max(0, validOrders.length - costedOrders),
+      totalEstimatedFees: feeOrders > 0 ? Number(totalFees.toFixed(2)) : null,
+      grossProfit:
+        costedOrders > 0 && feeOrders > 0 ? Number(totalProfit.toFixed(2)) : null,
+    },
+    inventoryAging: sortByValueDesc(byAge),
     scanningSummary: {
       totalScanned,
       matchedOrInventoried,

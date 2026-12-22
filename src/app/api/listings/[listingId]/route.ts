@@ -12,6 +12,7 @@ import {
   withdrawSingleEbayListingRow,
   type InventoryItemForPublish,
 } from "@/lib/marketplaces/ebay-workflows";
+import { publishInventoryItemToShopify } from "@/lib/marketplaces/shopify-workflows";
 import type { MarketplaceConnectionRecord } from "@/lib/marketplaces/types";
 
 const patchListingSchema = z.object({
@@ -200,6 +201,7 @@ export async function PATCH(
         await supabase
           .from("marketplace_listings")
           .update({
+            status: "error",
             ...(ebayPub.offerId ? { external_offer_id: ebayPub.offerId } : {}),
             last_error: ebayPub.error || "Failed to publish listing to eBay.",
             last_synced_at: nowIso,
@@ -215,6 +217,48 @@ export async function PATCH(
       externalOfferId = ebayPub.offerId ?? externalOfferId;
       externalListingId = ebayPub.listingId ?? externalListingId;
       resolvedMarketplaceId = ebayPub.marketplaceId ?? resolvedMarketplaceId;
+    }
+
+    // Publish or update the real Shopify product instead of only flipping the
+    // local row to active.
+    if (conn.provider === "shopify") {
+      if (!inv) {
+        return NextResponse.json(
+          { error: "Inventory item is missing for this Shopify listing." },
+          { status: 400 }
+        );
+      }
+      const shopifyPub = await publishInventoryItemToShopify(
+        supabase,
+        tenant.activeBusiness.id,
+        conn.id,
+        inv.id,
+        {
+          status: "ACTIVE",
+          overridePrice: effectivePrice,
+          existingListingId: listing.id,
+        }
+      );
+      if (!shopifyPub.ok) {
+        await supabase
+          .from("marketplace_listings")
+          .update({
+            status: "error",
+            last_error:
+              shopifyPub.error || "Failed to publish listing to Shopify.",
+            last_synced_at: nowIso,
+          })
+          .eq("id", listingId);
+        return NextResponse.json(
+          {
+            error:
+              shopifyPub.error || "Failed to publish listing to Shopify.",
+          },
+          { status: 400 }
+        );
+      }
+      externalListingId = shopifyPub.shopifyProductId ?? externalListingId;
+      resolvedMarketplaceId = "SHOPIFY";
     }
 
     const { data: updated, error } = await supabase

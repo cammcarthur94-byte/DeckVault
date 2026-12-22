@@ -48,6 +48,32 @@ const CATEGORY_IDS: CleanupCategoryId[] = [
   "missing_costs",
 ];
 
+const ROOT_CAUSE_GROUPS: Array<{
+  id: string;
+  label: string;
+  description: string;
+  categories: CleanupCategoryId[];
+}> = [
+  {
+    id: "listing_conflicts",
+    label: "Listing & Duplicate Conflicts",
+    description: "Duplicate records, duplicate live listings, sync errors, and oversell risks.",
+    categories: ["duplicates", "marketplace_duplicates", "marketplace_conflicts"],
+  },
+  {
+    id: "card_data",
+    label: "Incomplete Card Data",
+    description: "Missing identifiers or card attributes needed for reliable publishing.",
+    categories: ["missing_details"],
+  },
+  {
+    id: "storage_cost",
+    label: "Storage & Cost Gaps",
+    description: "Stock without a location or acquisition cost.",
+    categories: ["unassigned_locations", "missing_costs"],
+  },
+];
+
 function isCategoryId(value: string | null | undefined): value is CleanupCategoryId {
   return Boolean(value) && CATEGORY_IDS.includes(value as CleanupCategoryId);
 }
@@ -674,42 +700,73 @@ export function InventoryCleanupView({
       ) : (
         <>
           <div
-            role="tablist"
-            aria-label="Cleanup categories"
-            className="flex gap-1 overflow-x-auto rounded-lg border bg-muted/40 p-1"
+            role="navigation"
+            aria-label="Cleanup issues grouped by root cause"
+            className="grid gap-2.5 md:grid-cols-3"
           >
-            {report.categories.map((category) => {
-              const active = category.id === activeCategory;
+            {ROOT_CAUSE_GROUPS.map((group) => {
+              const categories = group.categories
+                .map((id) => report.categories.find((category) => category.id === id))
+                .filter((category): category is NonNullable<typeof category> => Boolean(category));
+              const groupTotal = categories.reduce((sum, category) => sum + category.count, 0);
               return (
-                <button
-                  key={category.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  aria-label={`${category.label} (${category.count})`}
-                  onClick={() => selectCategory(category.id)}
-                  className={cn(
-                    "inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
-                    active
-                      ? "bg-background text-foreground shadow-xs"
-                      : "text-muted-foreground hover:bg-background/60 hover:text-foreground"
-                  )}
-                >
-                  {category.count > 0 && (
-                    <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
-                  )}
-                  {category.label}
-                  <span
-                    className={cn(
-                      "rounded-full px-1.5 py-0.2 text-[10px] tabular-nums",
-                      category.count > 0
-                        ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
-                        : "bg-muted text-muted-foreground"
-                    )}
-                  >
-                    {category.count.toLocaleString()}
-                  </span>
-                </button>
+                <Card key={group.id} className="shadow-xs gap-2 py-3">
+                  <CardHeader className="px-3 pb-0">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <p className="text-xs font-semibold">{group.label}</p>
+                        <p className="mt-0.5 text-[11px] text-muted-foreground">{group.description}</p>
+                      </div>
+                      <span
+                        className={cn(
+                          "shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold tabular-nums",
+                          groupTotal > 0
+                            ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                            : "bg-muted text-muted-foreground"
+                        )}
+                      >
+                        {groupTotal.toLocaleString()}
+                      </span>
+                    </div>
+                  </CardHeader>
+                  <CardContent className="space-y-1 px-3 pt-0">
+                    {categories.map((category) => {
+                      const active = category.id === activeCategory;
+                      return (
+                        <button
+                          key={category.id}
+                          type="button"
+                          aria-pressed={active}
+                          aria-label={`${category.label} (${category.count})`}
+                          onClick={() => selectCategory(category.id)}
+                          className={cn(
+                            "flex w-full items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-left text-xs transition-colors",
+                            active
+                              ? "border-primary/50 bg-primary/5 font-semibold text-foreground"
+                              : "border-transparent text-muted-foreground hover:border-border hover:bg-muted/40 hover:text-foreground"
+                          )}
+                        >
+                          <span className="flex min-w-0 items-center gap-1.5 truncate">
+                            {category.count > 0 && (
+                              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
+                            )}
+                            {category.label}
+                          </span>
+                          <span
+                            className={cn(
+                              "shrink-0 rounded-full px-1.5 py-0.5 text-[10px] tabular-nums",
+                              category.count > 0
+                                ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                                : "bg-muted text-muted-foreground"
+                            )}
+                          >
+                            {category.count.toLocaleString()}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </CardContent>
+                </Card>
               );
             })}
           </div>
@@ -915,6 +972,9 @@ export function InventoryCleanupView({
                                 <p className="text-[11px] text-muted-foreground">
                                   {finding.accountLabel || "Connected account"} ·{" "}
                                   {finding.detail}
+                                </p>
+                                <p className="text-[11px] text-muted-foreground">
+                                  Pick one listing to keep. The others are archived after confirmation; physical inventory quantities are never changed.
                                 </p>
                               </div>
                               {resolvable ? (

@@ -117,6 +117,67 @@ describe("Phase 9: Real-Data Business Analytics & Reliability", () => {
     });
     expect(empty.salesTotals.averageOrderValue).toBeNull();
     expect(empty.scanningSummary.measuredMatchRatePercent).toBeNull();
+    expect(empty.profitSummary.totalEstimatedFees).toBeNull();
+    expect(empty.profitSummary.grossProfit).toBeNull();
+  });
+
+  it("uses available units for breakdowns, buckets inventory aging, and computes fees/profit only from real cost data", () => {
+    const report = computeBusinessAnalytics({
+      inventory: [
+        {
+          game_slug: "pokemon",
+          rarity: "Rare Holo",
+          quantity: 3,
+          reserved_quantity: 1,
+          estimated_market_value: 100,
+          acquisition_cost: 40,
+          location_path: null,
+          created_at: "2025-01-01T00:00:00Z",
+        },
+        {
+          game_slug: "mtg",
+          rarity: null,
+          quantity: 1,
+          reserved_quantity: 0,
+          estimated_market_value: 5,
+          acquisition_cost: null,
+          location_path: null,
+          created_at: null,
+        },
+      ],
+      orders: [
+        {
+          marketplace: "ebay",
+          order_status: "completed",
+          total_value: 100,
+          order_date: "2026-12-20T00:00:00Z",
+          currency: "USD",
+          items: [{ quantity: 1, unit_price: 100, acquisition_cost: 40 }],
+        },
+        {
+          marketplace: "ebay",
+          order_status: "completed",
+          total_value: 50,
+          order_date: "2026-12-20T00:00:00Z",
+          currency: "USD",
+          items: [{ quantity: 1, unit_price: 50, acquisition_cost: null }],
+        },
+      ],
+      scans: [],
+      valuationMode: "market",
+      asOf: "2026-12-22T00:00:00Z",
+    });
+
+    // 3 on-hand minus 1 reserved = 2 available units valued at market.
+    expect(report.inventoryByGame[0]).toMatchObject({ key: "POKEMON", units: 2, value: 200 });
+    expect(report.inventoryAging.some((b) => b.key === "365+ days")).toBe(true);
+    expect(report.inventoryAging.some((b) => b.key === "Unknown age")).toBe(true);
+    expect(report.profitSummary.ordersWithFeeEstimate).toBeGreaterThan(0);
+    expect(report.profitSummary.ordersWithCostData).toBe(1);
+    expect(report.profitSummary.ordersMissingCostData).toBe(1);
+    expect(report.profitSummary.totalEstimatedFees).not.toBeNull();
+    expect(report.profitSummary.grossProfit).not.toBeNull();
+    expect(report.inventoryByLocation[0]).toMatchObject({ key: "Unassigned", units: 3 });
   });
 
   it("retries transient failures with exponential backoff and succeeds on recovery", async () => {

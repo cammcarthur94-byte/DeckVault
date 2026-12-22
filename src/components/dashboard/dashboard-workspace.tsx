@@ -3,7 +3,6 @@
 import { useCallback, useState } from "react";
 import Link from "next/link";
 import {
-  Boxes,
   Calendar,
   ChevronDown,
   DollarSign,
@@ -23,7 +22,6 @@ import type {
   DashboardOverviewData,
 } from "@/lib/dashboard/overview";
 import { MetricCard } from "@/components/shared/metric-card";
-import { PerformanceSection } from "@/components/dashboard/performance-section";
 import { MarketplaceHealthSection } from "@/components/dashboard/marketplace-health-section";
 import { ActionCenterSection } from "@/components/dashboard/action-center-section";
 import { RecentActivitySection } from "@/components/dashboard/recent-activity-section";
@@ -131,8 +129,7 @@ export function DashboardWorkspace({
     void fetchOverview("custom", customFrom, customTo);
   }
 
-  const { kpis, performance, marketplaceHealth, actionCenter, recentActivity, range } =
-    data;
+  const { kpis, marketplaceHealth, actionCenter, recentActivity, range } = data;
   const currency = kpis.currency;
 
   const inventoryValueSubtext =
@@ -152,7 +149,7 @@ export function DashboardWorkspace({
               {businessName}
             </h2>
             <p className="text-xs text-muted-foreground">
-              Business performance, marketplace health, and prioritized actions.
+              Inventory value, listings, revenue, open orders, and priority actions.
             </p>
           </div>
 
@@ -285,10 +282,10 @@ export function DashboardWorkspace({
         </Alert>
       )}
 
-      {/* Row 1: Five Primary Business Overview KPIs */}
+      {/* Four primary KPIs */}
       <section
         aria-label="Business overview"
-        className="grid grid-cols-2 gap-2.5 md:grid-cols-3 xl:grid-cols-5"
+        className="grid grid-cols-2 gap-2.5 lg:grid-cols-4"
       >
         <MetricCard
           compact
@@ -301,14 +298,6 @@ export function DashboardWorkspace({
         />
         <MetricCard
           compact
-          label="Total Inventory"
-          value={kpis.totalCards.toLocaleString()}
-          subtext={`${kpis.uniqueItems.toLocaleString()} unique item${kpis.uniqueItems === 1 ? "" : "s"}${kpis.otherCurrencyUnits > 0 ? ` · ${kpis.otherCurrencyUnits} other currency` : ""}`}
-          icon={<Boxes className="h-3.5 w-3.5" />}
-          href="/inventory"
-        />
-        <MetricCard
-          compact
           label="Active Listings"
           value={kpis.activeListings.toLocaleString()}
           subtext={`${kpis.connectedAccounts} connected account${kpis.connectedAccounts === 1 ? "" : "s"}`}
@@ -318,7 +307,7 @@ export function DashboardWorkspace({
         />
         <MetricCard
           compact
-          label="Sales Revenue"
+          label="Revenue"
           value={
             kpis.salesRevenue !== null
               ? formatMoney(kpis.salesRevenue, currency)
@@ -341,19 +330,12 @@ export function DashboardWorkspace({
           icon={<ShoppingCart className="h-3.5 w-3.5" />}
           href="/orders"
           tone={kpis.openOrders > 0 ? "warning" : "default"}
-          className="col-span-2 md:col-span-1"
         />
       </section>
 
-      {/* Row 2: Business Performance + Marketplace Health */}
       <div className="grid gap-3 lg:grid-cols-12">
         <div className="min-w-0 lg:col-span-7">
-          <PerformanceSection
-            performance={performance}
-            currency={currency}
-            rangeLabel={range.label}
-            loading={loading}
-          />
+          <ActionCenterSection actionCenter={actionCenter} />
         </div>
         <div className="min-w-0 lg:col-span-5">
           <MarketplaceHealthSection
@@ -363,11 +345,7 @@ export function DashboardWorkspace({
         </div>
       </div>
 
-      {/* Row 3: Unified Action Center */}
-      <ActionCenterSection actionCenter={actionCenter} />
-
-      {/* Row 4: Unified Chronological Recent Activity */}
-      <RecentActivitySection events={recentActivity} />
+      <RecentActivitySection events={recentActivity.slice(0, 3)} />
 
       {/* Inline Marketplace Diagnostics Modal */}
       <ConnectionDiagnosticsDialog

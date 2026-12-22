@@ -8,6 +8,7 @@ import {
   getValidEbayAccessToken,
 } from "@/lib/marketplaces/credentials";
 import { fetchEbaySellerIdentity } from "@/lib/marketplaces/ebay-api";
+import { revalidateEbayConnectionListings } from "@/lib/marketplaces/ebay-workflows";
 import {
   getConnectionListingLimitStatus,
   normalizeListingLimits,
@@ -285,7 +286,25 @@ export async function PATCH(
     return NextResponse.json({ error: error.message }, { status: 500 });
   }
 
-  return NextResponse.json({ connection: updated });
+  let revalidation:
+    | Awaited<ReturnType<typeof revalidateEbayConnectionListings>>
+    | null = null;
+  if (
+    existing.provider === "ebay" &&
+    parsed.data.policies &&
+    updated?.policies
+  ) {
+    revalidation = await revalidateEbayConnectionListings(supabase, {
+      businessId: tenant.activeBusiness.id,
+      connection: {
+        id: connectionId,
+        region: updated.region as string,
+        policies: updated.policies as Record<string, unknown>,
+      },
+    });
+  }
+
+  return NextResponse.json({ connection: updated, revalidation });
 }
 
 export async function DELETE(

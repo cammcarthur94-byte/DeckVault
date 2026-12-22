@@ -62,6 +62,7 @@ export interface MarketplaceAccountGroup {
   hasSyncFailure: boolean;
   isSyncing: boolean;
   hasError: boolean;
+  hasDuplicateListings: boolean;
   latestError: string | null;
   latestSyncedAt: string | null;
 }
@@ -239,6 +240,7 @@ export interface InventoryGroup {
   status: InventoryGroupStatus;
   hasOversellRisk: boolean;
   hasOpenConflict: boolean;
+  hasDuplicateListings: boolean;
   isSyncing: boolean;
   hasSyncFailure: boolean;
   openConflictTypes: string[];
@@ -607,9 +609,15 @@ export function buildInventoryGroups(
       );
       const activeCount = pubs.filter((p) => p.statusKey === "active").length;
       const draftCount = pubs.filter((p) => p.statusKey === "draft").length;
+      const duplicateCandidates = pubs.filter((p) => {
+        if (p.statusKey !== "active") return false;
+        const meta = (p.listing.metadata ?? {}) as Record<string, unknown>;
+        return meta.additionalListingConfirmed !== true;
+      });
+      const hasDuplicateListings = duplicateCandidates.length > 1;
 
       let accountStatus: MarketplaceAccountStatus;
-      if (hasError) accountStatus = "needs_attention";
+      if (hasError || hasDuplicateListings) accountStatus = "needs_attention";
       else if (isSyncing) accountStatus = "syncing";
       else if (activeCount > 0) accountStatus = "active";
       else if (draftCount > 0) accountStatus = "draft";
@@ -639,6 +647,7 @@ export function buildInventoryGroups(
         hasSyncFailure,
         isSyncing,
         hasError,
+        hasDuplicateListings,
         latestError,
         latestSyncedAt: latestSyncedAtForAccount,
       });
@@ -668,6 +677,9 @@ export function buildInventoryGroups(
     const anyListingNeedsAttention = publications.some(
       (pub) => pub.publicationStatus === "needs_attention"
     );
+    const hasDuplicateListings = accountGroups.some(
+      (account) => account.hasDuplicateListings
+    );
     const hasOversellConflict = activeConflictTypes.has("oversell");
 
     const hasQuantityMismatch = activePublications.some(
@@ -679,7 +691,7 @@ export function buildInventoryGroups(
       activePublications.some((pub) => pub.hasOversellConflict);
 
     let status: InventoryGroupStatus;
-    if (hasOversellRisk || anyListingNeedsAttention) {
+    if (hasOversellRisk || anyListingNeedsAttention || hasDuplicateListings) {
       status = "needs_attention";
     } else if (anyFailedSync || activeConflictTypes.has("sync_failure")) {
       status = "sync_failed";
@@ -766,6 +778,7 @@ export function buildInventoryGroups(
       status,
       hasOversellRisk,
       hasOpenConflict: openConflicts.length > 0,
+      hasDuplicateListings,
       isSyncing: anyPendingSync,
       hasSyncFailure: anyFailedSync,
       openConflictTypes: Array.from(activeConflictTypes),
@@ -798,7 +811,8 @@ export function matchesInventoryGroupTab(
         group.status === "needs_attention" ||
         group.status === "sync_failed" ||
         group.hasOversellRisk ||
-        group.hasSyncFailure
+        group.hasSyncFailure ||
+        group.hasDuplicateListings
       );
   }
 }

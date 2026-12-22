@@ -228,21 +228,24 @@ export function validateEbayConnectionPolicies(params: {
       params.connection.region
   );
 
+  // Account-level policies take precedence over a selling profile. A profile
+  // is only an explicit listing-level override and must never shadow newer
+  // account defaults.
   const fulfillmentId =
-    params.profile?.fulfillment_policy_id ||
     params.connection.policies?.shippingPolicyId ||
+    params.profile?.fulfillment_policy_id ||
     null;
   const returnId =
-    params.profile?.return_policy_id ||
     params.connection.policies?.returnPolicyId ||
+    params.profile?.return_policy_id ||
     null;
   const paymentId =
-    params.profile?.payment_policy_id ||
     params.connection.policies?.paymentPolicyId ||
+    params.profile?.payment_policy_id ||
     null;
   const merchantLocationKey =
-    params.profile?.merchant_location_key ||
     params.connection.policies?.merchantLocationKey ||
+    params.profile?.merchant_location_key ||
     null;
 
   const mpPolicies = params.cachedPolicies.filter(
@@ -257,28 +260,19 @@ export function validateEbayConnectionPolicies(params: {
 
   if (!fulfillmentId) {
     missingTypes.push("fulfillment");
-  } else if (
-    mpPolicies.length > 0 &&
-    !fulfillmentList.some((p) => p.policy_id === fulfillmentId)
-  ) {
+  } else if (!fulfillmentList.some((p) => p.policy_id === fulfillmentId)) {
     incompatibleTypes.push("fulfillment");
   }
 
   if (!returnId) {
     missingTypes.push("return");
-  } else if (
-    mpPolicies.length > 0 &&
-    !returnList.some((p) => p.policy_id === returnId)
-  ) {
+  } else if (!returnList.some((p) => p.policy_id === returnId)) {
     incompatibleTypes.push("return");
   }
 
   if (!paymentId) {
     missingTypes.push("payment");
-  } else if (
-    mpPolicies.length > 0 &&
-    !paymentList.some((p) => p.policy_id === paymentId)
-  ) {
+  } else if (!paymentList.some((p) => p.policy_id === paymentId)) {
     incompatibleTypes.push("payment");
   }
 
@@ -328,6 +322,100 @@ export function validateEbayConnectionPolicies(params: {
   };
 }
 
+const POLICY_ERROR_PATTERN =
+  /policy|policies|merchant inventory location|merchant location/i;
+
+/**
+ * Rechecks listings for one eBay account after account-level policy or
+ * location settings change. Errors are cleared only when validation succeeds.
+ * Unlinked error rows with no external listing return to draft so they can be
+ * published again; active listings keep their status and lose only the
+ * resolved policy error.
+ */
+export async function revalidateEbayConnectionListings(
+  supabase: SupabaseClient,
+  params: {
+    businessId: string;
+    connection: Pick<MarketplaceConnectionRecord, "id" | "region" | "policies">;
+  }
+): Promise<{
+  valid: boolean;
+  clearedCount: number;
+  remainingCount: number;
+  error: string | null;
+}> {
+  const [{ data: cachedPolicies }, { data: rows }] = await Promise.all([
+    supabase
+      .from("ebay_business_policies")
+      .select("*")
+      .eq("business_id", params.businessId)
+      .eq("connection_id", params.connection.id),
+    supabase
+      .from("marketplace_listings")
+      .select(
+        "id, status, external_listing_id, external_offer_id, last_error, metadata"
+      )
+      .eq("business_id", params.businessId)
+      .eq("connection_id", params.connection.id)
+      .neq("status", "ended"),
+  ]);
+
+  const check = validateEbayConnectionPolicies({
+    connection: params.connection,
+    cachedPolicies: (cachedPolicies as EbayBusinessPolicyRecord[] | null) ?? [],
+  });
+  const affected = (rows ?? []).filter(
+    (row) =>
+      typeof row.last_error === "string" &&
+      POLICY_ERROR_PATTERN.test(row.last_error)
+  );
+
+  if (!check.valid) {
+    return {
+      valid: false,
+      clearedCount: 0,
+      remainingCount: affected.length,
+      error: check.errorMessage,
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  let clearedCount = 0;
+  for (const row of affected) {
+    const prevMeta =
+      row.metadata && typeof row.metadata === "object"
+        ? (row.metadata as Record<string, unknown>)
+        : {};
+    const unlinkedError =
+      String(row.status ?? "").toLowerCase() === "error" &&
+      !row.external_listing_id &&
+      !row.external_offer_id;
+    const patch: Record<string, unknown> = {
+      last_error: null,
+      validation_errors: [],
+      metadata: {
+        ...prevMeta,
+        policyValidatedAt: nowIso,
+        policyErrorClearedAt: nowIso,
+      },
+    };
+    if (unlinkedError) patch.status = "draft";
+    const { error } = await supabase
+      .from("marketplace_listings")
+      .update(patch)
+      .eq("id", row.id)
+      .eq("business_id", params.businessId);
+    if (!error) clearedCount += 1;
+  }
+
+  return {
+    valid: true,
+    clearedCount,
+    remainingCount: Math.max(0, affected.length - clearedCount),
+    error: null,
+  };
+}
+
 export type EbayPublishMode = "publish" | "stage_offer" | "seller_hub_draft";
 
 export function validateEbayListingBatch(params: {
@@ -344,21 +432,21 @@ export function validateEbayListingBatch(params: {
   const requiresPoliciesAndLocation = mode !== "seller_hub_draft";
   const mpInfo = getEbayMarketplaceInfo(params.marketplaceId);
   const fulfillmentId =
-    params.profile?.fulfillment_policy_id ||
     params.connection?.policies?.shippingPolicyId ||
+    params.profile?.fulfillment_policy_id ||
     null;
   const returnId =
-    params.profile?.return_policy_id ||
     params.connection?.policies?.returnPolicyId ||
+    params.profile?.return_policy_id ||
     null;
   const paymentId =
-    params.profile?.payment_policy_id ||
     params.connection?.policies?.paymentPolicyId ||
+    params.profile?.payment_policy_id ||
     null;
   const merchantLocationKey =
     params.overrideMerchantLocationKey ||
-    params.profile?.merchant_location_key ||
     params.connection?.policies?.merchantLocationKey ||
+    params.profile?.merchant_location_key ||
     null;
 
   const mpPolicies = params.cachedPolicies.filter(
@@ -436,7 +524,7 @@ export function validateEbayListingBatch(params: {
 
       if (!fulfillmentId) {
         missing.push(`Fulfillment (shipping) policy required for ${mpInfo.marketplaceId}`);
-      } else if (mpPolicies.length > 0 && !hasFulfillmentInCache) {
+      } else if (!hasFulfillmentInCache) {
         missing.push(
           `Fulfillment policy ${fulfillmentId} is not valid for ${mpInfo.marketplaceId}`
         );
@@ -444,7 +532,7 @@ export function validateEbayListingBatch(params: {
 
       if (!returnId) {
         missing.push(`Return policy required for ${mpInfo.marketplaceId}`);
-      } else if (mpPolicies.length > 0 && !hasReturnInCache) {
+      } else if (!hasReturnInCache) {
         missing.push(
           `Return policy ${returnId} is not valid for ${mpInfo.marketplaceId}`
         );
@@ -452,7 +540,7 @@ export function validateEbayListingBatch(params: {
 
       if (!paymentId) {
         missing.push(`Payment policy required for ${mpInfo.marketplaceId}`);
-      } else if (mpPolicies.length > 0 && !hasPaymentInCache) {
+      } else if (!hasPaymentInCache) {
         missing.push(
           `Payment policy ${paymentId} is not valid for ${mpInfo.marketplaceId}`
         );
@@ -1037,24 +1125,25 @@ export async function publishSingleEbayListingRow(
   );
 
   const override = params.contentOverride;
+  // Explicit template override > account-level policy defaults > profile.
   const fulfillmentId = (
     override?.shippingPolicyId?.trim() ||
-    typedProfile?.fulfillment_policy_id ||
-    params.connection.policies?.shippingPolicyId
+    params.connection.policies?.shippingPolicyId ||
+    typedProfile?.fulfillment_policy_id
   )!;
   const returnId = (
     override?.returnPolicyId?.trim() ||
-    typedProfile?.return_policy_id ||
-    params.connection.policies?.returnPolicyId
+    params.connection.policies?.returnPolicyId ||
+    typedProfile?.return_policy_id
   )!;
   const paymentId = (
     override?.paymentPolicyId?.trim() ||
-    typedProfile?.payment_policy_id ||
-    params.connection.policies?.paymentPolicyId
+    params.connection.policies?.paymentPolicyId ||
+    typedProfile?.payment_policy_id
   )!;
   const merchantLocationKey = (
-    typedProfile?.merchant_location_key ||
-    params.connection.policies?.merchantLocationKey
+    params.connection.policies?.merchantLocationKey ||
+    typedProfile?.merchant_location_key
   )!;
 
   // Template policy IDs may intentionally differ from the selling profile.

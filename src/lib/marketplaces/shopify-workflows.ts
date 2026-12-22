@@ -364,7 +364,81 @@ export async function syncShopifyStoreAndLocations(
   };
 }
 
+// Serialize publish attempts for the same inventory item + Shopify account
+// inside this server process. Combined with the database claim row and SKU
+// lookup, concurrent requests reuse one listing instead of creating a second
+// Shopify product.
+const shopifyPublishLocks = new Map<string, Promise<void>>();
+
+async function withShopifyPublishLock<T>(
+  key: string,
+  task: () => Promise<T>
+): Promise<T> {
+  const previous = shopifyPublishLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.then(() => current);
+  shopifyPublishLocks.set(key, tail);
+  await previous;
+  try {
+    return await task();
+  } finally {
+    release();
+    if (shopifyPublishLocks.get(key) === tail) {
+      shopifyPublishLocks.delete(key);
+    }
+  }
+}
+
 export async function publishInventoryItemToShopify(
+  supabase: SupabaseClient,
+  businessId: string,
+  connectionId: string,
+  inventoryItemId: string,
+  options: {
+    status?: "ACTIVE" | "DRAFT";
+    overridePrice?: number | null;
+    locationId?: string | null;
+    existingListingId?: string | null;
+    allowAdditionalListing?: boolean;
+    contentOverride?: {
+      title?: string;
+      description?: string;
+      descriptionHtml?: string;
+      seoTitle?: string;
+      seoDescription?: string;
+      productType?: string;
+      vendor?: string;
+      tags?: string[];
+    };
+  } = {},
+  fetchImpl?: FetchLike
+): Promise<{
+  ok: boolean;
+  action?: "created" | "updated";
+  listingId?: string;
+  shopifyProductId?: string;
+  shopifyVariantId?: string | null;
+  shopifyInventoryItemId?: string | null;
+  publishedToCatalogs?: boolean;
+  publishWarning?: string | null;
+  error?: string;
+}> {
+  return withShopifyPublishLock(`${connectionId}:${inventoryItemId}`, () =>
+    publishInventoryItemToShopifyUnlocked(
+      supabase,
+      businessId,
+      connectionId,
+      inventoryItemId,
+      options,
+      fetchImpl
+    )
+  );
+}
+
+async function publishInventoryItemToShopifyUnlocked(
   supabase: SupabaseClient,
   businessId: string,
   connectionId: string,
@@ -794,6 +868,7 @@ export async function publishInventoryItemToShopify(
           external_listing_id: upd.data.productId,
           external_product_id: upd.data.productId,
           external_variant_id: upd.data.variantId,
+          sku: payload.sku,
           title: payload.title,
           listing_price: Number(payload.price),
           quantity: payload.availableQuantity,

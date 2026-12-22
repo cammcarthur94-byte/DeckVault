@@ -58,7 +58,14 @@ interface IssueEntry {
   accountLabel: string;
   label: string;
   detail: string;
-  kind: "policy" | "mapping" | "location" | "connection" | "inventory" | "sync";
+  kind:
+    | "policy"
+    | "mapping"
+    | "location"
+    | "connection"
+    | "inventory"
+    | "sync"
+    | "duplicate";
   listing: ListingRow | null;
 }
 
@@ -75,7 +82,13 @@ function classifyIssue(error: string): {
   label: string;
 } {
   const lower = error.toLowerCase();
-  if (lower.includes("policy") || lower.includes("policies")) {
+  if (
+    lower.includes("policy") ||
+    lower.includes("policies") ||
+    (lower.includes("ebay") &&
+      (lower.includes("merchant inventory location") ||
+        lower.includes("merchant location")))
+  ) {
     return { kind: "policy", label: "eBay Setup Required" };
   }
   if (lower.includes("inventory item mapping")) {
@@ -107,12 +120,142 @@ function ebayMarketplaceId(region: string | null | undefined): string {
   return value.startsWith("EBAY_") ? value : `EBAY_${value}`;
 }
 
+function DuplicateFix({
+  group,
+  connectionId,
+  onResolved,
+}: {
+  group: InventoryGroup;
+  connectionId: string;
+  onResolved: () => Promise<void> | void;
+}) {
+  const duplicates = useMemo(
+    () =>
+      group.publications.filter((pub) => {
+        if (pub.connectionId !== connectionId) return false;
+        if (pub.statusKey === "ended") return false;
+        const meta = (pub.listing.metadata ?? {}) as Record<string, unknown>;
+        return meta.additionalListingConfirmed !== true;
+      }),
+    [group.publications, connectionId]
+  );
+  const [keepId, setKeepId] = useState(duplicates[0]?.listingId ?? "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+
+  async function handleResolve() {
+    const archiveListingIds = duplicates
+      .map((pub) => pub.listingId)
+      .filter((id) => id !== keepId);
+    if (!keepId || archiveListingIds.length === 0) {
+      setError("Choose the one listing to keep.");
+      return;
+    }
+    const confirmed = window.confirm(
+      `Archive ${archiveListingIds.length} duplicate marketplace listing(s) and keep the selected one? The marketplace product is archived, not deleted, and inventory quantity is not changed.`
+    );
+    if (!confirmed) return;
+    setBusy(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const res = await fetch("/api/inventory/duplicate-listings/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          connectionId,
+          inventoryItemId: group.inventoryItemId,
+          keepListingId: keepId,
+          archiveListingIds,
+          confirm: true,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.ok) {
+        setError(json.error || "Could not resolve duplicate listings.");
+        return;
+      }
+      setMessage(
+        `Archived ${json.archivedListingIds?.length ?? archiveListingIds.length} duplicate listing(s). Kept listing retained and sync queued.`
+      );
+      await onResolved();
+    } catch {
+      setError("Network error while resolving duplicate listings.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="space-y-2 rounded-md border bg-background p-3">
+      <p className="text-[11px] text-muted-foreground">
+        Choose the one listing to keep. The other duplicate marketplace
+        product(s) will be archived on the marketplace first, then marked ended
+        in DeckLedger. Inventory quantity is not changed.
+      </p>
+      <div className="space-y-1.5">
+        {duplicates.map((pub) => (
+          <label
+            key={pub.listingId}
+            className="flex cursor-pointer items-start gap-2 rounded border p-2 text-[11px]"
+          >
+            <input
+              type="radio"
+              name={`keep-${connectionId}`}
+              checked={keepId === pub.listingId}
+              onChange={() => setKeepId(pub.listingId)}
+              className="mt-0.5"
+            />
+            <span className="min-w-0 flex-1">
+              <span className="block font-medium text-foreground">
+                {pub.listing.title}
+              </span>
+              <span className="block truncate text-muted-foreground">
+                SKU {pub.listing.sku} · {pub.statusKey} ·{" "}
+                {pub.listing.external_product_id ||
+                  pub.listing.external_listing_id ||
+                  "No external ID"}
+              </span>
+            </span>
+          </label>
+        ))}
+      </div>
+      {error && (
+        <p className="rounded border border-destructive/30 bg-destructive/5 px-2 py-1.5 text-[11px] text-destructive">
+          {error}
+        </p>
+      )}
+      {message && (
+        <p className="flex items-start gap-1.5 rounded border border-emerald-500/30 bg-emerald-500/5 px-2 py-1.5 text-[11px] text-emerald-700 dark:text-emerald-300">
+          <CheckCircle2 className="mt-0.5 h-3 w-3 shrink-0" />
+          {message}
+        </p>
+      )}
+      <Button
+        type="button"
+        size="xs"
+        disabled={busy || duplicates.length < 2}
+        onClick={() => void handleResolve()}
+      >
+        {busy && <Loader2 className="mr-1 h-3 w-3 animate-spin" />}
+        Archive Duplicates and Keep Selected
+      </Button>
+    </div>
+  );
+}
+
 function EbayPolicyFix({
   connection,
   onSaved,
 }: {
   connection: IssueConnectionOption;
-  onSaved: () => void;
+  onSaved: (result?: {
+    valid?: boolean;
+    clearedCount?: number;
+    remainingCount?: number;
+    error?: string | null;
+  }) => void;
 }) {
   const marketplaceId = ebayMarketplaceId(connection.region);
   const savedPolicies = (connection.policies ?? {}) as Record<string, unknown>;
@@ -268,8 +411,20 @@ function EbayPolicyFix({
         setError(json.error || "Could not save eBay policies.");
         return;
       }
-      setMessage("Policies saved. Retry the listing sync to apply them.");
-      onSaved();
+      const revalidation = json.revalidation ?? {};
+      if (revalidation.valid === false) {
+        setError(
+          `Policies saved, but validation still fails: ${revalidation.error || "check eBay policy and location configuration."}`
+        );
+      } else {
+        const cleared = Number(revalidation.clearedCount ?? 0);
+        setMessage(
+          cleared > 0
+            ? `Policies saved and validated. Cleared ${cleared} stale listing error${cleared === 1 ? "" : "s"}.`
+            : "Policies saved and validated for this account."
+        );
+      }
+      onSaved(revalidation);
     } catch {
       setError("Network error while saving eBay policies.");
     } finally {
@@ -449,6 +604,24 @@ export function ListingIssueSheet({
         listing: pub.listing as unknown as ListingRow,
       });
     }
+    for (const account of group.accountGroups) {
+      if (!account.hasDuplicateListings || !account.connectionId) continue;
+      const meta = connections.find((c) => c.id === account.connectionId);
+      entries.push({
+        key: `duplicate:${account.connectionId}`,
+        connectionId: account.connectionId,
+        provider: account.provider ?? "unknown",
+        accountLabel:
+          account.accountName ||
+          meta?.account_identifier ||
+          meta?.shop_domain ||
+          account.displayLabel,
+        label: `Duplicate ${getProviderDisplayName(account.provider)} Listings`,
+        detail: `${account.listingCount} open listings exist for this inventory item in the same connected account. Keep one and archive the unwanted duplicate(s).`,
+        kind: "duplicate",
+        listing: account.primaryPublication.listing as unknown as ListingRow,
+      });
+    }
     if (group.hasOversellRisk) {
       entries.push({
         key: "oversell",
@@ -588,13 +761,29 @@ export function ListingIssueSheet({
                         {issue.detail}
                       </p>
 
+                      {issue.kind === "duplicate" && issue.connectionId && (
+                        <DuplicateFix
+                          group={group}
+                          connectionId={issue.connectionId}
+                          onResolved={() => onRefresh()}
+                        />
+                      )}
+
                       {isEbayPolicy && connection && (
                         <EbayPolicyFix
                           connection={connection}
-                          onSaved={() => {
-                            setMessage(
-                              "eBay business policies saved. Retry sync to publish with them."
-                            );
+                          onSaved={(result) => {
+                            if (result?.valid === false) {
+                              setError(
+                                `Policies saved, but validation still fails: ${result.error || "check configuration."}`
+                              );
+                            } else {
+                              setMessage(
+                                result?.clearedCount
+                                  ? `eBay business policies saved and validated. Cleared ${result.clearedCount} stale listing error${result.clearedCount === 1 ? "" : "s"}.`
+                                  : "eBay business policies saved and validated."
+                              );
+                            }
                             void onRefresh();
                           }}
                         />

@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { planDuplicateListingReconciliation } from "@/lib/inventory/duplicate-reconciliation";
-import { validateEbayConnectionPolicies } from "@/lib/marketplaces/ebay-workflows";
+import {
+  validateEbayConnectionPolicies,
+  validateEbayListingBatch,
+} from "@/lib/marketplaces/ebay-workflows";
 import {
   computeMarketplaceHealthStatus,
   evaluateConnectionDiagnostics,
@@ -501,6 +504,91 @@ describe("eBay EBAY_CA business policy validation", () => {
     });
     expect(check.valid).toBe(true);
     expect(check.errorMessage).toBeNull();
+  });
+
+  it("rejects configured policy IDs when no EBAY_CA policy cache has been synced", () => {
+    const check = validateEbayConnectionPolicies({
+      connection: makeEbayConn({
+        policies: {
+          shippingPolicyId: "ship-ca-1",
+          returnPolicyId: "ret-ca-1",
+          paymentPolicyId: "pay-ca-1",
+          merchantLocationKey: "MAIN_CA",
+        },
+      }),
+      cachedPolicies: [],
+    });
+    expect(check.valid).toBe(false);
+    expect(check.incompatibleTypes).toEqual([
+      "fulfillment",
+      "return",
+      "payment",
+    ]);
+  });
+
+  it("applies saved account-level policies instead of a stale selling-profile policy", () => {
+    const connection = makeEbayConn({
+      policies: {
+        shippingPolicyId: "ship-ca-1",
+        returnPolicyId: "ret-ca-1",
+        paymentPolicyId: "pay-ca-1",
+        merchantLocationKey: "MAIN_CA",
+      },
+    });
+    const staleProfile = {
+      id: "prof-1",
+      business_id: "biz-1",
+      connection_id: "conn-ebay-ca",
+      name: "Stale CA profile",
+      marketplace_id: "EBAY_CA",
+      fulfillment_policy_id: "ship-us-999",
+      return_policy_id: "ret-us-999",
+      payment_policy_id: "pay-us-999",
+      inventory_location_id: null,
+      merchant_location_key: null,
+      listing_category_id: "183454",
+      pricing_strategy: "use_listing_price" as const,
+      pricing_adjustment: 0,
+      floor_price: null,
+      default_game_slug: null,
+      default_inventory_category: null,
+      default_listing_type: "fixed_price" as const,
+      is_default: true,
+      is_archived: false,
+      listing_preferences: {},
+      created_at: "2026-12-20T00:00:00Z",
+      updated_at: "2026-12-20T00:00:00Z",
+    };
+    const results = validateEbayListingBatch({
+      connection,
+      hasValidCredentials: true,
+      profile: staleProfile,
+      marketplaceId: "EBAY_CA",
+      cachedPolicies: caPolicies,
+      items: [
+        {
+          id: "inv-1",
+          sku: "DL-POK-1",
+          card_name: "Pikachu",
+          game_slug: "pokemon",
+          set_name: "151",
+          card_number: "025/165",
+          rarity: "Common",
+          finish: "Normal",
+          condition: "near_mint",
+          language: "en",
+          quantity: 1,
+          reserved_quantity: 0,
+          listing_price: 10,
+          estimated_market_value: 10,
+          currency: "CAD",
+        },
+      ],
+    });
+    expect(results[0].valid).toBe(true);
+    expect(results[0].preview.fulfillmentPolicyId).toBe("ship-ca-1");
+    expect(results[0].preview.returnPolicyId).toBe("ret-ca-1");
+    expect(results[0].preview.paymentPolicyId).toBe("pay-ca-1");
   });
 });
 

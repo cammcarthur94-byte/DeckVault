@@ -8,6 +8,7 @@ import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import { getValidEbayAccessToken } from "@/lib/marketplaces/credentials";
 import { fetchEbayInventoryLocations } from "@/lib/marketplaces/ebay-api";
 import {
+  revalidateEbayConnectionListings,
   syncEbayOrdersToDb,
   syncEbayPoliciesToDb,
 } from "@/lib/marketplaces/ebay-workflows";
@@ -97,9 +98,24 @@ export async function POST(request: Request) {
     }
 
     const nowIso = new Date().toISOString();
+    const prevPolicies = (conn.policies as Record<string, unknown> | null) ?? {};
+    const existingKey =
+      typeof prevPolicies.merchantLocationKey === "string"
+        ? prevPolicies.merchantLocationKey
+        : "";
+    const chosenLocation =
+      locRes.data.locations.find(
+        (loc) =>
+          (loc.merchantLocationStatus || "").toUpperCase() === "ACTIVE"
+      ) ?? locRes.data.locations[0];
+    const nextPolicies =
+      !existingKey && chosenLocation?.merchantLocationKey
+        ? { ...prevPolicies, merchantLocationKey: chosenLocation.merchantLocationKey }
+        : prevPolicies;
     await supabase
       .from("marketplace_connections")
       .update({
+        ...(nextPolicies !== prevPolicies ? { policies: nextPolicies } : {}),
         settings: {
           ...(conn.settings ?? {}),
           ebayInventoryLocations: locRes.data.locations,
@@ -107,6 +123,15 @@ export async function POST(request: Request) {
         last_synced_at: nowIso,
       })
       .eq("id", conn.id);
+
+    const revalidation = await revalidateEbayConnectionListings(supabase, {
+      businessId: tenant.activeBusiness.id,
+      connection: {
+        id: conn.id,
+        region: conn.region,
+        policies: nextPolicies,
+      },
+    });
 
     await supabase.from("marketplace_sync_logs").insert({
       business_id: tenant.activeBusiness.id,
@@ -121,6 +146,7 @@ export async function POST(request: Request) {
     return NextResponse.json({
       ok: true,
       locations: locRes.data.locations,
+      revalidation,
     });
   }
 

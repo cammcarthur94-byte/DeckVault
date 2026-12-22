@@ -91,6 +91,10 @@ import {
 } from "@/lib/listings/inventory-groups";
 import { ConsolidatedListingsTable } from "@/components/listings/consolidated-listings-table";
 import {
+  MarketplaceListingsView,
+  type MarketplaceListingRow,
+} from "@/components/listings/marketplace-listings-view";
+import {
   asProvider,
   getProviderDisplayName,
   unwrapSingle,
@@ -124,6 +128,21 @@ type SortField =
 type SortDirection = "asc" | "desc";
 
 const COLUMNS_STORAGE_KEY = "deckledger-listings-optional-columns";
+const SAVED_VIEWS_STORAGE_KEY = "deckledger-listings-saved-views.v1";
+
+type ListingsViewMode = "inventory" | "marketplace_listings";
+
+interface SavedListingView {
+  id: string;
+  name: string;
+  viewMode: ListingsViewMode;
+  searchQuery: string;
+  activeTab: InventoryGroupTab;
+  marketplaceFilter: string;
+  accountFilter: string;
+  sortField: SortField;
+  sortDirection: SortDirection;
+}
 
 const SORT_ITEMS: Array<{ value: string; label: string }> = [
   { value: "newest:desc", label: "Newest first" },
@@ -206,6 +225,19 @@ export function ListingsWorkspace({
   const [syncJobs, setSyncJobs] = useState<InventorySyncJobSnapshot[]>(initialSyncJobs);
   const [conflicts, setConflicts] = useState<InventoryConflictSnapshot[]>(initialConflicts);
   const [activeTab, setActiveTab] = useState<InventoryGroupTab>(initialTab);
+  const [viewMode, setViewMode] = useState<ListingsViewMode>("inventory");
+  const [savedViews, setSavedViews] = useState<SavedListingView[]>(() => {
+    if (typeof window === "undefined") return [];
+    try {
+      const raw = window.localStorage.getItem(SAVED_VIEWS_STORAGE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw) as SavedListingView[];
+      return Array.isArray(parsed) ? parsed.slice(0, 12) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [savedViewName, setSavedViewName] = useState("");
   const [marketplaceFilter, setMarketplaceFilter] = useState<string>("all");
   const [accountFilter, setAccountFilter] = useState<string>("all");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -268,6 +300,44 @@ export function ListingsWorkspace({
     });
   }
 
+  function persistSavedViews(next: SavedListingView[]) {
+    setSavedViews(next);
+    try {
+      window.localStorage.setItem(SAVED_VIEWS_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Storage may be unavailable; views still work for this session.
+    }
+  }
+
+  function saveCurrentView() {
+    const name = savedViewName.trim();
+    if (!name) return;
+    const entry: SavedListingView = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      name,
+      viewMode,
+      searchQuery,
+      activeTab,
+      marketplaceFilter,
+      accountFilter,
+      sortField,
+      sortDirection,
+    };
+    persistSavedViews([entry, ...savedViews].slice(0, 12));
+    setSavedViewName("");
+  }
+
+  function applySavedView(view: SavedListingView) {
+    setViewMode(view.viewMode === "marketplace_listings" ? "marketplace_listings" : "inventory");
+    setSearchQuery(view.searchQuery || "");
+    setActiveTab(view.activeTab || "all");
+    setMarketplaceFilter(view.marketplaceFilter || "all");
+    setAccountFilter(view.accountFilter || "all");
+    setSortField((view.sortField || "newest") as SortField);
+    setSortDirection(view.sortDirection === "asc" ? "asc" : "desc");
+    setSelectedIds(new Set());
+  }
+
   async function refreshListings() {
     const res = await fetch("/api/listings");
     if (res.ok) {
@@ -304,8 +374,10 @@ export function ListingsWorkspace({
       const completed = json.queue?.completed ?? 0;
       const failed = json.queue?.failed ?? 0;
       const repairs = json.reconciliation?.repairsQueued ?? 0;
+      const unresolved =
+        json.operations?.listingErrors?.unresolvedInventoryItemCount ?? 0;
       setInfo(
-        `Sync complete: ${queued} failed job${queued === 1 ? "" : "s"} requeued, ${repairs} repair${repairs === 1 ? "" : "s"} queued, ${completed} update${completed === 1 ? "" : "s"} confirmed${failed > 0 ? `, ${failed} failed` : ""}.`
+        `Inventory sync complete: ${queued} failed job${queued === 1 ? "" : "s"} requeued, ${repairs} repair${repairs === 1 ? "" : "s"} queued, ${completed} price/quantity update${completed === 1 ? "" : "s"} confirmed${failed > 0 ? `, ${failed} failed` : ""}. Inventory sync does not publish listings or fix policy errors${unresolved > 0 ? `; ${unresolved} inventory item${unresolved === 1 ? " still needs" : "s still need"} listing attention` : ""}.`
       );
       await Promise.all([refreshListings(), refreshLimitStatuses()]);
     } catch {
@@ -344,8 +416,10 @@ export function ListingsWorkspace({
       }
       const completed = json.queue?.completed ?? 0;
       const failed = json.queue?.failed ?? 0;
+      const unresolved =
+        json.operations?.listingErrors?.unresolvedInventoryItemCount ?? 0;
       setInfo(
-        `Synced ${uniqueNewIds.length} item${uniqueNewIds.length === 1 ? "" : "s"}: ${completed} update${completed === 1 ? "" : "s"} confirmed${failed > 0 ? `, ${failed} failed` : ""}.`
+        `Inventory sync for ${uniqueNewIds.length} item${uniqueNewIds.length === 1 ? "" : "s"}: ${completed} price/quantity update${completed === 1 ? "" : "s"} confirmed${failed > 0 ? `, ${failed} failed` : ""}.${unresolved > 0 ? ` ${unresolved} inventory item${unresolved === 1 ? " still has" : "s still have"} unresolved listing/policy errors; use Fix Issue to resolve them.` : ""}`
       );
       await Promise.all([refreshListings(), refreshLimitStatuses()]);
     } catch {
@@ -356,6 +430,35 @@ export function ListingsWorkspace({
         for (const id of uniqueNewIds) next.delete(id);
         return next;
       });
+    }
+  }
+
+  async function handleInlineListingUpdate(
+    listingId: string,
+    patch: { listing_price?: number; quantity?: number }
+  ): Promise<boolean> {
+    setBusy(true);
+    setError(null);
+    setInfo(null);
+    try {
+      const res = await fetch(`/api/listings/${listingId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(json.error || "Could not update marketplace listing.");
+        return false;
+      }
+      setInfo("Marketplace listing updated.");
+      await Promise.all([refreshListings(), refreshLimitStatuses()]);
+      return true;
+    } catch {
+      setError("Network error while updating marketplace listing.");
+      return false;
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -821,6 +924,38 @@ export function ListingsWorkspace({
     [marketplaceScopedGroups]
   );
 
+  // Consolidate account-level eBay policy/location errors into one notice
+  // instead of presenting the same setup problem as separate per-row errors.
+  const ebayAccountIssues = useMemo(() => {
+    const pattern = /policy|policies|merchant inventory location|merchant location/i;
+    const byConnection = new Map<
+      string,
+      { connectionId: string; label: string; itemIds: Set<string> }
+    >();
+    for (const group of marketplaceScopedGroups) {
+      for (const account of group.accountGroups) {
+        if (
+          !account.connectionId ||
+          (account.provider ?? "").toLowerCase() !== "ebay" ||
+          !pattern.test(account.latestError ?? "")
+        ) {
+          continue;
+        }
+        const existing = byConnection.get(account.connectionId) ?? {
+          connectionId: account.connectionId,
+          label: account.accountName || account.displayLabel,
+          itemIds: new Set<string>(),
+        };
+        existing.itemIds.add(group.inventoryItemId);
+        byConnection.set(account.connectionId, existing);
+      }
+    }
+    return Array.from(byConnection.values()).map((issue) => ({
+      ...issue,
+      affectedCount: issue.itemIds.size,
+    }));
+  }, [marketplaceScopedGroups]);
+
   const accountOptions = useMemo(() => {
     const providerTotals = new Map<string, number>();
     for (const c of connections) {
@@ -921,6 +1056,76 @@ export function ListingsWorkspace({
   const exportRows: ListingRow[] = visibleGroups.flatMap((group) =>
     group.publications.map((pub) => pub.listing as unknown as ListingRow)
   );
+
+  const scopedListingRows: MarketplaceListingRow[] = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const listingById = new Map(listings.map((listing) => [listing.id, listing]));
+    const rows: MarketplaceListingRow[] = [];
+    for (const group of groups) {
+      if (
+        marketplaceFilter !== "all" &&
+        !group.accountGroups.some((acc) => acc.provider === marketplaceFilter)
+      ) {
+        continue;
+      }
+      if (
+        accountFilter !== "all" &&
+        !group.accountGroups.some((acc) => acc.connectionId === accountFilter)
+      ) {
+        continue;
+      }
+      if (q && !group.searchText.includes(q)) continue;
+      for (const publication of group.publications) {
+        const listing = listingById.get(publication.listingId);
+        if (!listing) continue;
+        rows.push({ group, publication, listing });
+      }
+    }
+    return rows;
+  }, [groups, listings, marketplaceFilter, accountFilter, searchQuery]);
+
+  const marketplaceListingRows = useMemo(
+    () =>
+      scopedListingRows.filter(({ publication }) => {
+        if (activeTab === "all") return true;
+        if (activeTab === "active") return publication.publicationStatus === "active";
+        if (activeTab === "draft") return publication.publicationStatus === "draft";
+        if (activeTab === "sold_out") return publication.publicationStatus === "ended";
+        if (activeTab === "syncing") return publication.publicationStatus === "syncing";
+        if (activeTab === "needs_attention") {
+          return (
+            publication.publicationStatus === "sync_failed" ||
+            publication.publicationStatus === "needs_attention"
+          );
+        }
+        return true;
+      }),
+    [scopedListingRows, activeTab]
+  );
+
+  const listingTabCounts = useMemo(() => {
+    const counts = {
+      all: scopedListingRows.length,
+      active: 0,
+      draft: 0,
+      sold_out: 0,
+      syncing: 0,
+      needs_attention: 0,
+    };
+    for (const { publication } of scopedListingRows) {
+      if (publication.publicationStatus === "active") counts.active += 1;
+      else if (publication.publicationStatus === "draft") counts.draft += 1;
+      else if (publication.publicationStatus === "ended") counts.sold_out += 1;
+      else if (publication.publicationStatus === "syncing") counts.syncing += 1;
+      else if (
+        publication.publicationStatus === "sync_failed" ||
+        publication.publicationStatus === "needs_attention"
+      ) {
+        counts.needs_attention += 1;
+      }
+    }
+    return counts;
+  }, [scopedListingRows]);
 
   const visibleColumns = useMemo(
     () => resolveVisibleColumns(optionalColumns),
@@ -1044,6 +1249,51 @@ export function ListingsWorkspace({
       count: tabCounts.needs_attention,
     },
   ];
+
+  const listingSummaryCards: Array<{
+    key: InventoryGroupTab;
+    label: string;
+    value: number;
+    tone?: string;
+  }> = [
+    { key: "all", label: "All Listings", value: listingTabCounts.all },
+    {
+      key: "active",
+      label: "Active",
+      value: listingTabCounts.active,
+      tone: "text-emerald-600 dark:text-emerald-400",
+    },
+    { key: "draft", label: "Drafts", value: listingTabCounts.draft },
+    {
+      key: "needs_attention",
+      label: "Needs Attention",
+      value: listingTabCounts.needs_attention,
+      tone:
+        listingTabCounts.needs_attention > 0
+          ? "text-destructive"
+          : "text-foreground",
+    },
+  ];
+
+  const listingStatusTabs: Array<{ key: InventoryGroupTab; label: string; count: number }> = [
+    { key: "all", label: "All Statuses", count: listingTabCounts.all },
+    { key: "active", label: "Active", count: listingTabCounts.active },
+    { key: "draft", label: "Drafts", count: listingTabCounts.draft },
+    { key: "sold_out", label: "Ended", count: listingTabCounts.sold_out },
+    { key: "syncing", label: "Syncing", count: listingTabCounts.syncing },
+    {
+      key: "needs_attention",
+      label: "Needs Attention",
+      count: listingTabCounts.needs_attention,
+    },
+  ];
+
+  const activeSummaryCards =
+    viewMode === "marketplace_listings" ? listingSummaryCards : summaryCards;
+  const activeStatusTabs =
+    viewMode === "marketplace_listings" ? listingStatusTabs : statusTabs;
+  const showFeesColumn = optionalColumns.includes("fees");
+  const showProfitColumn = optionalColumns.includes("estimatedProfit");
 
   const detailsListing = detailsListingId
     ? listings.find((l) => l.id === detailsListingId) ?? null
@@ -1211,6 +1461,35 @@ export function ListingsWorkspace({
         </Alert>
       )}
 
+      <div
+        role="tablist"
+        aria-label="Listings view mode"
+        className="flex w-fit gap-1 rounded-lg border bg-muted/35 p-1"
+      >
+        {(
+          [
+            { id: "inventory", label: "Inventory View" },
+            { id: "marketplace_listings", label: "Marketplace Listings View" },
+          ] as const
+        ).map((mode) => (
+          <button
+            key={mode.id}
+            type="button"
+            role="tab"
+            aria-selected={viewMode === mode.id}
+            onClick={() => setViewMode(mode.id)}
+            className={cn(
+              "rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
+              viewMode === mode.id
+                ? "bg-background text-foreground shadow-xs"
+                : "text-muted-foreground hover:text-foreground"
+            )}
+          >
+            {mode.label}
+          </button>
+        ))}
+      </div>
+
       {/* Compact Summary Bar */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div
@@ -1218,7 +1497,7 @@ export function ListingsWorkspace({
           aria-label="Listing status summary"
           className="flex w-full items-stretch divide-x overflow-x-auto rounded-lg border bg-card shadow-xs sm:w-auto"
         >
-          {summaryCards.map((card) => {
+          {activeSummaryCards.map((card) => {
             const active = activeTab === card.key;
             return (
               <button
@@ -1254,11 +1533,22 @@ export function ListingsWorkspace({
         </div>
         <div className="flex items-center gap-3 text-[11px] text-muted-foreground tabular-nums">
           <span>
-            {visibleGroups.length} item{visibleGroups.length === 1 ? "" : "s"} ·{" "}
-            {exportRows.length} listing{exportRows.length === 1 ? "" : "s"}
+            {viewMode === "marketplace_listings" ? (
+              <>
+                {marketplaceListingRows.length} listing
+                {marketplaceListingRows.length === 1 ? "" : "s"}
+              </>
+            ) : (
+              <>
+                {visibleGroups.length} item{visibleGroups.length === 1 ? "" : "s"} ·{" "}
+                {exportRows.length} listing{exportRows.length === 1 ? "" : "s"}
+              </>
+            )}
           </span>
           <span className="hidden sm:inline">
-            {summaryMetrics.activeListings} live
+            {viewMode === "marketplace_listings"
+              ? `${listingTabCounts.active} active`
+              : `${summaryMetrics.activeListings} live`}
           </span>
         </div>
       </div>
@@ -1296,7 +1586,7 @@ export function ListingsWorkspace({
           aria-label="Filter by status"
           className="h-8 rounded-md border bg-background px-2 text-xs"
         >
-          {statusTabs.map((tab) => (
+          {activeStatusTabs.map((tab) => (
             <option key={tab.key} value={tab.key}>
               {tab.label} ({tab.count})
             </option>
@@ -1399,6 +1689,86 @@ export function ListingsWorkspace({
         )}
       </div>
 
+      <div className="flex flex-wrap items-center gap-1.5 rounded-lg border bg-card px-2 py-1.5 shadow-xs">
+        <span className="text-[11px] font-medium text-muted-foreground">Saved views</span>
+        {savedViews.map((view) => (
+          <span
+            key={view.id}
+            className="inline-flex items-center gap-0.5 rounded-full border bg-muted/30 py-0.5 pl-2 pr-0.5 text-[11px]"
+          >
+            <button
+              type="button"
+              onClick={() => applySavedView(view)}
+              className="font-medium hover:text-primary"
+              title="Apply saved view"
+            >
+              {view.name}
+            </button>
+            <button
+              type="button"
+              onClick={() => persistSavedViews(savedViews.filter((v) => v.id !== view.id))}
+              aria-label={`Delete saved view ${view.name}`}
+              className="rounded-full p-0.5 text-muted-foreground hover:bg-muted hover:text-destructive"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </span>
+        ))}
+        <div className="ml-auto flex min-w-[170px] flex-1 items-center gap-1 sm:max-w-[280px]">
+          <Input
+            value={savedViewName}
+            onChange={(e) => setSavedViewName(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") saveCurrentView();
+            }}
+            placeholder="Name this view…"
+            aria-label="Saved listings view name"
+            className="h-7 flex-1 text-[11px]"
+          />
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            disabled={!savedViewName.trim()}
+            onClick={saveCurrentView}
+          >
+            <Save className="mr-1 h-3 w-3" />
+            Save View
+          </Button>
+        </div>
+      </div>
+
+      {ebayAccountIssues.map((issue) => (
+        <Alert key={issue.connectionId} variant="destructive">
+          <AlertTriangle className="h-4 w-4" />
+          <div className="flex flex-1 flex-wrap items-center justify-between gap-2">
+            <div>
+              <AlertTitle className="text-xs font-semibold">
+                eBay Account Configuration Required
+              </AlertTitle>
+              <AlertDescription className="text-xs">
+                {issue.affectedCount} listing
+                {issue.affectedCount === 1 ? "" : "s"} affected on{" "}
+                {issue.label}. Configure account-level business policies and
+                merchant location once; affected listings are revalidated after
+                saving.
+              </AlertDescription>
+            </div>
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              render={<Link href="/marketplaces" />}
+              nativeButton={false}
+              className="shrink-0 border-destructive/40 bg-background text-destructive hover:bg-destructive/10"
+            >
+              <Store className="mr-1 h-3 w-3" />
+              Configure eBay
+            </Button>
+          </div>
+        </Alert>
+      ))}
+
       {syncFailureOrOversellCount > 0 && (
         <Alert variant="destructive">
           <AlertTriangle className="h-4 w-4" />
@@ -1428,36 +1798,56 @@ export function ListingsWorkspace({
         </Alert>
       )}
 
-      <ConsolidatedListingsTable
-        groups={visibleGroups}
-        allGroupCount={groups.length}
-        connections={connections.map((c) => ({
-          id: c.id,
-          provider: c.provider,
-          region: c.region ?? null,
-          account_identifier: c.account_identifier ?? null,
-          shop_domain: c.shop_domain ?? null,
-          policies: c.policies ?? null,
-        }))}
-        conflicts={conflicts}
-        visibleColumns={visibleColumns}
-        feeEstimateById={feeEstimateById}
-        selectedIds={selectedIds}
-        onToggleSelect={toggleSelect}
-        onToggleSelectAll={toggleSelectAll}
-        syncingItemIds={syncingItemIds}
-        busy={busy}
-        hasActiveFilters={hasActiveFilters}
-        onResetFilters={resetFilters}
-        onOpenDetails={setDetailsListingId}
-        onRowAction={handleRowAction}
-        onEdit={openEdit}
-        onDeleteListing={handleDelete}
-        onOpenBreakdown={openBreakdown}
-        onInventoryQuantitySave={handleInventoryQuantitySave}
-        onSyncItem={(id) => handleSyncItems([id])}
-        onOpenIssue={(group) => openIssueQueue([group])}
-      />
+      {viewMode === "inventory" ? (
+        <ConsolidatedListingsTable
+          groups={visibleGroups}
+          allGroupCount={groups.length}
+          connections={connections.map((c) => ({
+            id: c.id,
+            provider: c.provider,
+            region: c.region ?? null,
+            account_identifier: c.account_identifier ?? null,
+            shop_domain: c.shop_domain ?? null,
+            policies: c.policies ?? null,
+          }))}
+          conflicts={conflicts}
+          visibleColumns={visibleColumns}
+          feeEstimateById={feeEstimateById}
+          selectedIds={selectedIds}
+          onToggleSelect={toggleSelect}
+          onToggleSelectAll={toggleSelectAll}
+          syncingItemIds={syncingItemIds}
+          busy={busy}
+          hasActiveFilters={hasActiveFilters}
+          onResetFilters={resetFilters}
+          onOpenDetails={setDetailsListingId}
+          onRowAction={handleRowAction}
+          onEdit={openEdit}
+          onDeleteListing={handleDelete}
+          onOpenBreakdown={openBreakdown}
+          onInventoryQuantitySave={handleInventoryQuantitySave}
+          onSyncItem={(id) => handleSyncItems([id])}
+          onOpenIssue={(group) => openIssueQueue([group])}
+        />
+      ) : (
+        <MarketplaceListingsView
+          rows={marketplaceListingRows}
+          selectedIds={selectedIds}
+          onToggleSelect={toggleSelect}
+          feeEstimateById={feeEstimateById}
+          syncingItemIds={syncingItemIds}
+          busy={busy}
+          showFees={showFeesColumn}
+          showProfit={showProfitColumn}
+          onOpenDetails={setDetailsListingId}
+          onEdit={openEdit}
+          onRowAction={handleRowAction}
+          onInlineUpdate={handleInlineListingUpdate}
+          onSyncItem={(id) => void handleSyncItems([id])}
+          onResetFilters={resetFilters}
+          hasActiveFilters={hasActiveFilters}
+        />
+      )}
 
       {/* Sticky Bulk Action Bar */}
       {selectedGroups.length > 0 && (

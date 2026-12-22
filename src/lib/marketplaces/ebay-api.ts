@@ -615,6 +615,48 @@ export interface EbayInventoryLocation {
   };
 }
 
+export async function createEbayInventoryLocation(params: {
+  accessToken: string;
+  merchantLocationKey: string;
+  name: string;
+  addressLine1: string;
+  city: string;
+  stateOrProvince: string;
+  postalCode: string;
+  country: string;
+  fetchImpl?: FetchLike;
+}): Promise<EbayApiResult<{ merchantLocationKey: string }>> {
+  const key = params.merchantLocationKey.trim();
+  const res = await ebayApiRequest<Record<string, unknown>>(
+    `/sell/inventory/v1/location/${encodeURIComponent(key)}`,
+    {
+      method: "PUT",
+      accessToken: params.accessToken,
+      body: {
+        name: params.name.trim(),
+        merchantLocationStatus: "ACTIVE",
+        locationTypes: ["WAREHOUSE"],
+        location: {
+          address: {
+            addressLine1: params.addressLine1.trim(),
+            city: params.city.trim(),
+            stateOrProvince: params.stateOrProvince.trim(),
+            postalCode: params.postalCode.trim(),
+            country: params.country.trim().toUpperCase(),
+          },
+        },
+      },
+      fetchImpl: params.fetchImpl,
+    }
+  );
+  if (!res.ok) return { ok: false, status: res.status, error: res.error };
+  return {
+    ok: true,
+    status: res.status,
+    data: { merchantLocationKey: key },
+  };
+}
+
 export async function fetchEbayInventoryLocations(
   accessToken: string,
   fetchImpl?: FetchLike

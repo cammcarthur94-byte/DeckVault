@@ -4,8 +4,14 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { getTenantContext } from "@/lib/tenant/context";
 import { canManageBusinessSettings } from "@/lib/tenant/permissions";
 import { getValidEbayAccessToken } from "@/lib/marketplaces/credentials";
-import { createOrUpdateEbayPolicy } from "@/lib/marketplaces/ebay-api";
-import { syncEbayPoliciesToDb } from "@/lib/marketplaces/ebay-workflows";
+import {
+  createOrUpdateEbayPolicy,
+  fetchEbayInventoryLocations,
+} from "@/lib/marketplaces/ebay-api";
+import {
+  revalidateEbayConnectionListings,
+  syncEbayPoliciesToDb,
+} from "@/lib/marketplaces/ebay-workflows";
 import { getEbayMarketplaceInfo } from "@/lib/marketplaces/ebay";
 
 const syncPoliciesSchema = z.object({
@@ -112,7 +118,7 @@ export async function POST(request: Request) {
 
     const { data: conn } = await supabase
       .from("marketplace_connections")
-      .select("id, region, enabled_marketplaces")
+      .select("id, region, enabled_marketplaces, policies")
       .eq("id", parsed.data.connectionId)
       .eq("business_id", tenant.activeBusiness.id)
       .maybeSingle();
@@ -146,9 +152,21 @@ export async function POST(request: Request) {
       .order("policy_type", { ascending: true })
       .order("name", { ascending: true });
 
+    // If the account already has saved policy IDs, recheck stale listing
+    // errors against the freshly synced cache. Do not change errors otherwise.
+    const revalidation = await revalidateEbayConnectionListings(supabase, {
+      businessId: tenant.activeBusiness.id,
+      connection: {
+        id: conn.id,
+        region: conn.region,
+        policies: (conn.policies as Record<string, unknown> | null) ?? {},
+      },
+    });
+
     return NextResponse.json({
       ...result,
       policies: refreshed ?? [],
+      revalidation,
     });
   }
 
@@ -168,7 +186,7 @@ export async function POST(request: Request) {
     const [{ data: conn }, { data: cached }] = await Promise.all([
       supabase
         .from("marketplace_connections")
-        .select("id, policies")
+        .select("id, region, policies, settings")
         .eq("id", parsed.data.connectionId)
         .eq("business_id", tenant.activeBusiness.id)
         .maybeSingle(),
@@ -188,48 +206,106 @@ export async function POST(request: Request) {
     }
 
     const mpPolicies = cached ?? [];
-    if (mpPolicies.length > 0) {
-      const validShipping = mpPolicies.some(
-        (p) =>
-          p.policy_type === "fulfillment" &&
-          p.policy_id === parsed.data.shippingPolicyId
+    if (mpPolicies.length === 0) {
+      return NextResponse.json(
+        {
+          error: `No ${mpInfo.marketplaceId} policies are cached for this eBay account. Run Sync from eBay first, then select saved policies.`,
+          sellerHubPoliciesUrl: mpInfo.sellerHubPoliciesUrl,
+        },
+        { status: 422 }
       );
-      const validReturn = mpPolicies.some(
-        (p) =>
-          p.policy_type === "return" &&
-          p.policy_id === parsed.data.returnPolicyId
+    }
+    const validShipping = mpPolicies.some(
+      (p) =>
+        p.policy_type === "fulfillment" &&
+        p.policy_id === parsed.data.shippingPolicyId
+    );
+    const validReturn = mpPolicies.some(
+      (p) =>
+        p.policy_type === "return" &&
+        p.policy_id === parsed.data.returnPolicyId
+    );
+    const validPayment = mpPolicies.some(
+      (p) =>
+        p.policy_type === "payment" &&
+        p.policy_id === parsed.data.paymentPolicyId
+    );
+    if (!validShipping || !validReturn || !validPayment) {
+      return NextResponse.json(
+        {
+          error: `One or more selected policies do not belong to ${mpInfo.marketplaceId} for this eBay account. Sync policies first and select valid ${mpInfo.marketplaceId} policies.`,
+          sellerHubPoliciesUrl: mpInfo.sellerHubPoliciesUrl,
+        },
+        { status: 422 }
       );
-      const validPayment = mpPolicies.some(
-        (p) =>
-          p.policy_type === "payment" &&
-          p.policy_id === parsed.data.paymentPolicyId
-      );
-      if (!validShipping || !validReturn || !validPayment) {
-        return NextResponse.json(
-          {
-            error: `One or more selected policies do not belong to ${mpInfo.marketplaceId} for this eBay account. Sync policies first and select valid ${mpInfo.marketplaceId} policies.`,
-            sellerHubPoliciesUrl: mpInfo.sellerHubPoliciesUrl,
-          },
-          { status: 422 }
-        );
-      }
     }
 
     const prevPolicies =
       (conn.policies as Record<string, unknown> | null) ?? {};
+    const prevSettings =
+      (conn.settings as Record<string, unknown> | null) ?? {};
+    let merchantLocationKey =
+      parsed.data.merchantLocationKey?.trim() ||
+      (typeof prevPolicies.merchantLocationKey === "string"
+        ? prevPolicies.merchantLocationKey
+        : "");
+    let syncedLocations: unknown[] | null = null;
+
+    // Account-level setup must include the required eBay merchant location.
+    // If none is saved, use the connected account's real eBay locations and
+    // persist the first active one instead of asking for a hand-typed key.
+    if (!merchantLocationKey) {
+      const tokenRes = await getValidEbayAccessToken(
+        supabase,
+        tenant.activeBusiness.id,
+        conn.id
+      );
+      if (tokenRes.ok && tokenRes.accessToken) {
+        const locRes = await fetchEbayInventoryLocations(tokenRes.accessToken);
+        if (locRes.ok && locRes.data) {
+          syncedLocations = locRes.data.locations;
+          const active = locRes.data.locations.find(
+            (loc) =>
+              (loc.merchantLocationStatus || "").toUpperCase() === "ACTIVE"
+          );
+          const chosen = active ?? locRes.data.locations[0];
+          if (chosen?.merchantLocationKey) {
+            merchantLocationKey = chosen.merchantLocationKey;
+          }
+        }
+      }
+    }
+
+    if (!merchantLocationKey) {
+      return NextResponse.json(
+        {
+          error:
+            "A valid eBay merchant inventory location is required. Sync eBay inventory locations and choose an active default location.",
+          sellerHubPoliciesUrl: mpInfo.sellerHubPoliciesUrl,
+        },
+        { status: 422 }
+      );
+    }
+
     const nextPolicies = {
       ...prevPolicies,
       shippingPolicyId: parsed.data.shippingPolicyId,
       returnPolicyId: parsed.data.returnPolicyId,
       paymentPolicyId: parsed.data.paymentPolicyId,
-      ...(parsed.data.merchantLocationKey
-        ? { merchantLocationKey: parsed.data.merchantLocationKey }
-        : {}),
+      merchantLocationKey,
     };
+    const nextSettings =
+      syncedLocations !== null
+        ? { ...prevSettings, ebayInventoryLocations: syncedLocations }
+        : undefined;
 
     const { error: updErr } = await supabase
       .from("marketplace_connections")
-      .update({ policies: nextPolicies, last_error: null })
+      .update({
+        policies: nextPolicies,
+        ...(nextSettings ? { settings: nextSettings } : {}),
+        last_error: null,
+      })
       .eq("id", conn.id)
       .eq("business_id", tenant.activeBusiness.id);
 
@@ -237,10 +313,36 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: updErr.message }, { status: 500 });
     }
 
+    // Keep the default selling profile aligned so a stale preset cannot
+    // shadow the new account defaults.
+    await supabase
+      .from("ebay_selling_profiles")
+      .update({
+        fulfillment_policy_id: parsed.data.shippingPolicyId,
+        return_policy_id: parsed.data.returnPolicyId,
+        payment_policy_id: parsed.data.paymentPolicyId,
+        merchant_location_key: merchantLocationKey,
+      })
+      .eq("connection_id", conn.id)
+      .eq("business_id", tenant.activeBusiness.id)
+      .eq("marketplace_id", mpInfo.marketplaceId)
+      .eq("is_default", true)
+      .eq("is_archived", false);
+
+    const revalidation = await revalidateEbayConnectionListings(supabase, {
+      businessId: tenant.activeBusiness.id,
+      connection: {
+        id: conn.id,
+        region: conn.region,
+        policies: nextPolicies,
+      },
+    });
+
     return NextResponse.json({
       ok: true,
       marketplaceId: mpInfo.marketplaceId,
       policies: nextPolicies,
+      revalidation,
     });
   }
 

@@ -196,6 +196,20 @@ export function EbaySettingsPanel({
   const [defaultMerchantLocKey, setDefaultMerchantLocKey] = useState(
     initialConnection.policies?.merchantLocationKey ?? ""
   );
+  const [newLocKey, setNewLocKey] = useState("");
+  const [newLocName, setNewLocName] = useState("");
+  const [newLocAddress1, setNewLocAddress1] = useState("");
+  const [newLocCity, setNewLocCity] = useState("");
+  const [newLocState, setNewLocState] = useState("");
+  const [newLocPostal, setNewLocPostal] = useState("");
+  const [newLocCountry, setNewLocCountry] = useState(
+    (() => {
+      const region = String(initialConnection.region || "US")
+        .replace(/^EBAY_/i, "")
+        .toUpperCase();
+      return region.length === 2 ? region : "US";
+    })()
+  );
   const [prefAutoSyncStock, setPrefAutoSyncStock] = useState(
     Boolean(initialConnection.settings?.autoSyncStock ?? true)
   );
@@ -433,6 +447,54 @@ export function EbaySettingsPanel({
       }
       setInfo(`Loaded ${json.locations?.length ?? 0} eBay inventory locations.`);
       await loadDetails();
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleCreateLocation(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy("create_location");
+    setError(null);
+    setInfo(null);
+    try {
+      const res = await fetch("/api/marketplaces/ebay/locations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          connectionId: connection.id,
+          merchantLocationKey: newLocKey,
+          name: newLocName,
+          addressLine1: newLocAddress1,
+          city: newLocCity,
+          stateOrProvince: newLocState,
+          postalCode: newLocPostal,
+          country: newLocCountry,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(json.error || "Could not create eBay inventory location.");
+        return;
+      }
+      const cleared = Number(json.revalidation?.clearedCount ?? 0);
+      setInfo(
+        `Created eBay location ${json.merchantLocationKey} and set it as the default.${
+          cleared > 0
+            ? ` Revalidated and cleared ${cleared} stale listing error${cleared === 1 ? "" : "s"}.`
+            : ""
+        }`
+      );
+      setNewLocKey("");
+      setNewLocName("");
+      setNewLocAddress1("");
+      setNewLocCity("");
+      setNewLocState("");
+      setNewLocPostal("");
+      await loadDetails();
+      onConnectionChanged();
+    } catch {
+      setError("Network error while creating eBay inventory location.");
     } finally {
       setBusy(null);
     }
@@ -1468,6 +1530,101 @@ export function EbaySettingsPanel({
                   <Button type="submit" size="sm" disabled={busy !== null}>
                     <Save className="mr-1.5 h-3.5 w-3.5" />
                     Save Default
+                  </Button>
+                </form>
+
+                {ebayLocations.length === 0 && (
+                  <div className="rounded-md border border-dashed p-3 text-xs text-muted-foreground">
+                    This eBay account has no inventory locations yet. Create one
+                    below with the real ship-from address; eBay requires it to
+                    publish offers.
+                  </div>
+                )}
+
+                <form
+                  onSubmit={handleCreateLocation}
+                  className="space-y-2 rounded-md border p-3"
+                >
+                  <p className="text-xs font-medium">
+                    Create eBay Inventory Location
+                  </p>
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    <div className="space-y-1">
+                      <Label className="text-[11px]">Location key</Label>
+                      <Input
+                        className="h-8 text-xs font-mono"
+                        required
+                        placeholder="MAIN_WAREHOUSE"
+                        value={newLocKey}
+                        onChange={(e) => setNewLocKey(e.target.value)}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-[11px]">Location name</Label>
+                      <Input
+                        className="h-8 text-xs"
+                        required
+                        placeholder="Main Warehouse"
+                        value={newLocName}
+                        onChange={(e) => setNewLocName(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-[11px]">Street address</Label>
+                    <Input
+                      className="h-8 text-xs"
+                      required
+                      value={newLocAddress1}
+                      onChange={(e) => setNewLocAddress1(e.target.value)}
+                    />
+                  </div>
+                  <div className="grid gap-2 sm:grid-cols-4">
+                    <div className="space-y-1">
+                      <Label className="text-[11px]">City</Label>
+                      <Input
+                        className="h-8 text-xs"
+                        required
+                        value={newLocCity}
+                        onChange={(e) => setNewLocCity(e.target.value)}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-[11px]">State / Province</Label>
+                      <Input
+                        className="h-8 text-xs"
+                        required
+                        value={newLocState}
+                        onChange={(e) => setNewLocState(e.target.value)}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-[11px]">Postal code</Label>
+                      <Input
+                        className="h-8 text-xs"
+                        required
+                        value={newLocPostal}
+                        onChange={(e) => setNewLocPostal(e.target.value)}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-[11px]">Country</Label>
+                      <Input
+                        className="h-8 text-xs font-mono uppercase"
+                        required
+                        maxLength={2}
+                        value={newLocCountry}
+                        onChange={(e) => setNewLocCountry(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <Button type="submit" size="sm" disabled={busy !== null}>
+                    {busy === "create_location" ? (
+                      <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Save className="mr-1.5 h-3.5 w-3.5" />
+                    )}
+                    Create and Use Location
                   </Button>
                 </form>
 

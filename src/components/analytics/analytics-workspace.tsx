@@ -7,17 +7,20 @@ import {
   BarChart3,
   Boxes,
   CircleDollarSign,
+  Download,
   Filter,
   LineChart,
   MapPin,
   Package,
   Percent,
   RotateCcw,
+  Save,
   ScanLine,
   ShoppingCart,
   Store,
   Tag,
   TrendingUp,
+  Trash2,
 } from "lucide-react";
 import {
   computeBusinessAnalytics,
@@ -52,25 +55,63 @@ import {
   formatChartMoney,
   type TrendChartType,
 } from "@/components/analytics/charts";
+import { cn } from "@/lib/utils";
 
-type RangeKey = "30" | "90" | "365" | "all" | "custom";
+type RangeKey = "30" | "90" | "180" | "365" | "all" | "custom";
+type AnalyticsTab = "overview" | "sales" | "inventory" | "marketplaces" | "scanning";
 
 const RANGE_ITEMS: Record<RangeKey, string> = {
   "30": "Last 30 days",
   "90": "Last 90 days",
+  "180": "Last 6 months",
   "365": "Last 12 months",
   all: "All time",
   custom: "Custom range",
 };
+
+const TABS: Array<{ id: AnalyticsTab; label: string }> = [
+  { id: "overview", label: "Overview" },
+  { id: "sales", label: "Sales & Profit" },
+  { id: "inventory", label: "Inventory" },
+  { id: "marketplaces", label: "Marketplaces" },
+  { id: "scanning", label: "Scanning" },
+];
+
+export interface AnalyticsMarketplaceRow {
+  id: string;
+  provider: string;
+  accountLabel: string;
+  status: string;
+  activeListings: number;
+  lastSyncedAt: string | null;
+}
 
 export interface AnalyticsWorkspaceProps {
   inventory: AnalyticsInventoryRow[];
   orders: AnalyticsOrderRow[];
   scans: AnalyticsScanRow[];
   activeListings: number;
+  marketplaces?: AnalyticsMarketplaceRow[];
   baseCurrency: string;
   businessName: string;
 }
+
+interface SavedAnalyticsFilter {
+  id: string;
+  name: string;
+  range: RangeKey;
+  customFrom: string;
+  customTo: string;
+  currency: string;
+  marketplace: string;
+  game: string;
+  setFilter: string;
+  rarityFilter: string;
+  conditionFilter: string;
+  valuationMode: InventoryValuationMode;
+}
+
+const SAVED_FILTERS_KEY = "deckledger.analytics.savedFilters.v1";
 
 function filterLabel(value: string): string {
   return value
@@ -82,7 +123,6 @@ function currencyLabel(code: string): string {
   return code.toUpperCase();
 }
 
-// KPI cards show exact amounts, matching the Dashboard formatting.
 function formatKpiMoney(value: number | null, currency: string): string {
   if (value === null) return "—";
   try {
@@ -100,14 +140,47 @@ function gameLabel(slug: string): string {
   return SUPPORTED_GAMES.find((g) => g.slug === slug)?.name ?? slug.toUpperCase();
 }
 
+function csvEscape(value: unknown): string {
+  const text = value === null || value === undefined ? "" : String(value);
+  return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+function downloadCsv(filename: string, rows: Array<Array<unknown>>) {
+  const content = rows.map((row) => row.map(csvEscape).join(",")).join("\r\n");
+  const blob = new Blob(["\uFEFF" + content], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
+function formatSyncTime(iso: string | null): string {
+  if (!iso) return "Never synced";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "Never synced";
+  return date.toLocaleString("en-US", {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
 export function AnalyticsWorkspace({
   inventory,
   orders,
   scans,
   activeListings,
+  marketplaces = [],
   baseCurrency,
   businessName,
 }: AnalyticsWorkspaceProps) {
+  const [activeTab, setActiveTab] = useState<AnalyticsTab>("overview");
+  const [showMoreFilters, setShowMoreFilters] = useState(false);
   const [range, setRange] = useState<RangeKey>("all");
   const [customFrom, setCustomFrom] = useState("");
   const [customTo, setCustomTo] = useState("");
@@ -117,12 +190,31 @@ export function AnalyticsWorkspace({
   const [setFilter, setSetFilter] = useState("all");
   const [rarityFilter, setRarityFilter] = useState("all");
   const [conditionFilter, setConditionFilter] = useState("all");
-  // Default to market value so Analytics matches the Dashboard KPI definition.
-  // Cost basis is shown as its own card, and the selector still drives charts.
   const [valuationMode, setValuationMode] =
     useState<InventoryValuationMode>("market");
   const [trendChartType, setTrendChartType] = useState<TrendChartType>("area");
   const [trendMetric, setTrendMetric] = useState<"revenue" | "orders">("revenue");
+  const [savedFilters, setSavedFilters] = useState<SavedAnalyticsFilter[]>(() => {
+    if (typeof window === "undefined") return [];
+    try {
+      const raw = window.localStorage.getItem(SAVED_FILTERS_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw) as SavedAnalyticsFilter[];
+      return Array.isArray(parsed) ? parsed.slice(0, 20) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [saveName, setSaveName] = useState("");
+
+  function persistSavedFilters(next: SavedAnalyticsFilter[]) {
+    setSavedFilters(next);
+    try {
+      window.localStorage.setItem(SAVED_FILTERS_KEY, JSON.stringify(next));
+    } catch {
+      // Storage may be unavailable; filters still apply for this session.
+    }
+  }
 
   const currencies = useMemo(() => {
     const set = new Set<string>([baseCurrency.toUpperCase()]);
@@ -131,11 +223,12 @@ export function AnalyticsWorkspace({
     return Array.from(set).sort();
   }, [inventory, orders, baseCurrency]);
 
-  const marketplaces = useMemo(() => {
+  const marketplacesInData = useMemo(() => {
     const set = new Set<string>();
     for (const row of orders) set.add(row.marketplace.toUpperCase());
+    for (const row of marketplaces) set.add(row.provider.toUpperCase());
     return Array.from(set).sort();
-  }, [orders]);
+  }, [orders, marketplaces]);
 
   const games = useMemo(() => {
     const set = new Set<string>();
@@ -240,7 +333,6 @@ export function AnalyticsWorkspace({
     [filteredInventory, filteredOrders, filteredScans, valuationMode]
   );
 
-  // Shared selector: same stock and valuation definitions as the Dashboard.
   const inventorySummary = useMemo(
     () => summarizeInventory(filteredInventory, currency),
     [filteredInventory, currency]
@@ -257,10 +349,6 @@ export function AnalyticsWorkspace({
         .reduce((sum, row) => sum + Number(row.quantity ?? 0), 0),
     [inventory, baseCurrency, currency, game]
   );
-  const inventoryValue = useMemo(
-    () => report.inventoryByGame.reduce((sum, b) => sum + b.value, 0),
-    [report.inventoryByGame]
-  );
 
   const currencyItems = useMemo(
     () => Object.fromEntries(currencies.map((c) => [c, currencyLabel(c)])),
@@ -269,9 +357,9 @@ export function AnalyticsWorkspace({
   const marketplaceItems = useMemo(
     () => ({
       all: "All marketplaces",
-      ...Object.fromEntries(marketplaces.map((m) => [m, m])),
+      ...Object.fromEntries(marketplacesInData.map((m) => [m, m])),
     }),
-    [marketplaces]
+    [marketplacesInData]
   );
   const gameItems = useMemo(
     () => ({
@@ -281,17 +369,11 @@ export function AnalyticsWorkspace({
     [games]
   );
   const setItems = useMemo(
-    () => ({
-      all: "All sets",
-      ...Object.fromEntries(sets.map((s) => [s, s])),
-    }),
+    () => ({ all: "All sets", ...Object.fromEntries(sets.map((s) => [s, s])) }),
     [sets]
   );
   const rarityItems = useMemo(
-    () => ({
-      all: "All rarities",
-      ...Object.fromEntries(rarities.map((r) => [r, r])),
-    }),
+    () => ({ all: "All rarities", ...Object.fromEntries(rarities.map((r) => [r, r])) }),
     [rarities]
   );
   const conditionItems = useMemo(
@@ -323,6 +405,40 @@ export function AnalyticsWorkspace({
     setConditionFilter("all");
   }
 
+  function saveCurrentFilter() {
+    const name = saveName.trim();
+    if (!name) return;
+    const entry: SavedAnalyticsFilter = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      name,
+      range,
+      customFrom,
+      customTo,
+      currency,
+      marketplace,
+      game,
+      setFilter,
+      rarityFilter,
+      conditionFilter,
+      valuationMode,
+    };
+    persistSavedFilters([entry, ...savedFilters].slice(0, 12));
+    setSaveName("");
+  }
+
+  function applySavedFilter(entry: SavedAnalyticsFilter) {
+    setRange(entry.range);
+    setCustomFrom(entry.customFrom || "");
+    setCustomTo(entry.customTo || "");
+    setCurrency(entry.currency || baseCurrency.toUpperCase());
+    setMarketplace(entry.marketplace || "all");
+    setGame(entry.game || "all");
+    setSetFilter(entry.setFilter || "all");
+    setRarityFilter(entry.rarityFilter || "all");
+    setConditionFilter(entry.conditionFilter || "all");
+    setValuationMode(entry.valuationMode === "cost_basis" ? "cost_basis" : "market");
+  }
+
   const hasSales = report.salesTotals.completedOrders > 0;
   const hasInventory = filteredInventory.length > 0;
   const rangeLabel =
@@ -332,216 +448,538 @@ export function AnalyticsWorkspace({
         ? `${customFrom || "Start"} → ${customTo || "Today"}`
         : RANGE_ITEMS[range];
 
-  return (
-    <div className="space-y-4">
-      {/* Filter bar */}
-      <Card className="shadow-xs">
-        <CardContent className="flex flex-col gap-3 p-3 sm:p-4">
-          <div className="flex flex-wrap items-end gap-2.5">
-            <div className="grid flex-1 grid-cols-2 gap-2.5 sm:flex sm:flex-none sm:flex-wrap">
-              <div className="min-w-[135px] space-y-1">
-                <label className="text-[11px] font-medium text-muted-foreground" htmlFor="analytics-range">
-                  Date range
-                </label>
-                <Select
-                  items={RANGE_ITEMS}
-                  value={range}
-                  onValueChange={(v) => {
-                    if (v) setRange(v as RangeKey);
-                  }}
+  function handleExportCsv() {
+    const stamp = new Date().toISOString().slice(0, 10);
+    if (activeTab === "inventory") {
+      const rows: Array<Array<unknown>> = [
+        [
+          "Game",
+          "Set",
+          "Rarity",
+          "Condition",
+          "Finish",
+          "On-hand",
+          "Reserved",
+          "Available",
+          "Unit Cost",
+          "Unit Market Value",
+          "Location",
+          "Currency",
+          "Created At",
+        ],
+        ...filteredInventory.map((row) => {
+          const onHand = Number(row.quantity ?? 0);
+          const reserved = Number(row.reserved_quantity ?? 0);
+          return [
+            row.game_slug,
+            row.set_name ?? "",
+            row.rarity ?? "",
+            row.condition ?? "",
+            row.finish ?? "",
+            onHand,
+            reserved,
+            Math.max(0, onHand - reserved),
+            row.acquisition_cost ?? "",
+            row.estimated_market_value ?? "",
+            row.location_path ?? "",
+            (row.currency || baseCurrency).toUpperCase(),
+            row.created_at ?? "",
+          ];
+        }),
+      ];
+      downloadCsv(`deckledger-inventory-analytics-${stamp}.csv`, rows);
+      return;
+    }
+    if (activeTab === "scanning") {
+      const rows: Array<Array<unknown>> = [
+        [
+          "Status",
+          "Scans",
+          "Share %",
+          "Match Rate %",
+          "Total Scans",
+          "Verified",
+          "Needs Review",
+          "Failed",
+        ],
+        ...report.scanningByStatus.map((row) => [
+          row.status,
+          row.count,
+          report.scanningSummary.totalScanned > 0
+            ? Number(((row.count / report.scanningSummary.totalScanned) * 100).toFixed(1))
+            : 0,
+          report.scanningSummary.measuredMatchRatePercent ?? "",
+          report.scanningSummary.totalScanned,
+          report.scanningSummary.matchedOrInventoried,
+          report.scanningSummary.needsReview,
+          report.scanningSummary.failed,
+        ]),
+      ];
+      downloadCsv(`deckledger-scanning-analytics-${stamp}.csv`, rows);
+      return;
+    }
+    if (activeTab === "marketplaces") {
+      const rows: Array<Array<unknown>> = [
+        [
+          "Marketplace",
+          "Orders",
+          "Revenue",
+          "AOV",
+          "Estimated Fees",
+          "Estimated Profit",
+          "Orders With Cost Data",
+          "Currency",
+        ],
+        ...report.salesByMarketplace.map((row) => [
+          row.marketplace,
+          row.orderCount,
+          row.revenue,
+          row.averageOrderValue,
+          row.estimatedFees ?? "",
+          row.estimatedProfit ?? "",
+          row.costedOrders,
+          currency,
+        ]),
+      ];
+      downloadCsv(`deckledger-marketplace-analytics-${stamp}.csv`, rows);
+      return;
+    }
+    if (activeTab === "sales") {
+      const rows: Array<Array<unknown>> = [
+        [
+          "Marketplace",
+          "Orders",
+          "Revenue",
+          "AOV",
+          "Estimated Fees",
+          "Estimated Profit",
+          "Orders With Cost Data",
+          "Currency",
+        ],
+        ...report.salesByMarketplace.map((row) => [
+          row.marketplace,
+          row.orderCount,
+          row.revenue,
+          row.averageOrderValue,
+          row.estimatedFees ?? "",
+          row.estimatedProfit ?? "",
+          row.costedOrders,
+          currency,
+        ]),
+      ];
+      downloadCsv(`deckledger-sales-profit-${stamp}.csv`, rows);
+      return;
+    }
+    const rows: Array<Array<unknown>> = [
+      ["Metric", "Value", "Currency"],
+      ["Inventory Value", inventorySummary.marketValue ?? "", currency],
+      ["Cost Basis", inventorySummary.costBasis ?? "", currency],
+      ["Units in Stock", totalUnits, ""],
+      ["Active Listings", activeListings, ""],
+      ["Orders", report.salesTotals.completedOrders, ""],
+      ["Revenue", report.salesTotals.totalRevenue, currency],
+      ["Estimated Fees", report.profitSummary.totalEstimatedFees ?? "", currency],
+      ["Gross Profit", report.profitSummary.grossProfit ?? "", currency],
+      ["Match Rate %", report.scanningSummary.measuredMatchRatePercent ?? "", ""],
+    ];
+    downloadCsv(`deckledger-analytics-overview-${stamp}.csv`, rows);
+  }
+
+  const salesTable = (
+    <Card className="shadow-xs">
+      <CardHeader className="flex flex-row items-center justify-between gap-2 pb-2">
+        <div>
+          <CardTitle className="flex items-center gap-1.5 text-sm font-semibold">
+            <Store className="h-3.5 w-3.5 text-primary" />
+            Sales by Marketplace
+          </CardTitle>
+          <CardDescription className="text-xs">
+            Completed orders only; canceled orders are excluded. Fees are estimates from verified
+            schedules and profit requires cost data on every order item.
+          </CardDescription>
+        </div>
+        <Button size="xs" variant="outline" nativeButton={false} render={<Link href="/marketplaces" />}>
+          Channels
+        </Button>
+      </CardHeader>
+      <CardContent className="pt-1">
+        {report.salesByMarketplace.length > 0 ? (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[620px] text-xs">
+              <thead className="border-y bg-muted/40 text-muted-foreground">
+                <tr>
+                  <th className="px-2.5 py-1.5 text-left font-medium">Marketplace</th>
+                  <th className="px-2.5 py-1.5 text-right font-medium">Orders</th>
+                  <th className="px-2.5 py-1.5 text-right font-medium">Revenue</th>
+                  <th className="px-2.5 py-1.5 text-right font-medium">AOV</th>
+                  <th className="px-2.5 py-1.5 text-right font-medium">Est. Fees</th>
+                  <th className="px-2.5 py-1.5 text-right font-medium">Est. Profit</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y">
+                {report.salesByMarketplace.map((row) => (
+                  <tr key={row.marketplace} className="hover:bg-muted/30">
+                    <td className="px-2.5 py-2 font-medium">
+                      <span className="inline-flex items-center gap-1.5">
+                        <Package className="h-3 w-3 text-muted-foreground" />
+                        {row.marketplace}
+                      </span>
+                    </td>
+                    <td className="px-2.5 py-2 text-right tabular-nums">{row.orderCount}</td>
+                    <td className="px-2.5 py-2 text-right font-medium tabular-nums">
+                      {formatChartMoney(row.revenue, currency)}
+                    </td>
+                    <td className="px-2.5 py-2 text-right tabular-nums text-muted-foreground">
+                      {formatChartMoney(row.averageOrderValue, currency)}
+                    </td>
+                    <td className="px-2.5 py-2 text-right tabular-nums">
+                      {row.estimatedFees !== null
+                        ? formatChartMoney(row.estimatedFees, currency)
+                        : "—"}
+                    </td>
+                    <td className="px-2.5 py-2 text-right tabular-nums">
+                      {row.estimatedProfit !== null
+                        ? formatChartMoney(row.estimatedProfit, currency)
+                        : "—"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <EmptyState
+            compact
+            icon={<ShoppingCart className="h-4 w-4" />}
+            title="No marketplace sales in this view"
+            description={
+              hasSales
+                ? "No orders match the selected marketplace, currency, and date range."
+                : "Connect a marketplace channel or record orders to measure performance."
+            }
+            action={
+              filtersActive ? (
+                <Button size="xs" variant="outline" onClick={resetFilters}>
+                  Reset filters
+                </Button>
+              ) : (
+                <Button size="xs" variant="outline" nativeButton={false} render={<Link href="/marketplaces" />}>
+                  View Channels
+                </Button>
+              )
+            }
+          />
+        )}
+      </CardContent>
+    </Card>
+  );
+
+  const revenueTrendCard = (
+    <Card className="shadow-xs">
+      <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 pb-2">
+        <div>
+          <CardTitle className="text-sm font-semibold">
+            {trendMetric === "orders" ? "Order Volume Trend" : "Revenue Trend"}
+          </CardTitle>
+          <CardDescription className="text-xs">
+            Monthly completed {trendMetric === "orders" ? "orders" : `revenue in ${currency}`} ({rangeLabel}).
+          </CardDescription>
+        </div>
+        {report.revenueTrend.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div className="inline-flex items-center rounded-md border bg-muted/40 p-0.5 text-[11px]">
+              {(["revenue", "orders"] as const).map((metric) => (
+                <button
+                  key={metric}
+                  type="button"
+                  onClick={() => setTrendMetric(metric)}
+                  className={cn(
+                    "rounded px-2 py-0.5 font-medium capitalize transition-colors",
+                    trendMetric === metric
+                      ? "bg-background text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground"
+                  )}
                 >
-                  <SelectTrigger id="analytics-range" size="sm" className="h-8 text-xs">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {Object.entries(RANGE_ITEMS).map(([value, label]) => (
-                      <SelectItem key={value} value={value}>
-                        {label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="min-w-[92px] space-y-1">
-                <label className="text-[11px] font-medium text-muted-foreground" htmlFor="analytics-currency">
-                  Currency
-                </label>
-                <Select
-                  items={currencyItems}
-                  value={currency}
-                  onValueChange={(v) => {
-                    if (v) setCurrency(v);
-                  }}
-                >
-                  <SelectTrigger id="analytics-currency" size="sm" className="h-8 text-xs">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {currencies.map((c) => (
-                      <SelectItem key={c} value={c}>
-                        {currencyLabel(c)}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="min-w-[140px] space-y-1">
-                <label className="text-[11px] font-medium text-muted-foreground" htmlFor="analytics-marketplace">
-                  Marketplace
-                </label>
-                <Select
-                  items={marketplaceItems}
-                  value={marketplace}
-                  onValueChange={(v) => {
-                    if (v) setMarketplace(v);
-                  }}
-                >
-                  <SelectTrigger id="analytics-marketplace" size="sm" className="h-8 text-xs">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="all">All marketplaces</SelectItem>
-                    {marketplaces.map((m) => (
-                      <SelectItem key={m} value={m}>
-                        {m}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="min-w-[125px] space-y-1">
-                <label className="text-[11px] font-medium text-muted-foreground" htmlFor="analytics-game">
-                  Game
-                </label>
-                <Select
-                  items={gameItems}
-                  value={game}
-                  onValueChange={(v) => {
-                    if (v) setGame(v);
-                  }}
-                >
-                  <SelectTrigger id="analytics-game" size="sm" className="h-8 text-xs">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="all">All games</SelectItem>
-                    {games.map((g) => (
-                      <SelectItem key={g} value={g}>
-                        {gameLabel(g)}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="min-w-[130px] space-y-1">
-                <label className="text-[11px] font-medium text-muted-foreground" htmlFor="analytics-set">
-                  Set
-                </label>
-                <Select
-                  items={setItems}
-                  value={setFilter}
-                  onValueChange={(v) => {
-                    if (v) setSetFilter(v);
-                  }}
-                >
-                  <SelectTrigger id="analytics-set" size="sm" className="h-8 text-xs">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="all">All sets</SelectItem>
-                    {sets.map((s) => (
-                      <SelectItem key={s} value={s}>
-                        {s}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="min-w-[120px] space-y-1">
-                <label className="text-[11px] font-medium text-muted-foreground" htmlFor="analytics-rarity">
-                  Rarity
-                </label>
-                <Select
-                  items={rarityItems}
-                  value={rarityFilter}
-                  onValueChange={(v) => {
-                    if (v) setRarityFilter(v);
-                  }}
-                >
-                  <SelectTrigger id="analytics-rarity" size="sm" className="h-8 text-xs">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="all">All rarities</SelectItem>
-                    {rarities.map((r) => (
-                      <SelectItem key={r} value={r}>
-                        {r}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="min-w-[125px] space-y-1">
-                <label className="text-[11px] font-medium text-muted-foreground" htmlFor="analytics-condition">
-                  Condition
-                </label>
-                <Select
-                  items={conditionItems}
-                  value={conditionFilter}
-                  onValueChange={(v) => {
-                    if (v) setConditionFilter(v);
-                  }}
-                >
-                  <SelectTrigger id="analytics-condition" size="sm" className="h-8 text-xs">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="all">All conditions</SelectItem>
-                    {conditions.map((c) => (
-                      <SelectItem key={c} value={c}>
-                        {filterLabel(c)}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="min-w-[148px] space-y-1">
-                <label className="text-[11px] font-medium text-muted-foreground" htmlFor="analytics-valuation">
-                  Inventory Valuation
-                </label>
-                <Select
-                  items={{
-                    cost_basis: "Cost Basis (Paid)",
-                    market: "Est. Market Value",
-                  }}
-                  value={valuationMode}
-                  onValueChange={(v) => {
-                    if (v === "cost_basis" || v === "market") setValuationMode(v);
-                  }}
-                >
-                  <SelectTrigger id="analytics-valuation" size="sm" className="h-8 text-xs">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="cost_basis">Cost Basis (Paid)</SelectItem>
-                    <SelectItem value="market">Est. Market Value</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
+                  {metric}
+                </button>
+              ))}
             </div>
-            {filtersActive && (
+            <div className="inline-flex items-center rounded-md border bg-muted/40 p-0.5">
+              {(
+                [
+                  { type: "area", label: "Area", Icon: AreaChart },
+                  { type: "line", label: "Line", Icon: LineChart },
+                  { type: "column", label: "Columns", Icon: BarChart3 },
+                ] as const
+              ).map(({ type, label, Icon }) => (
+                <button
+                  key={type}
+                  type="button"
+                  onClick={() => setTrendChartType(type)}
+                  title={`${label} chart`}
+                  className={cn(
+                    "rounded p-1 transition-colors",
+                    trendChartType === type
+                      ? "bg-background text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground"
+                  )}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+      </CardHeader>
+      <CardContent className="pt-1">
+        {report.revenueTrend.length > 0 ? (
+          <RevenueTrendChart
+            data={report.revenueTrend}
+            currency={currency}
+            chartType={trendChartType}
+            metric={trendMetric}
+          />
+        ) : (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed bg-muted/15 px-3 py-2.5 text-[11px] text-muted-foreground">
+            <span className="inline-flex items-center gap-1.5">
+              <TrendingUp className="h-3.5 w-3.5" />
+              No completed sales in this view. Revenue trends appear after orders sync or are recorded.
+            </span>
+            <Button size="xs" variant="outline" nativeButton={false} render={<Link href="/orders" />}>
+              View Orders
+            </Button>
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+
+  const scanningCard = (
+    <Card className="shadow-xs">
+      <CardHeader className="flex flex-row items-center justify-between gap-2 pb-2">
+        <div>
+          <CardTitle className="text-sm font-semibold">Recognition Performance</CardTitle>
+          <CardDescription className="text-xs">
+            Scan outcomes in {rangeLabel.toLowerCase()}. Match Rate = scans marked Matched or Added
+            to Inventory ÷ all scans. Items awaiting review count as unmatched.
+          </CardDescription>
+        </div>
+        <Button size="xs" variant="outline" nativeButton={false} render={<Link href="/scanning" />}>
+          <ScanLine className="mr-1 h-3 w-3" />
+          Scan
+        </Button>
+      </CardHeader>
+      <CardContent className="pt-1">
+        {report.scanningSummary.totalScanned > 0 ? (
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              <MiniStat label="Total Scans" value={report.scanningSummary.totalScanned} />
+              <MiniStat label="Verified" value={report.scanningSummary.matchedOrInventoried} tone="success" />
+              <MiniStat label="Needs Review" value={report.scanningSummary.needsReview} tone="warning" />
+              <MiniStat
+                label="Failed"
+                value={report.scanningSummary.failed}
+                tone={report.scanningSummary.failed > 0 ? "danger" : "default"}
+              />
+            </div>
+            <div className="space-y-2">
+              {report.scanningByStatus.slice(0, 8).map((row) => {
+                const pct = Math.round((row.count / report.scanningSummary.totalScanned) * 100);
+                return (
+                  <div key={row.status} className="flex items-center gap-2.5">
+                    <StatusBadge status={row.status} className="w-[128px] justify-center" />
+                    <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
+                      <div
+                        className="h-full rounded-full bg-primary/80"
+                        style={{ width: `${Math.max(3, pct)}%` }}
+                      />
+                    </div>
+                    <span className="w-16 shrink-0 text-right text-[11px] tabular-nums text-muted-foreground">
+                      {row.count} · {pct}%
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+            <p className="rounded-md border border-dashed bg-muted/15 px-2.5 py-2 text-[11px] text-muted-foreground">
+              Accuracy insight: {report.scanningSummary.needsReview} scan
+              {report.scanningSummary.needsReview === 1 ? "" : "s"} still need review and{" "}
+              {report.scanningSummary.failed} failed. Resolve review items in Scanning to raise match
+              rate; failed scans are kept in the denominator.
+            </p>
+          </div>
+        ) : (
+          <EmptyState
+            compact
+            icon={<ScanLine className="h-4 w-4" />}
+            title="No scans in this range"
+            description="Recognition outcomes appear once cards are scanned and processed."
+            action={
+              <Button size="xs" nativeButton={false} render={<Link href="/scanning" />}>
+                Start Scanning
+              </Button>
+            }
+          />
+        )}
+      </CardContent>
+    </Card>
+  );
+
+  return (
+    <div className="space-y-3.5">
+      {/* Tab navigation */}
+      <div
+        role="tablist"
+        aria-label="Analytics sections"
+        className="flex gap-1 overflow-x-auto rounded-lg border bg-muted/30 p-1"
+      >
+        {TABS.map((tab) => (
+          <button
+            key={tab.id}
+            role="tab"
+            type="button"
+            aria-selected={activeTab === tab.id}
+            onClick={() => setActiveTab(tab.id)}
+            className={cn(
+              "shrink-0 rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
+              activeTab === tab.id
+                ? "bg-background text-foreground shadow-xs"
+                : "text-muted-foreground hover:text-foreground"
+            )}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+
+      {/* Compact filter bar */}
+      <Card className="shadow-xs">
+        <CardContent className="space-y-2.5 p-3">
+          <div className="flex flex-wrap items-end gap-2">
+            <div className="min-w-[130px] space-y-1">
+              <label className="text-[11px] font-medium text-muted-foreground" htmlFor="analytics-range">
+                Date range
+              </label>
+              <Select
+                items={RANGE_ITEMS}
+                value={range}
+                onValueChange={(v) => {
+                  if (v) setRange(v as RangeKey);
+                }}
+              >
+                <SelectTrigger id="analytics-range" size="sm" className="h-8 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {Object.entries(RANGE_ITEMS).map(([value, label]) => (
+                    <SelectItem key={value} value={value}>
+                      {label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="min-w-[86px] space-y-1">
+              <label className="text-[11px] font-medium text-muted-foreground" htmlFor="analytics-currency">
+                Currency
+              </label>
+              <Select
+                items={currencyItems}
+                value={currency}
+                onValueChange={(v) => {
+                  if (v) setCurrency(v);
+                }}
+              >
+                <SelectTrigger id="analytics-currency" size="sm" className="h-8 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {currencies.map((c) => (
+                    <SelectItem key={c} value={c}>
+                      {currencyLabel(c)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="min-w-[130px] space-y-1">
+              <label className="text-[11px] font-medium text-muted-foreground" htmlFor="analytics-marketplace">
+                Marketplace
+              </label>
+              <Select
+                items={marketplaceItems}
+                value={marketplace}
+                onValueChange={(v) => {
+                  if (v) setMarketplace(v);
+                }}
+              >
+                <SelectTrigger id="analytics-marketplace" size="sm" className="h-8 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">All marketplaces</SelectItem>
+                  {marketplacesInData.map((m) => (
+                    <SelectItem key={m} value={m}>
+                      {m}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="min-w-[115px] space-y-1">
+              <label className="text-[11px] font-medium text-muted-foreground" htmlFor="analytics-game">
+                Game
+              </label>
+              <Select
+                items={gameItems}
+                value={game}
+                onValueChange={(v) => {
+                  if (v) setGame(v);
+                }}
+              >
+                <SelectTrigger id="analytics-game" size="sm" className="h-8 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">All games</SelectItem>
+                  {games.map((g) => (
+                    <SelectItem key={g} value={g}>
+                      {gameLabel(g)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="flex flex-1 flex-wrap items-center justify-end gap-1.5">
               <Button
                 type="button"
                 size="sm"
-                variant="ghost"
+                variant="outline"
                 className="h-8 text-xs"
-                onClick={resetFilters}
+                onClick={() => setShowMoreFilters((v) => !v)}
               >
-                <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
-                Reset filters
+                <Filter className="mr-1.5 h-3.5 w-3.5" />
+                {showMoreFilters ? "Hide filters" : "More filters"}
               </Button>
-            )}
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-8 text-xs"
+                onClick={handleExportCsv}
+              >
+                <Download className="mr-1.5 h-3.5 w-3.5" />
+                Export CSV
+              </Button>
+              {filtersActive && (
+                <Button type="button" size="sm" variant="ghost" className="h-8 text-xs" onClick={resetFilters}>
+                  <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
+                  Reset
+                </Button>
+              )}
+            </div>
           </div>
+
           {range === "custom" && (
             <div className="flex flex-wrap items-end gap-2.5">
               <div className="space-y-1">
@@ -572,467 +1010,567 @@ export function AnalyticsWorkspace({
               </div>
             </div>
           )}
-          <p className="flex items-start gap-1.5 text-[11px] text-muted-foreground">
-            <Filter className="mt-0.5 h-3 w-3 shrink-0" />
-            <span>
-              {businessName} · {rangeLabel} · {currency}. Stock, cost basis, and market value
-              reflect active inventory now; sales and scans follow the date range. Est. Market Value
-              covers available units and Cost Basis covers on-hand units. Other currencies are never
-              blended or converted.
-            </span>
-          </p>
-        </CardContent>
-      </Card>
 
-      {/* Summary metrics — shared definitions with the Dashboard */}
-      <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
-        <MetricCard
-          compact
-          label="Est. Market Value"
-          value={formatKpiMoney(inventorySummary.marketValue, currency)}
-          subtext={
-            inventorySummary.missingMarketUnits > 0
-              ? `Available units · ${inventorySummary.missingMarketUnits.toLocaleString()} unpriced unit${inventorySummary.missingMarketUnits === 1 ? "" : "s"}`
-              : "Available units × estimated value"
-          }
-          icon={<CircleDollarSign className="h-3.5 w-3.5" />}
-          tone="accent"
-        />
-        <MetricCard
-          compact
-          label="Cost Basis"
-          value={formatKpiMoney(inventorySummary.costBasis, currency)}
-          subtext={
-            inventorySummary.missingCostUnits > 0
-              ? `On-hand cost · ${inventorySummary.missingCostUnits.toLocaleString()} unit${inventorySummary.missingCostUnits === 1 ? "" : "s"} missing cost`
-              : "Acquisition cost of on-hand stock"
-          }
-          icon={<CircleDollarSign className="h-3.5 w-3.5" />}
-        />
-        <MetricCard
-          compact
-          label="Units in Stock"
-          value={totalUnits.toLocaleString()}
-          subtext={
-            otherCurrencyUnits > 0
-              ? `${inventorySummary.uniqueItems} item${inventorySummary.uniqueItems === 1 ? "" : "s"} · ${otherCurrencyUnits} unit${otherCurrencyUnits === 1 ? "" : "s"} in other currencies hidden`
-              : `${inventorySummary.uniqueItems} unique item${inventorySummary.uniqueItems === 1 ? "" : "s"}`
-          }
-          icon={<Boxes className="h-3.5 w-3.5" />}
-        />
-        <MetricCard
-          compact
-          label="Active Listings"
-          value={activeListings.toLocaleString()}
-          subtext="Distinct live marketplace listings"
-          icon={<Tag className="h-3.5 w-3.5" />}
-        />
-        <MetricCard
-          compact
-          label="Orders"
-          value={report.salesTotals.completedOrders.toLocaleString()}
-          subtext="Excludes canceled"
-          icon={<ShoppingCart className="h-3.5 w-3.5" />}
-        />
-        <MetricCard
-          compact
-          label="Revenue"
-          value={formatKpiMoney(report.salesTotals.totalRevenue, currency)}
-          subtext={
-            report.salesTotals.averageOrderValue !== null
-              ? `AOV ${formatKpiMoney(report.salesTotals.averageOrderValue, currency)}`
-              : "No orders in range"
-          }
-          icon={<TrendingUp className="h-3.5 w-3.5" />}
-          tone="success"
-        />
-        <MetricCard
-          compact
-          label="Match Rate"
-          value={
-            report.scanningSummary.measuredMatchRatePercent !== null
-              ? `${report.scanningSummary.measuredMatchRatePercent}%`
-              : "—"
-          }
-          subtext={
-            report.scanningSummary.totalScanned > 0
-              ? `${report.scanningSummary.matchedOrInventoried}/${report.scanningSummary.totalScanned} scans matched or added`
-              : "No scans in range"
-          }
-          icon={<Percent className="h-3.5 w-3.5" />}
-        />
-        <MetricCard
-          compact
-          label="Valuation in Charts"
-          value={formatKpiMoney(inventoryValue, currency)}
-          subtext={
-            valuationMode === "market"
-              ? `Est. market value · ${inventorySummary.valuedUnits.toLocaleString()} priced unit${inventorySummary.valuedUnits === 1 ? "" : "s"}`
-              : `Cost basis · ${inventorySummary.missingCostUnits.toLocaleString()} unit${inventorySummary.missingCostUnits === 1 ? "" : "s"} missing cost`
-          }
-          icon={<TrendingUp className="h-3.5 w-3.5" />}
-        />
-      </div>
-
-      {/* Revenue trend */}
-      <Card className="shadow-xs">
-        <CardHeader className="flex flex-wrap flex-row items-center justify-between gap-2 pb-2">
-          <div>
-            <CardTitle className="text-sm font-semibold">
-              {trendMetric === "orders" ? "Order Volume Trend" : "Revenue Trend"}
-            </CardTitle>
-            <CardDescription className="text-xs">
-              Monthly completed {trendMetric === "orders" ? "orders" : `revenue in ${currency}`} ({rangeLabel}).
-            </CardDescription>
-          </div>
-          {report.revenueTrend.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5">
-            <div className="inline-flex items-center rounded-md border bg-muted/40 p-0.5 text-[11px]">
-              <button
-                type="button"
-                onClick={() => setTrendMetric("revenue")}
-                className={`rounded px-2 py-0.5 font-medium transition-colors ${
-                  trendMetric === "revenue"
-                    ? "bg-background text-foreground shadow-xs"
-                    : "text-muted-foreground hover:text-foreground"
-                }`}
-              >
-                Revenue
-              </button>
-              <button
-                type="button"
-                onClick={() => setTrendMetric("orders")}
-                className={`rounded px-2 py-0.5 font-medium transition-colors ${
-                  trendMetric === "orders"
-                    ? "bg-background text-foreground shadow-xs"
-                    : "text-muted-foreground hover:text-foreground"
-                }`}
-              >
-                Orders
-              </button>
-            </div>
-            <div className="inline-flex items-center rounded-md border bg-muted/40 p-0.5">
-              {(
-                [
-                  { type: "area", label: "Area", Icon: AreaChart },
-                  { type: "line", label: "Line", Icon: LineChart },
-                  { type: "column", label: "Columns", Icon: BarChart3 },
-                ] as const
-              ).map(({ type, label, Icon }) => (
-                <button
-                  key={type}
-                  type="button"
-                  onClick={() => setTrendChartType(type)}
-                  title={`${label} chart`}
-                  className={`rounded p-1 transition-colors ${
-                    trendChartType === type
-                      ? "bg-background text-foreground shadow-xs"
-                      : "text-muted-foreground hover:text-foreground"
-                  }`}
+          {showMoreFilters && (
+            <div className="grid gap-2.5 border-t pt-2.5 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-muted-foreground" htmlFor="analytics-set">
+                  Set
+                </label>
+                <Select items={setItems} value={setFilter} onValueChange={(v) => { if (v) setSetFilter(v); }}>
+                  <SelectTrigger id="analytics-set" size="sm" className="h-8 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All sets</SelectItem>
+                    {sets.map((s) => (
+                      <SelectItem key={s} value={s}>{s}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-muted-foreground" htmlFor="analytics-rarity">
+                  Rarity
+                </label>
+                <Select items={rarityItems} value={rarityFilter} onValueChange={(v) => { if (v) setRarityFilter(v); }}>
+                  <SelectTrigger id="analytics-rarity" size="sm" className="h-8 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All rarities</SelectItem>
+                    {rarities.map((r) => (
+                      <SelectItem key={r} value={r}>{r}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-muted-foreground" htmlFor="analytics-condition">
+                  Condition
+                </label>
+                <Select items={conditionItems} value={conditionFilter} onValueChange={(v) => { if (v) setConditionFilter(v); }}>
+                  <SelectTrigger id="analytics-condition" size="sm" className="h-8 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All conditions</SelectItem>
+                    {conditions.map((c) => (
+                      <SelectItem key={c} value={c}>{filterLabel(c)}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-muted-foreground" htmlFor="analytics-valuation">
+                  Inventory Valuation
+                </label>
+                <Select
+                  items={{ cost_basis: "Cost Basis (Paid)", market: "Est. Market Value" }}
+                  value={valuationMode}
+                  onValueChange={(v) => { if (v === "cost_basis" || v === "market") setValuationMode(v); }}
                 >
-                  <Icon className="h-3.5 w-3.5" />
-                </button>
-              ))}
+                  <SelectTrigger id="analytics-valuation" size="sm" className="h-8 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="cost_basis">Cost Basis (Paid)</SelectItem>
+                    <SelectItem value="market">Est. Market Value</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
             </div>
-            <BadgeMini>
-              {report.revenueTrend.length} month{report.revenueTrend.length === 1 ? "" : "s"}
-            </BadgeMini>
-          </div>
           )}
-        </CardHeader>
-        <CardContent className="pt-1">
-          {report.revenueTrend.length > 0 ? (
-            <RevenueTrendChart
-              data={report.revenueTrend}
-              currency={currency}
-              chartType={trendChartType}
-              metric={trendMetric}
-            />
-          ) : (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed bg-muted/15 px-3 py-2.5 text-[11px] text-muted-foreground">
-              <span className="inline-flex items-center gap-1.5">
-                <TrendingUp className="h-3.5 w-3.5" />
-                No completed sales in this view. Revenue trends appear after orders sync or are recorded.
+
+          {/* Saved filters */}
+          <div className="flex flex-wrap items-center gap-1.5 border-t pt-2">
+            {savedFilters.map((entry) => (
+              <span
+                key={entry.id}
+                className="inline-flex items-center gap-0.5 rounded-full border bg-muted/30 py-0.5 pl-2 pr-0.5 text-[11px]"
+              >
+                <button
+                  type="button"
+                  onClick={() => applySavedFilter(entry)}
+                  className="font-medium hover:text-primary"
+                  title="Apply saved filter"
+                >
+                  {entry.name}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => persistSavedFilters(savedFilters.filter((f) => f.id !== entry.id))}
+                  className="rounded-full p-0.5 text-muted-foreground hover:bg-muted hover:text-destructive"
+                  aria-label={`Delete saved filter ${entry.name}`}
+                >
+                  <Trash2 className="h-3 w-3" />
+                </button>
               </span>
-              <Button size="xs" variant="outline" nativeButton={false} render={<Link href="/orders" />}>
-                View Orders
+            ))}
+            <div className="flex min-w-[170px] flex-1 items-center gap-1 sm:max-w-[300px]">
+              <input
+                value={saveName}
+                onChange={(e) => setSaveName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") saveCurrentFilter();
+                }}
+                placeholder={savedFilters.length ? "Save new filter view…" : "Name this filter view…"}
+                aria-label="Saved filter name"
+                className="h-7 min-w-0 flex-1 rounded-md border bg-background px-2 text-[11px] shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              />
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                onClick={saveCurrentFilter}
+                disabled={!saveName.trim()}
+              >
+                <Save className="mr-1 h-3 w-3" />
+                Save
               </Button>
             </div>
-          )}
+            <span className="ml-auto text-[10px] text-muted-foreground">
+              {businessName} · {rangeLabel} · {currency}
+            </span>
+          </div>
         </CardContent>
       </Card>
 
-      {/* Inventory breakdowns — each defaults to a distinct, data-appropriate visual and is editable */}
-      <div className="grid gap-4 md:grid-cols-2">
-        <InteractiveChartCard
-          storageKey="inventory-by-game"
-          defaultConfig={{
-            title: "Inventory by Game",
-            chartType: "donut",
-            metric: "value",
-            sort: "desc",
-            maxItems: 8,
-            palette: "multi",
-          }}
-          description="Share of estimated value and units by TCG. Click a slice to filter."
-          currency={currency}
-          data={report.inventoryByGame.map((b) => {
-            const slug = b.key.toLowerCase();
-            return {
-              key: slug,
-              label: gameLabel(slug),
-              value: b.value,
-              units: b.units,
-            };
-          })}
-          activeFilterKey={game !== "all" ? game : null}
-          onSelectDatum={(d) =>
-            setGame((prev) => (prev === d.key ? "all" : d.key))
-          }
-          filterHint="Click any game slice to cross-filter the dashboard."
-          emptyState={<InventoryEmpty hasFilters={filtersActive} onReset={resetFilters} />}
-        />
+      {/* OVERVIEW */}
+      {activeTab === "overview" && (
+        <div className="space-y-3.5">
+          <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
+            <MetricCard
+              compact
+              label="Est. Market Value"
+              value={formatKpiMoney(inventorySummary.marketValue, currency)}
+              subtext={
+                inventorySummary.missingMarketUnits > 0
+                  ? `Available units · ${inventorySummary.missingMarketUnits.toLocaleString()} unpriced`
+                  : `${inventorySummary.uniqueItems} item${inventorySummary.uniqueItems === 1 ? "" : "s"}`
+              }
+              icon={<CircleDollarSign className="h-3.5 w-3.5" />}
+              tone="accent"
+            />
+            <MetricCard
+              compact
+              label="Revenue"
+              value={formatKpiMoney(report.salesTotals.totalRevenue, currency)}
+              subtext={
+                report.salesTotals.averageOrderValue !== null
+                  ? `${report.salesTotals.completedOrders} orders · AOV ${formatKpiMoney(report.salesTotals.averageOrderValue, currency)}`
+                  : "No orders in range"
+              }
+              icon={<TrendingUp className="h-3.5 w-3.5" />}
+              tone="success"
+            />
+            <MetricCard
+              compact
+              label="Units in Stock"
+              value={totalUnits.toLocaleString()}
+              subtext={
+                otherCurrencyUnits > 0
+                  ? `${otherCurrencyUnits} units hidden in other currencies`
+                  : "On-hand active inventory"
+              }
+              icon={<Boxes className="h-3.5 w-3.5" />}
+            />
+            <MetricCard
+              compact
+              label="Active Listings"
+              value={activeListings.toLocaleString()}
+              subtext={`${marketplaces.length} connected account${marketplaces.length === 1 ? "" : "s"}`}
+              icon={<Tag className="h-3.5 w-3.5" />}
+            />
+          </div>
+          {revenueTrendCard}
+          <div className="grid gap-3.5 md:grid-cols-2">
+            <InteractiveChartCard
+              storageKey="inventory-by-game"
+              defaultConfig={{
+                title: "Inventory by Game",
+                chartType: "donut",
+                metric: "value",
+                sort: "desc",
+                maxItems: 8,
+                palette: "multi",
+              }}
+              description="Share of estimated value and available units by TCG. Click a slice to filter."
+              currency={currency}
+              data={report.inventoryByGame.map((b) => {
+                const slug = b.key.toLowerCase();
+                return { key: slug, label: gameLabel(slug), value: b.value, units: b.units };
+              })}
+              activeFilterKey={game !== "all" ? game : null}
+              onSelectDatum={(d) => setGame((prev) => (prev === d.key ? "all" : d.key))}
+              filterHint="Click any game slice to filter the analysis."
+              emptyState={<InventoryEmpty hasFilters={filtersActive} onReset={resetFilters} />}
+            />
+            <InteractiveChartCard
+              storageKey="inventory-by-location"
+              defaultConfig={{
+                title: "Inventory by Location",
+                chartType: "treemap",
+                metric: "value",
+                sort: "desc",
+                maxItems: 8,
+                palette: "violet",
+              }}
+              icon={<MapPin className="h-3.5 w-3.5 shrink-0 text-primary" />}
+              description="Storage value and available units per location."
+              currency={currency}
+              data={report.inventoryByLocation.map((b) => ({
+                key: b.key,
+                label: b.key,
+                value: b.value,
+                units: b.units,
+              }))}
+              filterHint="Click a location tile to inspect share and average value."
+              emptyState={<InventoryEmpty hasFilters={filtersActive} onReset={resetFilters} />}
+            />
+          </div>
+        </div>
+      )}
 
-        <InteractiveChartCard
-          storageKey="inventory-by-rarity"
-          defaultConfig={{
-            title: "Inventory by Rarity",
-            chartType: "column",
-            metric: "value",
-            sort: "desc",
-            maxItems: 8,
-            palette: "ocean",
-          }}
-          description="Stock distribution across verified rarities."
-          currency={currency}
-          data={report.inventoryByRarity.map((b) => ({
-            key: b.key,
-            label: b.key,
-            value: b.value,
-            units: b.units,
-          }))}
-          filterHint="Click any column or switch to Units / Donut / Treemap above."
-          emptyState={<InventoryEmpty hasFilters={filtersActive} onReset={resetFilters} />}
-        />
+      {/* SALES & PROFIT */}
+      {activeTab === "sales" && (
+        <div className="space-y-3.5">
+          <div className="grid grid-cols-2 gap-2 lg:grid-cols-5">
+            <MetricCard
+              compact
+              label="Revenue"
+              value={formatKpiMoney(report.salesTotals.totalRevenue, currency)}
+              subtext={`${report.salesTotals.completedOrders} completed order${report.salesTotals.completedOrders === 1 ? "" : "s"}`}
+              icon={<TrendingUp className="h-3.5 w-3.5" />}
+              tone="success"
+            />
+            <MetricCard
+              compact
+              label="Average Order Value"
+              value={formatKpiMoney(report.salesTotals.averageOrderValue, currency)}
+              subtext="Excludes canceled orders"
+              icon={<ShoppingCart className="h-3.5 w-3.5" />}
+            />
+            <MetricCard
+              compact
+              label="Estimated Fees"
+              value={formatKpiMoney(report.profitSummary.totalEstimatedFees, currency)}
+              subtext={
+                report.profitSummary.completedOrders > 0
+                  ? `${report.profitSummary.ordersWithFeeEstimate} of ${report.profitSummary.completedOrders} orders rated`
+                  : "No orders in range"
+              }
+              icon={<Percent className="h-3.5 w-3.5" />}
+            />
+            <MetricCard
+              compact
+              label="Gross Profit"
+              value={formatKpiMoney(report.profitSummary.grossProfit, currency)}
+              subtext={
+                report.profitSummary.ordersWithCostData > 0
+                  ? `${report.profitSummary.ordersWithCostData} of ${report.profitSummary.completedOrders} orders costed`
+                  : "Needs order item costs"
+              }
+              icon={<CircleDollarSign className="h-3.5 w-3.5" />}
+              tone={report.profitSummary.grossProfit !== null ? "success" : "default"}
+            />
+            <MetricCard
+              compact
+              label="Cost Data Coverage"
+              value={`${report.profitSummary.ordersWithCostData}/${report.profitSummary.completedOrders}`}
+              subtext={
+                report.profitSummary.ordersMissingCostData > 0
+                  ? `${report.profitSummary.ordersMissingCostData} order${report.profitSummary.ordersMissingCostData === 1 ? "" : "s"} missing cost`
+                  : "All orders costed"
+              }
+              icon={<Package className="h-3.5 w-3.5" />}
+            />
+          </div>
+          {revenueTrendCard}
+          {salesTable}
+          <p className="text-[11px] text-muted-foreground">
+            Estimated fees use verified marketplace fee schedules for the order currency and treat
+            shipping as $0 unless recorded on the order. Gross profit = revenue − estimated fees −
+            acquisition cost, and is shown only for orders where every linked item has a recorded
+            cost. Missing data is never estimated.
+          </p>
+        </div>
+      )}
 
-        <InteractiveChartCard
-          storageKey="inventory-by-location"
-          defaultConfig={{
-            title: "Inventory by Location",
-            chartType: "treemap",
-            metric: "value",
-            sort: "desc",
-            maxItems: 8,
-            palette: "violet",
-          }}
-          icon={<MapPin className="h-3.5 w-3.5 text-primary shrink-0" />}
-          description="Proportional storage value & units per location."
-          currency={currency}
-          data={report.inventoryByLocation.map((b) => ({
-            key: b.key,
-            label: b.key,
-            value: b.value,
-            units: b.units,
-          }))}
-          filterHint="Click a location tile to inspect unit average & % share."
-          emptyState={<InventoryEmpty hasFilters={filtersActive} onReset={resetFilters} />}
-        />
-
-        <InteractiveChartCard
-          storageKey="inventory-by-value-tier"
-          defaultConfig={{
-            title: "Inventory by Value Tier",
-            chartType: "bar",
-            metric: "value",
-            sort: "desc",
-            maxItems: 8,
-            palette: "emerald",
-          }}
-          description="Price brackets; unpriced cards are tracked separately."
-          currency={currency}
-          data={report.inventoryByValueTier.map((b) => ({
-            key: b.key,
-            label: b.key,
-            value: b.value,
-            units: b.units,
-          }))}
-          filterHint="Toggle Value vs Units or switch chart style via the toolbar."
-          emptyState={<InventoryEmpty hasFilters={filtersActive} onReset={resetFilters} />}
-        />
-      </div>
-
-      {/* Recognition + Marketplace */}
-      <div className="grid gap-4 lg:grid-cols-12">
-        <Card className="shadow-xs lg:col-span-5">
-          <CardHeader className="flex flex-row items-center justify-between gap-2 pb-2">
-            <div>
-              <CardTitle className="text-sm font-semibold">Recognition Performance</CardTitle>
-              <CardDescription className="text-xs">
-                Scan outcomes in {rangeLabel.toLowerCase()}. Match Rate = scans marked Matched
-                or Added to Inventory ÷ all scans. Items awaiting review count as unmatched.
-              </CardDescription>
-            </div>
-            <Button
-              size="xs"
-              variant="outline"
-              nativeButton={false}
-              render={<Link href="/scanning" />}
-            >
-              <ScanLine className="mr-1 h-3 w-3" />
-              Scan
-            </Button>
-          </CardHeader>
-          <CardContent className="pt-1">
-            {report.scanningSummary.totalScanned > 0 ? (
-              <div className="space-y-3">
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                  <MiniStat label="Total Scans" value={report.scanningSummary.totalScanned} />
-                  <MiniStat
-                    label="Verified"
-                    value={report.scanningSummary.matchedOrInventoried}
-                    tone="success"
-                  />
-                  <MiniStat
-                    label="Needs Review"
-                    value={report.scanningSummary.needsReview}
-                    tone="warning"
-                  />
-                  <MiniStat
-                    label="Failed"
-                    value={report.scanningSummary.failed}
-                    tone={report.scanningSummary.failed > 0 ? "danger" : "default"}
-                  />
-                </div>
-                <div className="space-y-2">
-                  {report.scanningByStatus.slice(0, 6).map((row) => {
-                    const pct = Math.round((row.count / report.scanningSummary.totalScanned) * 100);
-                    return (
-                      <div key={row.status} className="flex items-center gap-2.5">
-                        <StatusBadge status={row.status} className="w-[128px] justify-center" />
-                        <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
-                          <div
-                            className="h-full rounded-full bg-primary/80"
-                            style={{ width: `${Math.max(3, pct)}%` }}
-                          />
-                        </div>
-                        <span className="w-16 shrink-0 text-right text-[11px] tabular-nums text-muted-foreground">
-                          {row.count} · {pct}%
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
+      {/* INVENTORY */}
+      {activeTab === "inventory" && (
+        <div className="space-y-3.5">
+          <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
+            <MetricCard
+              compact
+              label="Est. Market Value"
+              value={formatKpiMoney(inventorySummary.marketValue, currency)}
+              subtext={
+                inventorySummary.missingMarketUnits > 0
+                  ? `Available units · ${inventorySummary.missingMarketUnits.toLocaleString()} unpriced`
+                  : "Available units × estimated value"
+              }
+              icon={<CircleDollarSign className="h-3.5 w-3.5" />}
+              tone="accent"
+            />
+            <MetricCard
+              compact
+              label="Cost Basis"
+              value={formatKpiMoney(inventorySummary.costBasis, currency)}
+              subtext={
+                inventorySummary.missingCostUnits > 0
+                  ? `${inventorySummary.missingCostUnits.toLocaleString()} unit${inventorySummary.missingCostUnits === 1 ? "" : "s"} missing cost`
+                  : "Acquisition cost of on-hand stock"
+              }
+              icon={<CircleDollarSign className="h-3.5 w-3.5" />}
+            />
+            <MetricCard
+              compact
+              label="Units in Stock"
+              value={totalUnits.toLocaleString()}
+              subtext={`${inventorySummary.uniqueItems} unique item${inventorySummary.uniqueItems === 1 ? "" : "s"}`}
+              icon={<Boxes className="h-3.5 w-3.5" />}
+            />
+            <MetricCard
+              compact
+              label="Chart Basis"
+              value={valuationMode === "market" ? "Market" : "Cost"}
+              subtext="Change in More filters"
+              icon={<TrendingUp className="h-3.5 w-3.5" />}
+            />
+          </div>
+          {!hasInventory ? (
+            <Card className="shadow-xs">
+              <CardContent className="pt-4">
+                <InventoryEmpty hasFilters={filtersActive} onReset={resetFilters} />
+              </CardContent>
+            </Card>
+          ) : (
+            <>
+              <div className="grid gap-3.5 md:grid-cols-2">
+                <InteractiveChartCard
+                  storageKey="inventory-by-rarity"
+                  defaultConfig={{
+                    title: "Inventory by Rarity",
+                    chartType: "column",
+                    metric: "value",
+                    sort: "desc",
+                    maxItems: 8,
+                    palette: "ocean",
+                  }}
+                  description={`Stock distribution by rarity valued at ${valuationMode === "market" ? "estimated market value" : "cost basis"}.`}
+                  currency={currency}
+                  data={report.inventoryByRarity.map((b) => ({
+                    key: b.key,
+                    label: b.key,
+                    value: b.value,
+                    units: b.units,
+                  }))}
+                  filterHint="Click a column or switch metric/chart style in the toolbar."
+                  emptyState={<InventoryEmpty hasFilters={filtersActive} onReset={resetFilters} />}
+                />
+                <InteractiveChartCard
+                  storageKey="inventory-by-value-tier"
+                  defaultConfig={{
+                    title: "Inventory by Value Tier",
+                    chartType: "bar",
+                    metric: "value",
+                    sort: "desc",
+                    maxItems: 8,
+                    palette: "emerald",
+                  }}
+                  description="Price brackets; unpriced or uncosted cards are tracked separately."
+                  currency={currency}
+                  data={report.inventoryByValueTier.map((b) => ({
+                    key: b.key,
+                    label: b.key,
+                    value: b.value,
+                    units: b.units,
+                  }))}
+                  filterHint="Toggle Value vs Units or change chart style in the toolbar."
+                  emptyState={<InventoryEmpty hasFilters={filtersActive} onReset={resetFilters} />}
+                />
+                <InteractiveChartCard
+                  storageKey="inventory-aging"
+                  defaultConfig={{
+                    title: "Inventory Aging",
+                    chartType: "column",
+                    metric: "units",
+                    sort: "desc",
+                    maxItems: 8,
+                    palette: "sunset",
+                  }}
+                  description="Available units grouped by days since the item was added to inventory."
+                  currency={currency}
+                  data={report.inventoryAging.map((b) => ({
+                    key: b.key,
+                    label: b.key,
+                    value: b.value,
+                    units: b.units,
+                  }))}
+                  filterHint="Aging is based on each inventory record's created date; unknown dates are shown separately."
+                  emptyState={<InventoryEmpty hasFilters={filtersActive} onReset={resetFilters} />}
+                />
+                <Card className="shadow-xs">
+                  <CardHeader className="pb-2">
+                    <CardTitle className="text-sm font-semibold">Aging Summary</CardTitle>
+                    <CardDescription className="text-xs">
+                      Exact units, share, and value by age bucket.
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent className="pt-1">
+                    <div className="overflow-x-auto">
+                      <table className="w-full min-w-[300px] text-xs">
+                        <thead className="border-y bg-muted/40 text-muted-foreground">
+                          <tr>
+                            <th className="px-2.5 py-1.5 text-left font-medium">Age</th>
+                            <th className="px-2.5 py-1.5 text-right font-medium">Available Units</th>
+                            <th className="px-2.5 py-1.5 text-right font-medium">Value</th>
+                            <th className="px-2.5 py-1.5 text-right font-medium">Share</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y">
+                          {report.inventoryAging.map((row) => {
+                            const totalAgingUnits = report.inventoryAging.reduce(
+                              (sum, b) => sum + b.units,
+                              0
+                            );
+                            const share =
+                              totalAgingUnits > 0
+                                ? Math.round((row.units / totalAgingUnits) * 100)
+                                : 0;
+                            return (
+                              <tr key={row.key} className="hover:bg-muted/30">
+                                <td className="px-2.5 py-2 font-medium">{row.key}</td>
+                                <td className="px-2.5 py-2 text-right tabular-nums">
+                                  {row.units.toLocaleString()}
+                                </td>
+                                <td className="px-2.5 py-2 text-right tabular-nums">
+                                  {formatChartMoney(row.value, currency)}
+                                </td>
+                                <td className="px-2.5 py-2 text-right tabular-nums text-muted-foreground">
+                                  {share}%
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </CardContent>
+                </Card>
               </div>
-            ) : (
-              <EmptyState
-                compact
-                icon={<ScanLine className="h-4 w-4" />}
-                title="No scans in this range"
-                description="Recognition outcomes appear once cards are scanned and processed."
-                action={
-                  <Button size="xs" nativeButton={false} render={<Link href="/scanning" />}>
-                    Start Scanning
-                  </Button>
-                }
-              />
-            )}
-          </CardContent>
-        </Card>
+            </>
+          )}
+        </div>
+      )}
 
-        <Card className="shadow-xs lg:col-span-7">
-          <CardHeader className="flex flex-row items-center justify-between gap-2 pb-2">
-            <div>
-              <CardTitle className="text-sm font-semibold flex items-center gap-1.5">
-                <Store className="h-3.5 w-3.5 text-primary" />
-                Marketplace Performance
-              </CardTitle>
-              <CardDescription className="text-xs">
-                Completed orders only; canceled orders are excluded.
-              </CardDescription>
-            </div>
-            <Button
-              size="xs"
-              variant="outline"
-              nativeButton={false}
-              render={<Link href="/marketplaces" />}
-            >
-              Channels
-            </Button>
-          </CardHeader>
-          <CardContent className="pt-1">
-            {report.salesByMarketplace.length > 0 ? (
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-[380px] text-xs">
-                  <thead className="border-y bg-muted/40 text-muted-foreground">
-                    <tr>
-                      <th className="px-2.5 py-1.5 text-left font-medium">Marketplace</th>
-                      <th className="px-2.5 py-1.5 text-right font-medium">Orders</th>
-                      <th className="px-2.5 py-1.5 text-right font-medium">Revenue</th>
-                      <th className="px-2.5 py-1.5 text-right font-medium">AOV</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y">
-                    {report.salesByMarketplace.map((row) => (
-                      <tr key={row.marketplace} className="hover:bg-muted/30">
-                        <td className="px-2.5 py-2 font-medium">
-                          <span className="inline-flex items-center gap-1.5">
-                            <Package className="h-3 w-3 text-muted-foreground" />
-                            {row.marketplace}
-                          </span>
-                        </td>
-                        <td className="px-2.5 py-2 text-right tabular-nums">{row.orderCount}</td>
-                        <td className="px-2.5 py-2 text-right font-medium tabular-nums">
-                          {formatChartMoney(row.revenue, currency)}
-                        </td>
-                        <td className="px-2.5 py-2 text-right tabular-nums text-muted-foreground">
-                          {formatChartMoney(row.averageOrderValue, currency)}
-                        </td>
+      {/* MARKETPLACES */}
+      {activeTab === "marketplaces" && (
+        <div className="space-y-3.5">
+          <Card className="shadow-xs">
+            <CardHeader className="flex flex-row items-center justify-between gap-2 pb-2">
+              <div>
+                <CardTitle className="text-sm font-semibold">Connected Accounts</CardTitle>
+                <CardDescription className="text-xs">
+                  Connection status, active listings, and last successful sync from database records.
+                </CardDescription>
+              </div>
+              <Button size="xs" variant="outline" nativeButton={false} render={<Link href="/marketplaces" />}>
+                Manage
+              </Button>
+            </CardHeader>
+            <CardContent className="pt-1">
+              {marketplaces.length > 0 ? (
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[520px] text-xs">
+                    <thead className="border-y bg-muted/40 text-muted-foreground">
+                      <tr>
+                        <th className="px-2.5 py-1.5 text-left font-medium">Marketplace</th>
+                        <th className="px-2.5 py-1.5 text-left font-medium">Account</th>
+                        <th className="px-2.5 py-1.5 text-left font-medium">Status</th>
+                        <th className="px-2.5 py-1.5 text-right font-medium">Active Listings</th>
+                        <th className="px-2.5 py-1.5 text-right font-medium">Last Sync</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            ) : (
-              <EmptyState
-                compact
-                icon={<ShoppingCart className="h-4 w-4" />}
-                title="No marketplace sales in this view"
-                description={
-                  hasSales
-                    ? "No orders match the selected marketplace, currency, and date range."
-                    : "Connect a marketplace channel or record orders to measure performance."
-                }
-                action={
-                  filtersActive ? (
-                    <Button size="xs" variant="outline" onClick={resetFilters}>
-                      Reset filters
+                    </thead>
+                    <tbody className="divide-y">
+                      {marketplaces.map((conn) => (
+                        <tr key={conn.id} className="hover:bg-muted/30">
+                          <td className="px-2.5 py-2 font-medium">{conn.provider.toUpperCase()}</td>
+                          <td className="max-w-[220px] truncate px-2.5 py-2 text-muted-foreground">
+                            {conn.accountLabel}
+                          </td>
+                          <td className="px-2.5 py-2">
+                            <StatusBadge status={conn.status} />
+                          </td>
+                          <td className="px-2.5 py-2 text-right tabular-nums">
+                            {conn.activeListings.toLocaleString()}
+                          </td>
+                          <td className="px-2.5 py-2 text-right text-muted-foreground">
+                            {formatSyncTime(conn.lastSyncedAt)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <EmptyState
+                  compact
+                  icon={<Store className="h-4 w-4" />}
+                  title="No marketplaces connected"
+                  description="Connect eBay, Shopify, or another supported channel to sync listings and orders."
+                  action={
+                    <Button size="xs" nativeButton={false} render={<Link href="/marketplaces" />}>
+                      Connect Marketplace
                     </Button>
-                  ) : (
-                    <Button size="xs" variant="outline" nativeButton={false} render={<Link href="/marketplaces" />}>
-                      View Channels
-                    </Button>
-                  )
-                }
-              />
-            )}
-          </CardContent>
-        </Card>
-      </div>
+                  }
+                />
+              )}
+            </CardContent>
+          </Card>
+          {salesTable}
+        </div>
+      )}
 
-      {!hasInventory && !hasSales && report.scanningSummary.totalScanned === 0 && (
-        <p className="text-center text-[11px] text-muted-foreground">
-          No activity yet for the selected filters. Data comes directly from your workspace records.
-        </p>
+      {/* SCANNING */}
+      {activeTab === "scanning" && (
+        <div className="grid gap-3.5 lg:grid-cols-12">
+          <div className="lg:col-span-7">{scanningCard}</div>
+          <Card className="shadow-xs lg:col-span-5">
+            <CardHeader className="pb-2">
+              <CardTitle className="text-sm font-semibold">Scanning Accuracy</CardTitle>
+              <CardDescription className="text-xs">
+                Measured only from real scan records in the selected date range.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-2.5 pt-1">
+              <div className="grid grid-cols-2 gap-2">
+                <div className="rounded-md border p-2.5">
+                  <p className="text-[10px] text-muted-foreground">Match Rate</p>
+                  <p className="text-lg font-semibold tabular-nums">
+                    {report.scanningSummary.measuredMatchRatePercent !== null
+                      ? `${report.scanningSummary.measuredMatchRatePercent}%`
+                      : "—"}
+                  </p>
+                </div>
+                <div className="rounded-md border p-2.5">
+                  <p className="text-[10px] text-muted-foreground">Unreviewed Scans</p>
+                  <p className="text-lg font-semibold tabular-nums">
+                    {report.scanningSummary.needsReview.toLocaleString()}
+                  </p>
+                </div>
+              </div>
+              <p className="text-[11px] text-muted-foreground">
+                {report.scanningSummary.totalScanned > 0
+                  ? `${report.scanningSummary.matchedOrInventoried} of ${report.scanningSummary.totalScanned} scans were matched or added to inventory. Review outstanding items to improve accuracy.`
+                  : "No scan outcomes exist for this range, so accuracy is shown as unavailable instead of zero."}
+              </p>
+            </CardContent>
+          </Card>
+        </div>
       )}
     </div>
-  );
-}
-
-function BadgeMini({ children }: { children: React.ReactNode }) {
-  return (
-    <span className="shrink-0 rounded-full border bg-muted/40 px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
-      {children}
-    </span>
   );
 }
 

@@ -72,11 +72,37 @@ export async function POST(request: Request) {
     limit: 50,
   });
 
+  // Inventory sync updates price/quantity on existing listings. It does not
+  // retry failed publishing or validate marketplace policy configuration, so
+  // report unresolved listing errors separately from sync results.
+  const { data: errorRows } = await supabase
+    .from("marketplace_listings")
+    .select("inventory_item_id")
+    .eq("business_id", businessId)
+    .neq("status", "ended")
+    .not("last_error", "is", null);
+  const unresolvedItemIds = new Set(
+    (errorRows ?? [])
+      .map((row) => row.inventory_item_id)
+      .filter((id): id is string => typeof id === "string" && id.length > 0)
+  );
+
   return NextResponse.json({
     ok: true,
     action,
     requeued,
     reconciliation,
     queue,
+    operations: {
+      inventorySync: {
+        requeued,
+        completed: queue.completed,
+        failed: queue.failed,
+      },
+      listingErrors: {
+        unresolvedListingCount: errorRows?.length ?? 0,
+        unresolvedInventoryItemCount: unresolvedItemIds.size,
+      },
+    },
   });
 }

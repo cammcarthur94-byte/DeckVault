@@ -216,5 +216,32 @@ describe("listings marketplace account deduplication & status consistency", () =
     expect(storeA?.listingCount).toBe(2);
     expect(storeB?.listingCount).toBe(1);
     expect(groups[0].accountGroups).toHaveLength(2);
+    expect(storeA?.hasDuplicateListings).toBe(false);
+    expect(groups[0].status).toBe("active");
+  });
+
+  it("flags two active listings on the same account as duplicates needing resolution", () => {
+    const groups = buildInventoryGroups({
+      inventoryItems: [makeItem("item-1")],
+      listings: [
+        makeListing("dup-1", "item-1", "shop-a", "shopify", {
+          status: "active",
+          external_product_id: "gid://shopify/Product/100",
+        }),
+        makeListing("dup-2", "item-1", "shop-a", "shopify", {
+          status: "active",
+          external_product_id: "gid://shopify/Product/101",
+        }),
+      ],
+      connections: [
+        { id: "shop-a", provider: "shopify", shop_domain: "store-a.myshopify.com" },
+      ],
+    });
+
+    expect(groups[0].hasDuplicateListings).toBe(true);
+    expect(groups[0].accountGroups[0].hasDuplicateListings).toBe(true);
+    expect(groups[0].accountGroups[0].status).toBe("needs_attention");
+    expect(groups[0].status).toBe("needs_attention");
+    expect(countInventoryGroupsByTab(groups).needs_attention).toBe(1);
   });
 });
