@@ -1,6 +1,9 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { createSupabaseAdminClient } from "@/lib/supabase/admin";
+import { queueInventorySyncForItem } from "@/lib/inventory/stock";
+import { processInventorySyncQueue } from "@/lib/inventory/sync-worker";
 import { getTenantContext } from "@/lib/tenant/context";
 import {
   canManageBusinessSettings,
@@ -111,6 +114,19 @@ export async function PATCH(
   }
 
   if (
+    (existing as { archived_at?: string | null }).archived_at ||
+    (existing as { merged_into_item_id?: string | null }).merged_into_item_id
+  ) {
+    return NextResponse.json(
+      {
+        error:
+          "This inventory record was combined into another record and is archived. Edit the combined record instead.",
+      },
+      { status: 409 }
+    );
+  }
+
+  if (
     parsed.data.quantity !== undefined &&
     parsed.data.quantity < existing.reserved_quantity
   ) {
@@ -153,6 +169,32 @@ export async function PATCH(
       notes: notes || "Manual quantity adjustment",
       performed_by: tenant.user.id,
     });
+
+    const previousAvailable = Math.max(
+      0,
+      Number(existing.quantity ?? 0) - Number(existing.reserved_quantity ?? 0)
+    );
+    const nextAvailable = Math.max(
+      0,
+      Number(updated.quantity ?? 0) - Number(updated.reserved_quantity ?? 0)
+    );
+    if (nextAvailable !== previousAvailable) {
+      const syncSupabase = createSupabaseAdminClient() ?? supabase;
+      const mode = nextAvailable > previousAvailable ? "restock" : "sale";
+      await queueInventorySyncForItem(syncSupabase, {
+        businessId: tenant.activeBusiness.id,
+        inventoryItemId: itemId,
+        mode,
+        reason:
+          mode === "restock"
+            ? "manual_restock"
+            : "manual_quantity_decrease",
+      });
+      await processInventorySyncQueue(syncSupabase, {
+        businessId: tenant.activeBusiness.id,
+        limit: 10,
+      });
+    }
   }
 
   // Record location move
@@ -198,13 +240,40 @@ export async function DELETE(
 
   const { data: existing } = await supabase
     .from("inventory_items")
-    .select("reserved_quantity")
+    .select("*")
     .eq("id", itemId)
     .eq("business_id", tenant.activeBusiness.id)
     .maybeSingle();
 
   if (!existing) {
     return NextResponse.json({ error: "Inventory item not found." }, { status: 404 });
+  }
+  if (
+    (existing as { archived_at?: string | null }).archived_at ||
+    (existing as { merged_into_item_id?: string | null }).merged_into_item_id
+  ) {
+    return NextResponse.json(
+      {
+        error:
+          "Archived or combined inventory records cannot be deleted because they preserve merge and inventory history.",
+      },
+      { status: 409 }
+    );
+  }
+  const { data: mergeHistory, error: mergeHistoryError } = await supabase
+    .from("inventory_merges")
+    .select("id")
+    .eq("business_id", tenant.activeBusiness.id)
+    .eq("canonical_inventory_item_id", itemId)
+    .limit(1);
+  if (!mergeHistoryError && mergeHistory && mergeHistory.length > 0) {
+    return NextResponse.json(
+      {
+        error:
+          "This inventory record is the combined record for a past card combine. It cannot be deleted because the merge history must be kept.",
+      },
+      { status: 409 }
+    );
   }
   if (existing.reserved_quantity > 0) {
     return NextResponse.json(

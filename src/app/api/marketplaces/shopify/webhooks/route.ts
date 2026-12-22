@@ -5,7 +5,11 @@ import {
   normalizeShopifyDomain,
   verifyShopifyWebhookHmac,
 } from "@/lib/marketplaces/shopify";
-import { syncShopifyOrdersToDb } from "@/lib/marketplaces/shopify-workflows";
+import {
+  processShopifyOrderPayload,
+  syncShopifyOrdersToDb,
+} from "@/lib/marketplaces/shopify-workflows";
+import { processInventorySyncQueue } from "@/lib/inventory/sync-worker";
 
 function getServiceSupabase() {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -15,9 +19,19 @@ function getServiceSupabase() {
   return createClient(url, key, { auth: { persistSession: false } });
 }
 
+const ORDER_TOPICS = new Set([
+  "orders/create",
+  "orders/paid",
+  "orders/updated",
+  "orders/cancelled",
+  "orders/canceled",
+]);
+
 /**
- * Official Shopify Webhook receiver (`orders/create`, `orders/cancelled`, `app/uninstalled`).
- * Verifies X-Shopify-Hmac-Sha256 before processing any payload.
+ * Official Shopify Webhook receiver (`orders/*`, `refunds/create`, `app/uninstalled`).
+ * Verifies X-Shopify-Hmac-Sha256 before processing any payload, processes the
+ * order event idempotently through the central inventory engine, then processes
+ * the inventory sync queue to update other marketplaces immediately.
  */
 export async function POST(request: Request) {
   const cfg = getShopifyConfig();
@@ -48,6 +62,13 @@ export async function POST(request: Request) {
     return NextResponse.json({ ok: true, ignored: "Service key unavailable" });
   }
 
+  let payload: unknown = null;
+  try {
+    payload = rawBody ? JSON.parse(rawBody) : null;
+  } catch {
+    payload = null;
+  }
+
   const { data: connections } = await supabase
     .from("marketplace_connections")
     .select("id, business_id")
@@ -58,6 +79,8 @@ export async function POST(request: Request) {
   if (!connections || connections.length === 0) {
     return NextResponse.json({ ok: true, matchedConnections: 0 });
   }
+
+  const results: Array<Record<string, unknown>> = [];
 
   for (const conn of connections) {
     if (topic === "app/uninstalled") {
@@ -72,13 +95,56 @@ export async function POST(request: Request) {
         .from("marketplace_credentials")
         .delete()
         .eq("connection_id", conn.id);
-    } else if (
-      topic === "orders/create" ||
-      topic === "orders/paid" ||
-      topic === "orders/cancelled" ||
-      topic === "orders/updated"
-    ) {
-      await syncShopifyOrdersToDb(supabase, conn.business_id, conn.id);
+      results.push({ connectionId: conn.id, uninstalled: true });
+      continue;
+    }
+
+    if (ORDER_TOPICS.has(topic)) {
+      // Prefer the signed payload directly; fall back to order polling when the
+      // payload is not a complete order object.
+      const direct =
+        payload && typeof payload === "object"
+          ? await processShopifyOrderPayload(supabase, {
+              businessId: conn.business_id,
+              connectionId: conn.id,
+              rawOrder: payload,
+            })
+          : null;
+      const orderResult =
+        direct && direct.ok
+          ? direct
+          : await syncShopifyOrdersToDb(supabase, conn.business_id, conn.id);
+      const queue = await processInventorySyncQueue(supabase, {
+        businessId: conn.business_id,
+        limit: 25,
+      });
+      results.push({
+        connectionId: conn.id,
+        topic,
+        orderResult,
+        queue,
+      });
+      continue;
+    }
+
+    if (topic === "refunds/create" || topic === "orders/refunded") {
+      // Refund webhooks do not include the full order. Poll recent orders to
+      // apply the refund with its actual restock effect.
+      const orderResult = await syncShopifyOrdersToDb(
+        supabase,
+        conn.business_id,
+        conn.id
+      );
+      const queue = await processInventorySyncQueue(supabase, {
+        businessId: conn.business_id,
+        limit: 25,
+      });
+      results.push({
+        connectionId: conn.id,
+        topic,
+        orderResult,
+        queue,
+      });
     }
   }
 
@@ -87,5 +153,6 @@ export async function POST(request: Request) {
     topic,
     shopDomain,
     matchedConnections: connections.length,
+    results,
   });
 }

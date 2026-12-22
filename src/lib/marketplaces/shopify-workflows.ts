@@ -1,4 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { normalizeShopifyOrder } from "@/lib/inventory/order-events";
+import { processMarketplaceOrder } from "@/lib/inventory/order-processing";
 import { decryptMarketplaceToken } from "@/lib/marketplaces/crypto";
 import { saveEncryptedCredentials } from "@/lib/marketplaces/credentials";
 import {
@@ -907,27 +909,164 @@ export async function syncShopifyInventoryLevels(
   return { ok: failed === 0, synced, failed, errors };
 }
 
-function mapShopifyOrderStatuses(
-  financial: string | null,
-  fulfillment: string | null,
-  cancelledAt: string | null
-): { orderStatus: string; fulfillmentStatus: string } {
-  if (cancelledAt || financial === "REFUNDED" || financial === "VOIDED") {
-    return { orderStatus: "canceled", fulfillmentStatus: "unfulfilled" };
+/**
+ * Pushes the authoritative available quantity for one Shopify listing and only
+ * reports success after Shopify confirms the inventory change.
+ */
+export async function syncShopifyListingQuantity(
+  supabase: SupabaseClient,
+  params: {
+    businessId: string;
+    connectionId: string;
+    listingId: string;
+    availableQuantity: number;
+    fetchImpl?: FetchLike;
   }
-  const f = (fulfillment || "UNFULFILLED").toUpperCase();
-  if (f === "FULFILLED") {
-    return { orderStatus: "shipped", fulfillmentStatus: "shipped" };
+): Promise<{ ok: boolean; error?: string }> {
+  const ctx = await getValidShopifyConnection(
+    supabase,
+    params.businessId,
+    params.connectionId
+  );
+  if (!ctx.ok || !ctx.shopDomain || !ctx.accessToken || !ctx.connection) {
+    return {
+      ok: false,
+      error: ctx.error || "Shopify connection is not authorized.",
+    };
   }
-  if (f === "PARTIALLY_FULFILLED" || f === "IN_PROGRESS") {
-    return { orderStatus: "awaiting_fulfillment", fulfillmentStatus: "in_progress" };
+
+  const settings =
+    (ctx.connection.settings as Record<string, unknown> | null) ?? {};
+  const defaultLocationId =
+    typeof settings.defaultLocationId === "string"
+      ? settings.defaultLocationId
+      : null;
+
+  const { data: listing, error: listErr } = await supabase
+    .from("marketplace_listings")
+    .select("id, metadata")
+    .eq("id", params.listingId)
+    .eq("business_id", params.businessId)
+    .maybeSingle();
+  if (listErr || !listing) {
+    return { ok: false, error: listErr?.message || "Listing not found." };
   }
-  return { orderStatus: "awaiting_fulfillment", fulfillmentStatus: "unfulfilled" };
+
+  const meta = ((listing as { metadata?: Record<string, unknown> | null }).metadata ?? {}) as Record<string, unknown>;
+  const invItemId =
+    typeof meta.shopifyInventoryItemId === "string"
+      ? meta.shopifyInventoryItemId
+      : null;
+  const locId =
+    defaultLocationId ||
+    (typeof meta.shopifyLocationId === "string" ? meta.shopifyLocationId : null);
+  if (!invItemId) {
+    return {
+      ok: false,
+      error: "Shopify listing is missing its inventory item mapping. Republish it in Shopify.",
+    };
+  }
+  if (!locId) {
+    return {
+      ok: false,
+      error: "Shopify location is not configured. Select a default location in Shopify settings.",
+    };
+  }
+
+  const safeQty = Math.max(0, Math.floor(params.availableQuantity));
+  const res = await setShopifyInventoryQuantity(
+    ctx.shopDomain,
+    ctx.accessToken,
+    invItemId,
+    locId,
+    safeQty,
+    params.fetchImpl
+  );
+  if (!res.ok) {
+    return {
+      ok: false,
+      error: res.error?.message || "Shopify did not confirm the inventory update.",
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const { error: patchErr } = await supabase
+    .from("marketplace_listings")
+    .update({
+      quantity: safeQty,
+      last_synced_at: nowIso,
+      last_error: null,
+      metadata: {
+        ...meta,
+        shopifyLocationId: locId,
+        soldOutAt: safeQty === 0 ? nowIso : null,
+      },
+    })
+    .eq("id", params.listingId)
+    .eq("business_id", params.businessId);
+  if (patchErr) {
+    return {
+      ok: false,
+      error: `Shopify confirmed the update but the listing record could not be saved: ${patchErr.message}`,
+    };
+  }
+  return { ok: true };
 }
 
 /**
- * Imports Shopify orders into DeckLedger with strict deduplication by external_order_id.
- * Automatically deducts stock once per new order and restores stock once on cancellation.
+ * Processes one Shopify order payload (webhook REST payload or GraphQL node).
+ */
+export async function processShopifyOrderPayload(
+  supabase: SupabaseClient,
+  params: {
+    businessId: string;
+    connectionId: string;
+    rawOrder: unknown;
+  }
+): Promise<{
+  ok: boolean;
+  imported: number;
+  updated: number;
+  stockDeducted: number;
+  stockRestored: number;
+  oversoldQuantity: number;
+  syncQueued: number;
+  error?: string;
+}> {
+  const order = normalizeShopifyOrder(params.rawOrder);
+  if (!order.externalOrderId) {
+    return {
+      ok: false,
+      imported: 0,
+      updated: 0,
+      stockDeducted: 0,
+      stockRestored: 0,
+      oversoldQuantity: 0,
+      syncQueued: 0,
+      error: "Shopify order payload is missing an order identifier.",
+    };
+  }
+  const result = await processMarketplaceOrder(supabase, {
+    businessId: params.businessId,
+    connectionId: params.connectionId,
+    order,
+  });
+  return {
+    ok: result.ok,
+    imported: result.created ? 1 : 0,
+    updated: result.updated ? 1 : 0,
+    stockDeducted: result.stockDeducted,
+    stockRestored: result.stockRestored,
+    oversoldQuantity: result.oversoldQuantity,
+    syncQueued: result.syncQueued,
+    error: result.error,
+  };
+}
+
+/**
+ * Polls Shopify orders and processes each through the central inventory engine.
+ * Deduplicates by order event + external order ID, and restores stock for
+ * cancellations/refunds according to their actual restock effect.
  */
 export async function syncShopifyOrdersToDb(
   supabase: SupabaseClient,
@@ -939,6 +1078,7 @@ export async function syncShopifyOrdersToDb(
   imported: number;
   updated: number;
   stockDeducted: number;
+  stockRestored: number;
   error?: string;
 }> {
   const ctx = await getValidShopifyConnection(supabase, businessId, connectionId);
@@ -948,6 +1088,7 @@ export async function syncShopifyOrdersToDb(
       imported: 0,
       updated: 0,
       stockDeducted: 0,
+      stockRestored: 0,
       error: ctx.error,
     };
   }
@@ -966,6 +1107,7 @@ export async function syncShopifyOrdersToDb(
       imported: 0,
       updated: 0,
       stockDeducted: 0,
+      stockRestored: 0,
       error: ordersRes.error?.message || "Failed to fetch Shopify orders.",
     };
   }
@@ -973,139 +1115,18 @@ export async function syncShopifyOrdersToDb(
   let imported = 0;
   let updated = 0;
   let stockDeducted = 0;
+  let stockRestored = 0;
 
   for (const order of ordersRes.data) {
-    const externalOrderId = order.name || order.id;
-    const { orderStatus, fulfillmentStatus } = mapShopifyOrderStatuses(
-      order.displayFinancialStatus,
-      order.displayFulfillmentStatus,
-      order.cancelledAt
-    );
-    const totalValue = Number(order.totalPriceSet?.shopMoney?.amount ?? 0);
-    const currency = order.totalPriceSet?.shopMoney?.currencyCode || "USD";
-
-    const { data: existing } = await supabase
-      .from("orders")
-      .select("id, order_status")
-      .eq("business_id", businessId)
-      .eq("marketplace", "shopify")
-      .eq("external_order_id", externalOrderId)
-      .maybeSingle();
-
-    if (existing) {
-      if (existing.order_status !== orderStatus) {
-        await supabase
-          .from("orders")
-          .update({
-            order_status: orderStatus,
-            fulfillment_status: fulfillmentStatus,
-          })
-          .eq("id", existing.id);
-
-        // Idempotent cancellation restock: restore once when transitioning into canceled
-        if (orderStatus === "canceled" && existing.order_status !== "canceled") {
-          const { data: items } = await supabase
-            .from("order_items")
-            .select("inventory_item_id, quantity")
-            .eq("order_id", existing.id);
-
-          for (const oi of items ?? []) {
-            if (!oi.inventory_item_id) continue;
-            const { data: inv } = await supabase
-              .from("inventory_items")
-              .select("id, quantity, location_id")
-              .eq("id", oi.inventory_item_id)
-              .eq("business_id", businessId)
-              .maybeSingle();
-            if (inv) {
-              await supabase
-                .from("inventory_items")
-                .update({ quantity: Number(inv.quantity) + Number(oi.quantity) })
-                .eq("id", inv.id);
-              await supabase.from("inventory_movements").insert({
-                business_id: businessId,
-                inventory_item_id: inv.id,
-                to_location_id: inv.location_id,
-                quantity_delta: Number(oi.quantity),
-                movement_type: "order_cancellation",
-                notes: `Restocked from canceled Shopify order ${externalOrderId}`,
-              });
-            }
-          }
-        }
-        updated += 1;
-      }
-      continue;
-    }
-
-    // Insert new deduplicated Shopify order
-    const { data: insertedOrder, error: insertErr } = await supabase
-      .from("orders")
-      .insert({
-        business_id: businessId,
-        marketplace: "shopify",
-        connection_id: connectionId,
-        external_order_id: externalOrderId,
-        order_status: orderStatus,
-        fulfillment_status: fulfillmentStatus,
-        total_value: Number(totalValue.toFixed(2)),
-        currency,
-        order_date: order.createdAt || new Date().toISOString(),
-        raw_payload: order,
-      })
-      .select("id")
-      .single();
-
-    if (insertErr || !insertedOrder) continue;
-    imported += 1;
-
-    // Link line items by SKU and deduct stock once for non-canceled orders
-    for (const li of order.lineItems?.nodes ?? []) {
-      let linkedInvId: string | null = null;
-      if (li.sku) {
-        const { data: inv } = await supabase
-          .from("inventory_items")
-          .select("id, quantity, location_id")
-          .eq("business_id", businessId)
-          .eq("sku", li.sku)
-          .maybeSingle();
-
-        if (inv) {
-          linkedInvId = inv.id;
-          if (orderStatus !== "canceled") {
-            const newQty = Math.max(0, Number(inv.quantity) - Number(li.quantity));
-            await supabase
-              .from("inventory_items")
-              .update({
-                quantity: newQty,
-                listing_status: newQty === 0 ? "sold_out" : undefined,
-              })
-              .eq("id", inv.id);
-
-            await supabase.from("inventory_movements").insert({
-              business_id: businessId,
-              inventory_item_id: inv.id,
-              from_location_id: inv.location_id,
-              quantity_delta: -Number(li.quantity),
-              movement_type: "marketplace_sale",
-              notes: `Sold via Shopify order ${externalOrderId}`,
-            });
-            stockDeducted += Number(li.quantity);
-          }
-        }
-      }
-
-      await supabase.from("order_items").insert({
-        business_id: businessId,
-        order_id: insertedOrder.id,
-        inventory_item_id: linkedInvId,
-        sku: li.sku || "UNLINKED",
-        card_name: li.title,
-        quantity: li.quantity,
-        unit_price: Number(li.originalUnitPriceSet?.shopMoney?.amount ?? 0),
-        currency: li.originalUnitPriceSet?.shopMoney?.currencyCode || currency,
-      });
-    }
+    const res = await processShopifyOrderPayload(supabase, {
+      businessId,
+      connectionId,
+      rawOrder: order,
+    });
+    imported += res.imported;
+    updated += res.updated;
+    stockDeducted += res.stockDeducted;
+    stockRestored += res.stockRestored;
   }
 
   await supabase
@@ -1114,5 +1135,5 @@ export async function syncShopifyOrdersToDb(
     .eq("id", connectionId)
     .eq("business_id", businessId);
 
-  return { ok: true, imported, updated, stockDeducted };
+  return { ok: true, imported, updated, stockDeducted, stockRestored };
 }

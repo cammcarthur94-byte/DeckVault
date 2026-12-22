@@ -27,38 +27,65 @@ async function ListingsContent() {
   }
 
   const supabase = await createSupabaseServerClient();
-  const [{ data: listings }, { data: connections }, { data: invItems }] =
-    supabase
-      ? await Promise.all([
-          supabase
-            .from("marketplace_listings")
-            .select(
-              "*, connection:marketplace_connections(id, provider, region, status, account_identifier, shop_domain, settings, policies), inventory_item:inventory_items(id, card_name, game_slug, set_name, card_number, condition, acquisition_cost, image_url, card_catalog:card_catalog(image_url))"
-            )
-            .eq("business_id", tenant.activeBusiness.id)
-            .order("created_at", { ascending: false })
-            .limit(200),
-          supabase
-            .from("marketplace_connections")
-            .select("id, provider, region, status, account_identifier, shop_domain, settings, policies")
-            .eq("business_id", tenant.activeBusiness.id),
-          supabase
-            .from("inventory_items")
-            .select(
-              "id, sku, card_name, game_slug, set_name, card_number, condition, quantity, reserved_quantity, listing_price, estimated_market_value, image_url, card_catalog:card_catalog(image_url)"
-            )
-            .eq("business_id", tenant.activeBusiness.id)
-            .gt("quantity", 0)
-            .order("created_at", { ascending: false })
-            .limit(100),
-        ])
-      : [{ data: [] }, { data: [] }, { data: [] }];
+  const businessId = tenant.activeBusiness.id;
+  const [listingsRes, connectionsRes, invRes, jobsRes, conflictsRes] = supabase
+    ? await Promise.all([
+        supabase
+          .from("marketplace_listings")
+          .select(
+            "*, connection:marketplace_connections(id, provider, region, status, account_identifier, shop_domain, settings, policies), inventory_item:inventory_items(*, card_catalog:card_catalog(image_url))"
+          )
+          .eq("business_id", businessId)
+          .order("created_at", { ascending: false })
+          .limit(500),
+        supabase
+          .from("marketplace_connections")
+          .select("id, provider, region, status, account_identifier, shop_domain, settings, policies")
+          .eq("business_id", businessId),
+        // Select * so the page works before migration 0005 adds sold_quantity.
+        supabase
+          .from("inventory_items")
+          .select("*, card_catalog:card_catalog(image_url)")
+          .eq("business_id", businessId)
+          .order("created_at", { ascending: false })
+          .limit(500),
+        supabase
+          .from("inventory_sync_queue")
+          .select("*")
+          .eq("business_id", businessId)
+          .in("status", ["pending", "processing", "failed"])
+          .order("updated_at", { ascending: false })
+          .limit(300),
+        supabase
+          .from("inventory_conflicts")
+          .select("*")
+          .eq("business_id", businessId)
+          .eq("status", "open")
+          .order("created_at", { ascending: false })
+          .limit(200),
+      ])
+    : [
+        { data: [] },
+        { data: [] },
+        { data: [] },
+        { data: [] },
+        { data: [] },
+      ];
+
+  // New sync tables may not exist until migration 0005 is applied.
+  const listings = listingsRes.error ? [] : listingsRes.data ?? [];
+  const connections = connectionsRes.error ? [] : connectionsRes.data ?? [];
+  const invItems = invRes.error ? [] : invRes.data ?? [];
+  const syncJobs = jobsRes.error ? [] : jobsRes.data ?? [];
+  const conflicts = conflictsRes.error ? [] : conflictsRes.data ?? [];
 
   return (
     <ListingsWorkspace
       initialListings={(listings as never) ?? []}
-      connections={connections ?? []}
-      inventoryItems={invItems ?? []}
+      connections={(connections as never) ?? []}
+      inventoryItems={(invItems as never) ?? []}
+      initialSyncJobs={(syncJobs as never) ?? []}
+      initialConflicts={(conflicts as never) ?? []}
       businessName={tenant.activeBusiness.name}
     />
   );

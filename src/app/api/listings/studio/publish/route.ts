@@ -28,6 +28,7 @@ const studioPublishItemSchema = z.object({
   title: z.string().trim().min(2).max(255),
   listingPrice: z.number().positive("Listing price must be greater than $0.00"),
   quantity: z.number().int().min(1).max(10000),
+  templateName: z.string().trim().max(160).optional(),
 });
 
 const studioPublishBatchSchema = z.object({
@@ -97,7 +98,9 @@ export async function POST(request: Request) {
         .in("id", connIds),
       supabase
         .from("marketplace_listings")
-        .select("id, connection_id, inventory_item_id, status, external_listing_id")
+        .select(
+          "id, connection_id, inventory_item_id, status, external_listing_id, metadata"
+        )
         .eq("business_id", businessId)
         .in("inventory_item_id", invIds)
         .in("connection_id", connIds),
@@ -242,6 +245,14 @@ export async function POST(request: Request) {
 
     // Upsert/create local marketplace_listings row idempotently
     let listingId: string | null = existing?.id ?? null;
+    const previousMeta =
+      existing && existing.metadata && typeof existing.metadata === "object"
+        ? (existing.metadata as Record<string, unknown>)
+        : {};
+    const nextMeta = entry.templateName
+      ? { ...previousMeta, listingTemplateName: entry.templateName }
+      : previousMeta;
+
     if (listingId) {
       await supabase
         .from("marketplace_listings")
@@ -251,6 +262,7 @@ export async function POST(request: Request) {
           quantity: entry.quantity,
           currency,
           last_error: null,
+          ...(entry.templateName ? { metadata: nextMeta } : {}),
         })
         .eq("id", listingId)
         .eq("business_id", businessId);
@@ -267,6 +279,7 @@ export async function POST(request: Request) {
           currency,
           quantity: entry.quantity,
           status: "draft",
+          metadata: nextMeta,
         })
         .select("id")
         .single();

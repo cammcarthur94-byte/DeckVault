@@ -82,13 +82,7 @@ export async function GET(request: Request) {
   let invQuery = supabase
     .from("inventory_items")
     .select(
-      `
-      id, sku, card_catalog_id, card_name, game_slug, set_name, card_number,
-      printing, language, rarity, finish, condition, quantity, reserved_quantity,
-      acquisition_cost, estimated_market_value, listing_price, currency,
-      listing_status, image_url,
-      card_catalog:card_catalog(image_url)
-    `
+      `*, card_catalog:card_catalog(image_url)`
     )
     .eq("business_id", tenant.activeBusiness.id)
     .order("created_at", { ascending: false })
@@ -132,7 +126,69 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: invErr.message }, { status: 500 });
   }
 
-  const normalizedItems = (invItems ?? []).map((row) => {
+  // Resolve the original scanned image for inventory items created from a scan
+  // session. Signing happens in one storage call for all rows on this page.
+  const scannedUrlByInventoryId = new Map<string, string>();
+  const inventoryIds = (invItems ?? []).map((row) => row.id);
+  if (inventoryIds.length > 0) {
+    const { data: movements } = await supabase
+      .from("inventory_movements")
+      .select("inventory_item_id, reference_id")
+      .eq("business_id", tenant.activeBusiness.id)
+      .eq("reference_type", "scan_item")
+      .in("inventory_item_id", inventoryIds);
+
+    const scanIds = Array.from(
+      new Set(
+        (movements ?? [])
+          .map((m) => m.reference_id)
+          .filter((id): id is string => Boolean(id))
+      )
+    );
+
+    if (scanIds.length > 0) {
+      const { data: scanRows } = await supabase
+        .from("scan_items")
+        .select("id, front_image_path")
+        .eq("business_id", tenant.activeBusiness.id)
+        .in("id", scanIds);
+
+      const pathByScanId = new Map<string, string>();
+      for (const row of scanRows ?? []) {
+        if (row.front_image_path) pathByScanId.set(row.id, row.front_image_path);
+      }
+      const paths = Array.from(new Set(pathByScanId.values()));
+      const urlByPath = new Map<string, string>();
+      if (paths.length > 0) {
+        const { data: signed } = await supabase.storage
+          .from("card-scans")
+          .createSignedUrls(paths, 3600);
+        for (const entry of signed ?? []) {
+          if (entry.path && entry.signedUrl) {
+            urlByPath.set(entry.path, entry.signedUrl);
+          }
+        }
+      }
+
+      for (const movement of movements ?? []) {
+        const path = movement.reference_id
+          ? pathByScanId.get(movement.reference_id)
+          : null;
+        const url = path ? urlByPath.get(path) : null;
+        if (movement.inventory_item_id && url) {
+          scannedUrlByInventoryId.set(movement.inventory_item_id, url);
+        }
+      }
+    }
+  }
+
+  const normalizedItems = (invItems ?? [])
+    .filter(
+      (row) =>
+        !(row as { archived_at?: string | null }).archived_at &&
+        !(row as { merged_into_item_id?: string | null }).merged_into_item_id
+    )
+    .map((row) => {
     const cat = Array.isArray(row.card_catalog)
       ? row.card_catalog[0]
       : row.card_catalog;
@@ -162,6 +218,7 @@ export async function GET(request: Request) {
       currency: row.currency || tenant.activeBusiness!.base_currency || "USD",
       listing_status: row.listing_status,
       image_url: row.image_url ?? null,
+      scanned_image_url: scannedUrlByInventoryId.get(row.id) ?? null,
       catalog_image_url:
         cat && typeof cat === "object" && "image_url" in cat
           ? (cat.image_url as string | null)

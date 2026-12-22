@@ -31,6 +31,7 @@ import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuSeparator,
@@ -356,31 +357,37 @@ export function DashboardShell({ tenant, children }: DashboardShellProps) {
                   </Avatar>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end" className="w-56">
-                  <DropdownMenuLabel className="font-normal">
-                    <div className="flex flex-col space-y-0.5">
-                      <p className="text-sm font-medium leading-none">
-                        {tenant.user.fullName || "Account"}
-                      </p>
-                      <p className="text-xs leading-none text-muted-foreground truncate">
-                        {tenant.user.email}
-                      </p>
-                    </div>
-                  </DropdownMenuLabel>
+                  <DropdownMenuGroup>
+                    <DropdownMenuLabel className="font-normal">
+                      <div className="flex flex-col space-y-0.5">
+                        <p className="text-sm font-medium leading-none">
+                          {tenant.user.fullName || "Account"}
+                        </p>
+                        <p className="text-xs leading-none text-muted-foreground truncate">
+                          {tenant.user.email}
+                        </p>
+                      </div>
+                    </DropdownMenuLabel>
+                    <DropdownMenuItem onClick={() => router.push("/settings")}>
+                      Workspace Settings
+                    </DropdownMenuItem>
+                  </DropdownMenuGroup>
                   <DropdownMenuSeparator />
-                  <DropdownMenuItem onClick={() => router.push("/settings")}>
-                    Workspace Settings
-                  </DropdownMenuItem>
-                  <DropdownMenuItem onClick={toggleTheme}>
-                    Switch to {resolvedTheme === "dark" ? "Light" : "Dark"} Mode
-                  </DropdownMenuItem>
+                  <DropdownMenuGroup>
+                    <DropdownMenuItem onClick={toggleTheme}>
+                      Switch to {resolvedTheme === "dark" ? "Light" : "Dark"} Mode
+                    </DropdownMenuItem>
+                  </DropdownMenuGroup>
                   <Separator className="my-1" />
-                  <DropdownMenuItem
-                    onClick={handleSignOut}
-                    className="text-destructive focus:text-destructive"
-                  >
-                    <LogOut className="mr-2 h-4 w-4" />
-                    Sign out
-                  </DropdownMenuItem>
+                  <DropdownMenuGroup>
+                    <DropdownMenuItem
+                      onClick={handleSignOut}
+                      className="text-destructive focus:text-destructive"
+                    >
+                      <LogOut className="mr-2 h-4 w-4" />
+                      Sign out
+                    </DropdownMenuItem>
+                  </DropdownMenuGroup>
                 </DropdownMenuContent>
               </DropdownMenu>
             ) : (

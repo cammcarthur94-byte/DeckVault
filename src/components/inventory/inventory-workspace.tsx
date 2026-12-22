@@ -1,15 +1,18 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   AlertTriangle,
   Bookmark,
   Boxes,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   CircleDollarSign,
+  Copy,
+  GitMerge,
   Download,
   History,
   Layers,
@@ -34,6 +37,8 @@ import {
 import { exportInventoryToCsv } from "@/lib/inventory/csv";
 import { formatConditionLabel } from "@/components/scanning/types";
 import { CsvImportDialog } from "@/components/inventory/csv-import-dialog";
+import { CombineCardsDialog } from "@/components/inventory/combine-cards-dialog";
+import { DuplicateManagementView } from "@/components/inventory/duplicate-management-view";
 import { PageHeader } from "@/components/shared/page-header";
 import { MetricCard } from "@/components/shared/metric-card";
 import { TableEmptyRow } from "@/components/shared/table-empty-row";
@@ -90,6 +95,33 @@ interface InventoryRow {
   currency: string;
   location_id: string | null;
   location: { id: string; name: string; code: string; path: string } | null;
+  location_allocations?: Array<{
+    location_id: string | null;
+    quantity: number;
+    location: { id: string; name: string; code: string; path: string } | null;
+  }>;
+  marketplace_listings?: Array<{
+    id: string;
+    connection_id: string;
+    title: string;
+    status: string | null;
+    quantity: number | null;
+    listing_price: number | null;
+    currency: string | null;
+    external_listing_id: string | null;
+    connection:
+      | {
+          provider?: string | null;
+          account_identifier?: string | null;
+          shop_domain?: string | null;
+        }
+      | Array<{
+          provider?: string | null;
+          account_identifier?: string | null;
+          shop_domain?: string | null;
+        }>
+      | null;
+  }>;
   image_url?: string | null;
   card_catalog?: { image_url: string | null } | null;
   listing_status: string;
@@ -111,6 +143,7 @@ interface InventoryWorkspaceProps {
   businessName: string;
   baseCurrency: string;
   preferences: UserPreferences;
+  initialDuplicatesOpen?: boolean;
 }
 
 interface InventorySummary {
@@ -178,6 +211,7 @@ export function InventoryWorkspace({
   businessName,
   baseCurrency,
   preferences,
+  initialDuplicatesOpen = false,
 }: InventoryWorkspaceProps) {
   const orderedGames = orderGamesByPreference(preferences.preferredGames);
   const gameItems = useMemo<Record<string, string>>(
@@ -215,6 +249,10 @@ export function InventoryWorkspace({
 
   // Selection & alerts
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
+  const [mergeItemIds, setMergeItemIds] = useState<string[]>([]);
+  const [duplicatesOpen, setDuplicatesOpen] = useState(initialDuplicatesOpen);
+  const [duplicatesRefresh, setDuplicatesRefresh] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [bulkBusy, setBulkBusy] = useState(false);
@@ -503,6 +541,43 @@ export function InventoryWorkspace({
     }
   }
 
+  function toggleExpandedRow(itemId: string) {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(itemId)) next.delete(itemId);
+      else next.add(itemId);
+      return next;
+    });
+  }
+
+  function handleCardsCombined(result: {
+    canonicalInventoryItemId: string;
+    combinedQuantity: number;
+    duplicateRequest?: boolean;
+    sync?: {
+      ok: boolean;
+      queued: number;
+      completed: number;
+      failed: number;
+      error?: string;
+    };
+  }) {
+    setMergeItemIds([]);
+    setSelectedIds(new Set());
+    setError(null);
+    setInfo("Cards combined successfully.");
+    setDuplicatesRefresh((value) => value + 1);
+    if (result.sync && !result.sync.ok) {
+      setError(
+        `Cards combined, but marketplace synchronization needs attention: ${
+          result.sync.error ||
+          "one or more marketplace quantity updates failed. Retry from marketplace Sync Activity."
+        }`
+      );
+    }
+    void fetchInventory();
+  }
+
   async function handleExportCsv(mode: "selected" | "all") {
     let targetRows = items;
     if (mode === "selected") {
@@ -789,6 +864,18 @@ export function InventoryWorkspace({
         </Alert>
       )}
 
+      {duplicatesOpen ? (
+        <DuplicateManagementView
+          locations={locations}
+          refreshToken={duplicatesRefresh}
+          onBack={() => setDuplicatesOpen(false)}
+          onReviewCombine={(ids) => setMergeItemIds(ids)}
+          onInventoryChanged={async () => {
+            await fetchInventory();
+          }}
+        />
+      ) : (
+      <>
       {!isEmptyInventory && summary && (
         <section aria-label="Inventory summary" className="grid grid-cols-2 gap-2.5 xl:grid-cols-4">
           <MetricCard
@@ -1065,6 +1152,16 @@ export function InventoryWorkspace({
                 Clear filters
               </Button>
             )}
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="ml-auto h-8"
+              onClick={() => setDuplicatesOpen(true)}
+            >
+              <Copy className="mr-1.5 h-3.5 w-3.5" />
+              Find Duplicates
+            </Button>
           </div>
 
           {/* Bulk Action Bar */}
@@ -1074,6 +1171,17 @@ export function InventoryWorkspace({
                 {selectedIds.size} item(s) selected
               </span>
               <div className="flex flex-wrap items-center gap-2">
+                {selectedIds.size >= 2 && (
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    onClick={() => setMergeItemIds(Array.from(selectedIds))}
+                    disabled={bulkBusy}
+                  >
+                    <GitMerge className="mr-1 h-3 w-3" />
+                    Combine Cards
+                  </Button>
+                )}
                 <Select
                   items={bulkMoveItems}
                   onValueChange={(v) => {
@@ -1167,22 +1275,56 @@ export function InventoryWorkspace({
                 ) : (
                   items.map((row) => {
                     const isQuickEditing = quickEditId === row.id;
+                    const isExpanded = expandedIds.has(row.id);
+                    const allocations =
+                      row.location_allocations && row.location_allocations.length > 0
+                        ? row.location_allocations
+                        : row.location && row.quantity > 0
+                          ? [
+                              {
+                                location_id: row.location_id,
+                                quantity: row.quantity,
+                                location: row.location,
+                              },
+                            ]
+                          : [];
+                    const listings = row.marketplace_listings ?? [];
                     return (
-                    <tr key={row.id} className="hover:bg-muted/30">
+                    <Fragment key={row.id}>
+                    <tr className="hover:bg-muted/30">
                       <td className="px-3 py-2.5">
-                        <input
-                          type="checkbox"
-                          checked={selectedIds.has(row.id)}
-                          onChange={() => {
-                            setSelectedIds((prev) => {
-                              const next = new Set(prev);
-                              if (next.has(row.id)) next.delete(row.id);
-                              else next.add(row.id);
-                              return next;
-                            });
-                          }}
-                          aria-label={`Select ${row.sku}`}
-                        />
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="checkbox"
+                            checked={selectedIds.has(row.id)}
+                            onChange={() => {
+                              setSelectedIds((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(row.id)) next.delete(row.id);
+                                else next.add(row.id);
+                                return next;
+                              });
+                            }}
+                            aria-label={`Select ${row.sku}`}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => toggleExpandedRow(row.id)}
+                            className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                            aria-label={
+                              isExpanded
+                                ? `Hide locations and marketplace details for ${row.sku}`
+                                : `Show locations and marketplace details for ${row.sku}`
+                            }
+                            aria-expanded={isExpanded}
+                          >
+                            {isExpanded ? (
+                              <ChevronDown className="h-3.5 w-3.5" />
+                            ) : (
+                              <ChevronRight className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        </div>
                       </td>
                       <td className="px-3 py-2.5 font-mono text-xs">
                         {row.sku}
@@ -1373,6 +1515,42 @@ export function InventoryWorkspace({
                               ))}
                             </SelectContent>
                           </Select>
+                        ) : allocations.length > 1 ? (
+                          <span
+                            className="inline-flex flex-col gap-0.5 font-mono text-[11px]"
+                            title={allocations
+                              .map(
+                                (alloc) =>
+                                  `${alloc.location?.code || "Unassigned"}: ${alloc.quantity}`
+                              )
+                              .join(" · ")}
+                          >
+                            {allocations.slice(0, 2).map((alloc, index) => (
+                              <span
+                                key={`${alloc.location_id ?? "none"}-${index}`}
+                                className="inline-flex items-center gap-1"
+                              >
+                                <MapPin className="h-3 w-3 text-muted-foreground" />
+                                {alloc.location?.code || "Unassigned"}{" "}
+                                <span className="text-muted-foreground">
+                                  ({alloc.quantity})
+                                </span>
+                              </span>
+                            ))}
+                            {allocations.length > 2 && (
+                              <span className="text-[10px] text-muted-foreground">
+                                +{allocations.length - 2} more
+                              </span>
+                            )}
+                          </span>
+                        ) : allocations.length === 1 ? (
+                          <span
+                            className="inline-flex items-center gap-1 font-mono text-[11px]"
+                            title={allocations[0].location?.path}
+                          >
+                            <MapPin className="h-3 w-3 text-muted-foreground" />
+                            {allocations[0].location?.code || "Unassigned"}
+                          </span>
                         ) : row.location ? (
                           <span
                             className="inline-flex items-center gap-1 font-mono text-[11px]"
@@ -1436,6 +1614,102 @@ export function InventoryWorkspace({
                         )}
                       </td>
                     </tr>
+                    {isExpanded && (
+                      <tr className="bg-muted/10">
+                        <td colSpan={10} className="px-4 py-3">
+                          <div className="grid gap-3 md:grid-cols-2">
+                            <div className="rounded-lg border bg-background p-3">
+                              <p className="flex items-center gap-1.5 text-xs font-semibold">
+                                <MapPin className="h-3.5 w-3.5 text-muted-foreground" />
+                                Location quantities
+                              </p>
+                              {allocations.length === 0 ? (
+                                <p className="mt-1.5 text-xs text-muted-foreground">
+                                  No stock allocated to a location.
+                                </p>
+                              ) : (
+                                <ul className="mt-2 space-y-1.5 text-xs">
+                                  {allocations.map((alloc, index) => (
+                                    <li
+                                      key={`${alloc.location_id ?? "none"}-${index}`}
+                                      className="flex items-center justify-between gap-3"
+                                    >
+                                      <span>
+                                        <span className="font-medium">
+                                          {alloc.location?.code || "Unassigned"}
+                                        </span>
+                                        {alloc.location?.path ? (
+                                          <span className="text-muted-foreground">
+                                            {" "}— {alloc.location.path}
+                                          </span>
+                                        ) : null}
+                                      </span>
+                                      <span className="font-medium tabular-nums">
+                                        {alloc.quantity} unit(s)
+                                      </span>
+                                    </li>
+                                  ))}
+                                </ul>
+                              )}
+                            </div>
+                            <div className="rounded-lg border bg-background p-3">
+                              <p className="flex items-center gap-1.5 text-xs font-semibold">
+                                <Layers className="h-3.5 w-3.5 text-muted-foreground" />
+                                Marketplace status
+                              </p>
+                              {listings.length === 0 ? (
+                                <p className="mt-1.5 text-xs text-muted-foreground">
+                                  Not listed on a connected marketplace.
+                                </p>
+                              ) : (
+                                <ul className="mt-2 space-y-1.5 text-xs">
+                                  {listings.map((listing) => {
+                                    const conn = Array.isArray(listing.connection)
+                                      ? listing.connection[0] ?? null
+                                      : listing.connection;
+                                    return (
+                                      <li
+                                        key={listing.id}
+                                        className="flex items-start justify-between gap-3"
+                                      >
+                                        <span>
+                                          <span className="font-medium capitalize">
+                                            {conn?.provider?.replace(/_/g, " ") ||
+                                              "Marketplace"}
+                                          </span>
+                                          {conn?.account_identifier ||
+                                          conn?.shop_domain ? (
+                                            <span className="text-muted-foreground">
+                                              {" "}
+                                              · {conn.account_identifier || conn.shop_domain}
+                                            </span>
+                                          ) : null}
+                                          <span className="block text-[11px] text-muted-foreground">
+                                            {listing.title}
+                                          </span>
+                                        </span>
+                                        <span className="shrink-0 text-right">
+                                          <span className="block capitalize">
+                                            {(listing.status || "unknown").replace(
+                                              /_/g,
+                                              " "
+                                            )}
+                                          </span>
+                                          <span className="text-[11px] text-muted-foreground">
+                                            Qty {Number(listing.quantity ?? 0)}
+                                          </span>
+                                        </span>
+                                      </li>
+                                    );
+                                  })}
+                                </ul>
+                              )}
+                            </div>
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                    </Fragment>
                     );
                   })
                 )}
@@ -1471,6 +1745,8 @@ export function InventoryWorkspace({
           </div>
         </CardContent>
       </Card>
+      )}
+      </>
       )}
 
       {/* Add Card Dialog */}
@@ -1930,6 +2206,18 @@ export function InventoryWorkspace({
         onImported={fetchInventory}
         initialLocationId={preferredLocationId}
       />
+
+      {mergeItemIds.length >= 2 && (
+        <CombineCardsDialog
+          key={mergeItemIds.join(",")}
+          open
+          itemIds={mergeItemIds}
+          locations={locations}
+          confirmLabel={duplicatesOpen ? "Combine Selected Cards" : undefined}
+          onClose={() => setMergeItemIds([])}
+          onMerged={handleCardsCombined}
+        />
+      )}
     </div>
   );
 }

@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { createSupabaseAdminClient } from "@/lib/supabase/admin";
+import { processInventorySyncQueue } from "@/lib/inventory/sync-worker";
 import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import { getValidEbayAccessToken } from "@/lib/marketplaces/credentials";
@@ -140,5 +142,11 @@ export async function POST(request: Request) {
     );
   }
 
-  return NextResponse.json(orderRes);
+  const syncSupabase = createSupabaseAdminClient() ?? supabase;
+  const inventorySync = await processInventorySyncQueue(syncSupabase, {
+    businessId: tenant.activeBusiness.id,
+    limit: 25,
+  });
+
+  return NextResponse.json({ ...orderRes, inventorySync });
 }

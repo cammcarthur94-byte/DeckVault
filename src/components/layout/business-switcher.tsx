@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuSeparator,
@@ -112,41 +113,45 @@ export function BusinessSwitcher({
           <ChevronsUpDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start" className="w-60">
-          <DropdownMenuLabel className="text-xs text-muted-foreground">
-            Business Workspaces
-          </DropdownMenuLabel>
-          {memberships.length === 0 ? (
-            <div className="px-2 py-1.5 text-xs text-muted-foreground">
-              No business workspaces yet.
-            </div>
-          ) : (
-            memberships.map((m) => (
-              <DropdownMenuItem
-                key={m.business_id}
-                onClick={() => handleSwitch(m.business_id)}
-                className="flex items-center justify-between gap-2"
-              >
-                <div className="min-w-0">
-                  <p className="truncate text-sm font-medium">
-                    {m.business.name}
-                  </p>
-                  <p className="text-[11px] capitalize text-muted-foreground">
-                    {m.role} · {m.business.base_currency}
-                  </p>
-                </div>
-                {switchingId === m.business_id ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : activeBusiness?.id === m.business_id ? (
-                  <Check className="h-3.5 w-3.5 text-primary" />
-                ) : null}
-              </DropdownMenuItem>
-            ))
-          )}
+          <DropdownMenuGroup>
+            <DropdownMenuLabel className="text-xs text-muted-foreground">
+              Business Workspaces
+            </DropdownMenuLabel>
+            {memberships.length === 0 ? (
+              <div className="px-2 py-1.5 text-xs text-muted-foreground">
+                No business workspaces yet.
+              </div>
+            ) : (
+              memberships.map((m) => (
+                <DropdownMenuItem
+                  key={m.business_id}
+                  onClick={() => handleSwitch(m.business_id)}
+                  className="flex items-center justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-medium">
+                      {m.business.name}
+                    </p>
+                    <p className="text-[11px] capitalize text-muted-foreground">
+                      {m.role} · {m.business.base_currency}
+                    </p>
+                  </div>
+                  {switchingId === m.business_id ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : activeBusiness?.id === m.business_id ? (
+                    <Check className="h-3.5 w-3.5 text-primary" />
+                  ) : null}
+                </DropdownMenuItem>
+              ))
+            )}
+          </DropdownMenuGroup>
           <DropdownMenuSeparator />
-          <DropdownMenuItem onClick={() => setDialogOpen(true)}>
-            <Plus className="mr-2 h-4 w-4" />
-            Create Business Workspace
-          </DropdownMenuItem>
+          <DropdownMenuGroup>
+            <DropdownMenuItem onClick={() => setDialogOpen(true)}>
+              <Plus className="mr-2 h-4 w-4" />
+              Create Business Workspace
+            </DropdownMenuItem>
+          </DropdownMenuGroup>
         </DropdownMenuContent>
       </DropdownMenu>
 

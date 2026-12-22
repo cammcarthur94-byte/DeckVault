@@ -53,6 +53,7 @@ export interface DashboardMetrics {
   salesRevenue: number | null;
   estimatedGrossProfit: number | null;
   cardsRequiringReview: number;
+  potentialDuplicateGroups: number;
   failedListings: number;
   connectedMarketplaces: number;
   totalScanSessions: number;

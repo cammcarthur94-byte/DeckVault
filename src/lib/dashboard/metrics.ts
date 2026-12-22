@@ -1,4 +1,6 @@
 import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { buildPotentialDuplicateGroups } from "@/lib/inventory/merge";
+import { loadMergeInventoryRecords } from "@/lib/inventory/merge-server";
 import type { DashboardMetrics } from "@/types/database";
 
 export async function getDashboardMetrics(
@@ -14,6 +16,7 @@ export async function getDashboardMetrics(
     salesRevenue: null,
     estimatedGrossProfit: null,
     cardsRequiringReview: 0,
+    potentialDuplicateGroups: 0,
     failedListings: 0,
     connectedMarketplaces: 0,
     totalScanSessions: 0,
@@ -114,6 +117,14 @@ export async function getDashboardMetrics(
       }
     }
 
+    let potentialDuplicateGroups = 0;
+    try {
+      const mergeRecords = await loadMergeInventoryRecords(supabase, businessId);
+      potentialDuplicateGroups = buildPotentialDuplicateGroups(mergeRecords).length;
+    } catch {
+      potentialDuplicateGroups = 0;
+    }
+
     return {
       metrics: {
         totalInventoryQuantity: totalQty,
@@ -125,6 +136,7 @@ export async function getDashboardMetrics(
         // Gross profit requires acquisition cost matching on sold order items (Phase 6/9)
         estimatedGrossProfit: null,
         cardsRequiringReview: reviewScansRes.count ?? 0,
+        potentialDuplicateGroups,
         failedListings: failedListingsRes.count ?? 0,
         connectedMarketplaces: marketplacesRes.count ?? 0,
         totalScanSessions: sessionsRes.count ?? 0,

@@ -67,26 +67,46 @@ export async function GET(request: Request) {
     query = query.eq("is_archived", false);
   }
 
-  const [{ data: locations, error }, { data: stockRows }] = await Promise.all([
-    query,
-    supabase
-      .from("inventory_items")
-      .select("location_id, quantity")
-      .eq("business_id", tenant.activeBusiness.id)
-      .not("location_id", "is", null),
-  ]);
+  const db = supabase;
+  const business = tenant.activeBusiness;
+  const { data: locations, error } = await query;
 
   if (error) {
     return NextResponse.json({ error: error.message }, { status: 500 });
   }
 
+  let stockRows: Array<Record<string, unknown>> = [];
+  const stockResult = await db
+    .from("inventory_items")
+    .select("location_id, quantity, archived_at, merged_into_item_id")
+    .eq("business_id", business.id)
+    .not("location_id", "is", null);
+  if (stockResult.data) {
+    stockRows = stockResult.data as Array<Record<string, unknown>>;
+  } else if (stockResult.error) {
+    // Tolerate databases where migration 0006 has not been applied yet.
+    const fallback = await db
+      .from("inventory_items")
+      .select("location_id, quantity")
+      .eq("business_id", business.id)
+      .not("location_id", "is", null);
+    stockRows = (fallback.data ?? []) as Array<Record<string, unknown>>;
+  }
+
   const statsMap = new Map<string, { itemCount: number; totalQty: number }>();
   for (const row of stockRows ?? []) {
     if (!row.location_id) continue;
-    const prev = statsMap.get(row.location_id) ?? { itemCount: 0, totalQty: 0 };
+    if (
+      (row as { archived_at?: string | null }).archived_at ||
+      (row as { merged_into_item_id?: string | null }).merged_into_item_id
+    ) {
+      continue;
+    }
+    const locationId = String(row.location_id);
+    const prev = statsMap.get(locationId) ?? { itemCount: 0, totalQty: 0 };
     prev.itemCount += 1;
     prev.totalQty += Number(row.quantity ?? 0);
-    statsMap.set(row.location_id, prev);
+    statsMap.set(locationId, prev);
   }
 
   let enriched = (locations ?? []).map((loc) => {

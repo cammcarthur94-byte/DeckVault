@@ -404,6 +404,7 @@ export async function POST(request: Request) {
         currency: item.currency || tenant.activeBusiness.base_currency || "USD",
         location_id: effectiveLocationId,
         listing_status: "unlisted",
+        image_url: card.image_url ?? null,
       })
       .select("id")
       .single();

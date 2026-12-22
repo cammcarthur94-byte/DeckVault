@@ -10,7 +10,11 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 
 export const metadata = { title: "Inventory" };
 
-async function InventoryContent() {
+async function InventoryContent({
+  initialDuplicatesOpen,
+}: {
+  initialDuplicatesOpen: boolean;
+}) {
   const tenant = await getTenantContext();
   if (tenant.status !== "ready" || !tenant.activeBusiness) {
     return (
@@ -44,14 +48,30 @@ async function InventoryContent() {
       businessName={tenant.activeBusiness.name}
       baseCurrency={tenant.activeBusiness.base_currency || "USD"}
       preferences={tenant.user?.preferences ?? DEFAULT_USER_PREFERENCES}
+      initialDuplicatesOpen={initialDuplicatesOpen}
     />
   );
 }
 
-export default function InventoryPage() {
+async function InventoryPageContent({
+  searchParams,
+}: {
+  searchParams: Promise<{ duplicates?: string }>;
+}) {
+  const params = await searchParams;
+  const initialDuplicatesOpen =
+    params?.duplicates === "1" || params?.duplicates === "true";
+  return <InventoryContent initialDuplicatesOpen={initialDuplicatesOpen} />;
+}
+
+export default function InventoryPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ duplicates?: string }>;
+}) {
   return (
     <Suspense fallback={<PageLoadingSkeleton cards={4} />}>
-      <InventoryContent />
+      <InventoryPageContent searchParams={searchParams} />
     </Suspense>
   );
 }

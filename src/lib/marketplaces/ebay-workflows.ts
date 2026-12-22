@@ -1,4 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { normalizeEbayOrder } from "@/lib/inventory/order-events";
+import { processMarketplaceOrder } from "@/lib/inventory/order-processing";
 import { getValidEbayAccessToken } from "@/lib/marketplaces/credentials";
 import {
   computeProfilePrice,
@@ -15,6 +17,7 @@ import {
   fetchEbayOrders,
   fetchEbayPoliciesForMarketplace,
   publishEbayOffer,
+  updateEbayOfferQuantity,
   upsertEbayInventoryItem,
   withdrawEbayOffer,
   type FetchLike,
@@ -1061,6 +1064,46 @@ export async function withdrawSingleEbayListingRow(
   return { ok: true };
 }
 
+export async function updateEbayListingQuantity(
+  supabase: SupabaseClient,
+  params: {
+    businessId: string;
+    connection: MarketplaceConnectionRecord;
+    offerId: string;
+    marketplaceId?: string | null;
+    quantity: number;
+    fetchImpl?: FetchLike;
+  }
+): Promise<{ ok: boolean; error?: string }> {
+  const tokenRes = await getValidEbayAccessToken(
+    supabase,
+    params.businessId,
+    params.connection.id,
+    params.fetchImpl
+  );
+  if (!tokenRes.ok || !tokenRes.accessToken) {
+    return { ok: false, error: tokenRes.error || "eBay OAuth token unavailable." };
+  }
+
+  const mpInfo = getEbayMarketplaceInfo(
+    params.marketplaceId || params.connection.region
+  );
+  const res = await updateEbayOfferQuantity({
+    accessToken: tokenRes.accessToken,
+    marketplaceId: mpInfo.marketplaceId,
+    offerId: params.offerId,
+    quantity: params.quantity,
+    fetchImpl: params.fetchImpl,
+  });
+  if (!res.ok) {
+    return {
+      ok: false,
+      error: `eBay quantity update error: ${res.error?.message || "Unknown"}`,
+    };
+  }
+  return { ok: true };
+}
+
 export async function syncEbayOrdersToDb(
   supabase: SupabaseClient,
   params: {
@@ -1118,183 +1161,16 @@ export async function syncEbayOrdersToDb(
   const nowIso = new Date().toISOString();
 
   for (const eo of ordersRes.data.orders) {
-    const isCanceled =
-      eo.cancelStatus?.cancelState === "CANCELED" ||
-      eo.cancelStatus?.cancelState === "CANCELLED";
-    const fulfillmentStatus = isCanceled
-      ? "canceled"
-      : eo.orderFulfillmentStatus === "FULFILLED"
-        ? "shipped"
-        : "unfulfilled";
-    const orderStatus = isCanceled
-      ? "canceled"
-      : eo.orderFulfillmentStatus === "FULFILLED"
-        ? "shipped"
-        : "awaiting_fulfillment";
-
-    const totalVal = Number(eo.pricingSummary?.total?.value ?? 0) || 0;
-    const currency = eo.pricingSummary?.total?.currency || "USD";
-
-    const { data: existingOrder } = await supabase
-      .from("orders")
-      .select("id, stock_deducted, stock_restored, order_status")
-      .eq("business_id", params.businessId)
-      .eq("marketplace", "ebay")
-      .eq("external_order_id", eo.orderId)
-      .maybeSingle();
-
-    let orderId = existingOrder?.id;
-    let alreadyDeducted = Boolean(existingOrder?.stock_deducted);
-    let alreadyRestored = Boolean(existingOrder?.stock_restored);
-
-    if (!existingOrder) {
-      const { data: inserted } = await supabase
-        .from("orders")
-        .insert({
-          business_id: params.businessId,
-          connection_id: params.connection.id,
-          marketplace: "ebay",
-          seller_account: params.connection.account_identifier,
-          external_order_id: eo.orderId,
-          order_date: eo.creationDate || nowIso,
-          customer_reference: eo.buyer?.username ?? null,
-          total_value: totalVal,
-          currency,
-          order_status: orderStatus,
-          fulfillment_status: fulfillmentStatus,
-          raw_payload: eo,
-          stock_deducted: false,
-          stock_restored: false,
-        })
-        .select("id")
-        .single();
-      orderId = inserted?.id;
-      imported += 1;
-    } else {
-      await supabase
-        .from("orders")
-        .update({
-          order_status: orderStatus,
-          fulfillment_status: fulfillmentStatus,
-          raw_payload: eo,
-        })
-        .eq("id", existingOrder.id);
-      updated += 1;
-    }
-
-    if (!orderId) continue;
-
-    // Import line items on first insert and perform idempotent stock deduction
-    const lineItems = eo.lineItems ?? [];
-    if (!existingOrder && lineItems.length > 0) {
-      for (const li of lineItems) {
-        let invItemId: string | null = null;
-        if (li.sku) {
-          const { data: inv } = await supabase
-            .from("inventory_items")
-            .select("id")
-            .eq("business_id", params.businessId)
-            .eq("sku", li.sku)
-            .maybeSingle();
-          invItemId = inv?.id ?? null;
-        }
-        await supabase.from("order_items").insert({
-          business_id: params.businessId,
-          order_id: orderId,
-          inventory_item_id: invItemId,
-          sku: li.sku ?? null,
-          card_name: li.title,
-          quantity: Math.max(1, li.quantity || 1),
-          unit_price: Number(li.lineItemCost?.value ?? 0) || 0,
-        });
-      }
-    }
-
-    // Idempotent stock deduction (never decrement twice for the same order)
-    if (!isCanceled && !alreadyDeducted) {
-      const { data: oItems } = await supabase
-        .from("order_items")
-        .select("inventory_item_id, quantity")
-        .eq("order_id", orderId)
-        .not("inventory_item_id", "is", null);
-
-      for (const oi of oItems ?? []) {
-        if (!oi.inventory_item_id) continue;
-        const { data: inv } = await supabase
-          .from("inventory_items")
-          .select("id, quantity, reserved_quantity")
-          .eq("id", oi.inventory_item_id)
-          .eq("business_id", params.businessId)
-          .maybeSingle();
-        if (!inv) continue;
-        const nextQty = Math.max(0, inv.quantity - oi.quantity);
-        const nextReserved = Math.min(inv.reserved_quantity, nextQty);
-        await supabase
-          .from("inventory_items")
-          .update({
-            quantity: nextQty,
-            reserved_quantity: nextReserved,
-            listing_status: nextQty === 0 ? "sold_out" : undefined,
-          })
-          .eq("id", inv.id);
-        await supabase.from("inventory_movements").insert({
-          business_id: params.businessId,
-          inventory_item_id: inv.id,
-          quantity_delta: -oi.quantity,
-          movement_type: "order_fulfill",
-          reference_type: "order",
-          reference_id: orderId,
-          notes: `eBay order ${eo.orderId}`,
-        });
-        stockDeducted += oi.quantity;
-      }
-
-      await supabase
-        .from("orders")
-        .update({ stock_deducted: true })
-        .eq("id", orderId);
-      alreadyDeducted = true;
-    }
-
-    // Idempotent stock restoration on cancellation (never restore twice)
-    if (isCanceled && alreadyDeducted && !alreadyRestored) {
-      const { data: oItems } = await supabase
-        .from("order_items")
-        .select("inventory_item_id, quantity")
-        .eq("order_id", orderId)
-        .not("inventory_item_id", "is", null);
-
-      for (const oi of oItems ?? []) {
-        if (!oi.inventory_item_id) continue;
-        const { data: inv } = await supabase
-          .from("inventory_items")
-          .select("id, quantity")
-          .eq("id", oi.inventory_item_id)
-          .eq("business_id", params.businessId)
-          .maybeSingle();
-        if (!inv) continue;
-        await supabase
-          .from("inventory_items")
-          .update({ quantity: inv.quantity + oi.quantity })
-          .eq("id", inv.id);
-        await supabase.from("inventory_movements").insert({
-          business_id: params.businessId,
-          inventory_item_id: inv.id,
-          quantity_delta: oi.quantity,
-          movement_type: "order_cancel",
-          reference_type: "order",
-          reference_id: orderId,
-          notes: `eBay canceled order ${eo.orderId}`,
-        });
-        stockRestored += oi.quantity;
-      }
-
-      await supabase
-        .from("orders")
-        .update({ stock_restored: true })
-        .eq("id", orderId);
-      alreadyRestored = true;
-    }
+    const normalized = normalizeEbayOrder(eo);
+    const result = await processMarketplaceOrder(supabase, {
+      businessId: params.businessId,
+      connectionId: params.connection.id,
+      order: normalized,
+    });
+    if (result.created) imported += 1;
+    if (result.updated) updated += 1;
+    stockDeducted += result.stockDeducted;
+    stockRestored += result.stockRestored;
   }
 
   await supabase

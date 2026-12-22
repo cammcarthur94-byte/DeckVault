@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -38,6 +38,7 @@ import { WixSettingsPanel } from "@/components/marketplaces/wix-settings-panel";
 import { WooCommerceSettingsPanel } from "@/components/marketplaces/woocommerce-settings-panel";
 import { MarketplaceIcon } from "@/components/marketplaces/marketplace-icon";
 import { MarketplaceIntegrationPanel } from "@/components/marketplaces/marketplace-integration-panel";
+import { MarketplaceManagementView } from "@/components/marketplaces/marketplace-management-view";
 import {
   ConnectionStatusBadge,
   formatFullDateTime,
@@ -832,77 +833,86 @@ export function MarketplacesWorkspace({
     ? connections.find((c) => c.id === managingConnectionId) ?? null
     : null;
 
-  if (managingConnection && managingConnection.provider === "ebay") {
-    return (
-      <EbaySettingsPanel
-        connection={managingConnection}
-        ebayOAuthReady={ebayOAuthReady}
-        onBack={() => setManagingConnectionId(null)}
-        onConnectionChanged={refreshConnections}
-      />
-    );
-  }
-
-  if (managingConnection && managingConnection.provider === "shopify") {
-    return (
-      <ShopifySettingsPanel
-        connection={managingConnection}
-        shopifyOAuthReady={shopifyOAuthReady}
-        webhookUrl={shopifyWebhookUrl}
-        onBack={() => setManagingConnectionId(null)}
-        onConnectionChanged={refreshConnections}
-      />
-    );
-  }
-
-  if (managingConnection && managingConnection.provider === "square") {
-    return (
-      <SquareSettingsPanel
-        connection={managingConnection}
-        squareOAuthReady={squareOAuthReady}
-        squareRedirectUri={squareRedirectUri}
-        onBack={() => setManagingConnectionId(null)}
-        onConnectionChanged={refreshConnections}
-      />
-    );
-  }
-
-  if (managingConnection && managingConnection.provider === "whatnot") {
-    return (
-      <WhatnotSettingsPanel
-        connection={managingConnection}
-        onBack={() => setManagingConnectionId(null)}
-        onConnectionChanged={refreshConnections}
-      />
-    );
-  }
-
-  if (managingConnection && managingConnection.provider === "wix") {
-    return (
-      <WixSettingsPanel
-        connection={managingConnection}
-        onBack={() => setManagingConnectionId(null)}
-        onConnectionChanged={refreshConnections}
-      />
-    );
-  }
-
-  if (managingConnection && managingConnection.provider === "woocommerce") {
-    return (
-      <WooCommerceSettingsPanel
-        connection={managingConnection}
-        onBack={() => setManagingConnectionId(null)}
-        onConnectionChanged={refreshConnections}
-      />
-    );
-  }
-
   if (managingConnection) {
+    const definition = registryByProvider.get(managingConnection.provider);
+    let settingsContent: ReactNode = null;
+    switch (managingConnection.provider) {
+      case "ebay":
+        settingsContent = (
+          <EbaySettingsPanel
+            connection={managingConnection}
+            ebayOAuthReady={ebayOAuthReady}
+            onBack={() => setManagingConnectionId(null)}
+            onConnectionChanged={refreshConnections}
+          />
+        );
+        break;
+      case "shopify":
+        settingsContent = (
+          <ShopifySettingsPanel
+            connection={managingConnection}
+            shopifyOAuthReady={shopifyOAuthReady}
+            webhookUrl={shopifyWebhookUrl}
+            onBack={() => setManagingConnectionId(null)}
+            onConnectionChanged={refreshConnections}
+          />
+        );
+        break;
+      case "square":
+        settingsContent = (
+          <SquareSettingsPanel
+            connection={managingConnection}
+            squareOAuthReady={squareOAuthReady}
+            squareRedirectUri={squareRedirectUri}
+            onBack={() => setManagingConnectionId(null)}
+            onConnectionChanged={refreshConnections}
+          />
+        );
+        break;
+      case "whatnot":
+        settingsContent = (
+          <WhatnotSettingsPanel
+            connection={managingConnection}
+            onBack={() => setManagingConnectionId(null)}
+            onConnectionChanged={refreshConnections}
+          />
+        );
+        break;
+      case "wix":
+        settingsContent = (
+          <WixSettingsPanel
+            connection={managingConnection}
+            onBack={() => setManagingConnectionId(null)}
+            onConnectionChanged={refreshConnections}
+          />
+        );
+        break;
+      case "woocommerce":
+        settingsContent = (
+          <WooCommerceSettingsPanel
+            connection={managingConnection}
+            onBack={() => setManagingConnectionId(null)}
+            onConnectionChanged={refreshConnections}
+          />
+        );
+        break;
+      default:
+        settingsContent = (
+          <MarketplaceIntegrationPanel
+            key={managingConnection.id}
+            connection={managingConnection}
+            definition={definition}
+            onBack={() => setManagingConnectionId(null)}
+            onConnectionChanged={refreshConnections}
+          />
+        );
+    }
     return (
-      <MarketplaceIntegrationPanel
+      <MarketplaceManagementView
         key={managingConnection.id}
         connection={managingConnection}
-        definition={registryByProvider.get(managingConnection.provider)}
+        definition={definition}
+        settingsContent={settingsContent}
         onBack={() => setManagingConnectionId(null)}
         onConnectionChanged={refreshConnections}
       />

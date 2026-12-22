@@ -6,6 +6,7 @@ import {
   ArrowRight,
   Boxes,
   CheckCircle2,
+  Copy,
   DollarSign,
   Filter,
   PackageOpen,
@@ -261,6 +262,30 @@ async function DashboardContent() {
           tone={connectedChannels > 0 ? "success" : "default"}
         />
       </section>
+
+      {m && (
+        <Link
+          href="/inventory?duplicates=1"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-card px-4 py-3 shadow-xs transition-colors hover:bg-muted/40"
+        >
+          <div className="flex items-center gap-2.5">
+            <Copy className="h-4 w-4 text-primary" />
+            <div>
+              <p className="text-sm font-medium">
+                Potential duplicates: {m.potentialDuplicateGroups.toLocaleString()} group
+                {m.potentialDuplicateGroups === 1 ? "" : "s"}
+              </p>
+              <p className="text-xs text-muted-foreground">
+                Review duplicate records before combining. Nothing is merged automatically.
+              </p>
+            </div>
+          </div>
+          <span className="inline-flex items-center gap-1 text-xs font-medium text-primary">
+            Review
+            <ArrowRight className="h-3 w-3" />
+          </span>
+        </Link>
+      )}
 
       {/* Action Center + Recent Scanning + Recent Orders */}
       <div className="grid gap-4 lg:grid-cols-12">

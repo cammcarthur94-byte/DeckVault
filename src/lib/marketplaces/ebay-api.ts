@@ -809,6 +809,112 @@ export async function withdrawEbayOffer(params: {
   );
 }
 
+export type EbayOfferRecord = Record<string, unknown> & {
+  offerId?: string;
+  sku?: string;
+  marketplaceId?: string;
+  format?: string;
+  availableQuantity?: number;
+};
+
+export async function fetchEbayOffer(params: {
+  accessToken: string;
+  marketplaceId: string;
+  offerId: string;
+  fetchImpl?: FetchLike;
+}): Promise<EbayApiResult<EbayOfferRecord>> {
+  return ebayApiRequest<EbayOfferRecord>(
+    `/sell/inventory/v1/offer/${encodeURIComponent(params.offerId)}`,
+    {
+      method: "GET",
+      accessToken: params.accessToken,
+      marketplaceId: params.marketplaceId,
+      fetchImpl: params.fetchImpl,
+    }
+  );
+}
+
+/**
+ * Updates the available quantity on an existing eBay offer while preserving
+ * its pricing and listing policies.
+ */
+export async function updateEbayOfferQuantity(params: {
+  accessToken: string;
+  marketplaceId: string;
+  offerId: string;
+  quantity: number;
+  fetchImpl?: FetchLike;
+}): Promise<EbayApiResult<{ offerId: string; availableQuantity: number }>> {
+  const offerRes = await fetchEbayOffer({
+    accessToken: params.accessToken,
+    marketplaceId: params.marketplaceId,
+    offerId: params.offerId,
+    fetchImpl: params.fetchImpl,
+  });
+  if (!offerRes.ok || !offerRes.data) {
+    return {
+      ok: false,
+      status: offerRes.status,
+      error: offerRes.error ?? {
+        status: offerRes.status,
+        message: "Could not load eBay offer before updating quantity.",
+      },
+    };
+  }
+
+  const safeQty = Math.max(0, Math.floor(params.quantity));
+  // Send only writable offer fields so read-only response fields are not
+  // rejected by the eBay Inventory API.
+  const writableKeys = [
+    "sku",
+    "marketplaceId",
+    "format",
+    "categoryId",
+    "listingDescription",
+    "listingPolicies",
+    "pricingSummary",
+    "merchantLocationKey",
+    "listingDuration",
+    "quantityLimitPerBuyer",
+    "storeCategoryNames",
+    "tax",
+    "listingStartDate",
+    "listingStrategy",
+    "includeCatalogProductDetails",
+    "lotSize",
+  ];
+  const body: Record<string, unknown> = { availableQuantity: safeQty };
+  for (const key of writableKeys) {
+    if (offerRes.data[key] !== undefined) body[key] = offerRes.data[key];
+  }
+
+  const putRes = await ebayApiRequest<Record<string, unknown>>(
+    `/sell/inventory/v1/offer/${encodeURIComponent(params.offerId)}`,
+    {
+      method: "PUT",
+      accessToken: params.accessToken,
+      marketplaceId: params.marketplaceId,
+      body,
+      fetchImpl: params.fetchImpl,
+    }
+  );
+  if (!putRes.ok) {
+    return {
+      ok: false,
+      status: putRes.status,
+      error: putRes.error ?? {
+        status: putRes.status,
+        message: "eBay did not confirm the quantity update.",
+      },
+    };
+  }
+  return {
+    ok: true,
+    status: putRes.status,
+    data: { offerId: params.offerId, availableQuantity: safeQty },
+  };
+}
+
 /**
  * eBay Sell Listing API (Limited Release / Beta): creates a Seller Hub draft
  * directly inside Seller Hub -> Listings -> Drafts.

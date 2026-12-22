@@ -31,6 +31,7 @@ export async function GET(request: Request) {
 
   const { searchParams } = new URL(request.url);
   const status = (searchParams.get("status") || "all").trim();
+  const businessId = tenant.activeBusiness.id;
 
   let query = supabase
     .from("marketplace_listings")
@@ -38,23 +39,52 @@ export async function GET(request: Request) {
       `
       *,
       connection:marketplace_connections(id, provider, region, status, account_identifier, shop_domain, settings, policies),
-      inventory_item:inventory_items(id, card_name, game_slug, set_name, card_number, condition, quantity, reserved_quantity, acquisition_cost, image_url, card_catalog:card_catalog(image_url))
+      inventory_item:inventory_items(*, card_catalog:card_catalog(image_url))
     `
     )
-    .eq("business_id", tenant.activeBusiness.id)
+    .eq("business_id", businessId)
     .order("created_at", { ascending: false })
-    .limit(200);
+    .limit(500);
 
   if (status !== "all") {
     query = query.eq("status", status);
   }
 
-  const { data, error } = await query;
-  if (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  const [listingsRes, invRes, jobsRes, conflictsRes] = await Promise.all([
+    query,
+    supabase
+      .from("inventory_items")
+      .select("*, card_catalog:card_catalog(image_url)")
+      .eq("business_id", businessId)
+      .order("created_at", { ascending: false })
+      .limit(500),
+    supabase
+      .from("inventory_sync_queue")
+      .select("*")
+      .eq("business_id", businessId)
+      .in("status", ["pending", "processing", "failed"])
+      .order("updated_at", { ascending: false })
+      .limit(300),
+    supabase
+      .from("inventory_conflicts")
+      .select("*")
+      .eq("business_id", businessId)
+      .eq("status", "open")
+      .order("created_at", { ascending: false })
+      .limit(200),
+  ]);
+
+  if (listingsRes.error) {
+    return NextResponse.json({ error: listingsRes.error.message }, { status: 500 });
   }
 
-  return NextResponse.json({ listings: data ?? [] });
+  // The sync tables may not exist until migration 0005 is applied.
+  return NextResponse.json({
+    listings: listingsRes.data ?? [],
+    inventoryItems: invRes.error ? [] : invRes.data ?? [],
+    syncJobs: jobsRes.error ? [] : jobsRes.data ?? [],
+    conflicts: conflictsRes.error ? [] : conflictsRes.data ?? [],
+  });
 }
 
 export async function POST(request: Request) {

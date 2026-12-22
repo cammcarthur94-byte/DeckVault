@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { createSupabaseAdminClient } from "@/lib/supabase/admin";
+import { processInventorySyncQueue } from "@/lib/inventory/sync-worker";
 import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import {
@@ -237,6 +239,12 @@ export async function POST(request: Request) {
     if (!ordRes.ok) {
       overallOk = false;
       errorMessage = ordRes.error || "Order sync failed.";
+    } else {
+      const syncSupabase = createSupabaseAdminClient() ?? supabase;
+      summary.inventorySync = await processInventorySyncQueue(syncSupabase, {
+        businessId,
+        limit: 25,
+      });
     }
   }
 

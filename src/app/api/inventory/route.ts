@@ -6,6 +6,7 @@ import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import { SUPPORTED_GAME_SLUGS } from "@/lib/config/games";
 import { generateUniqueSku } from "@/lib/inventory/helpers";
+import { isMissingMergeSchemaError } from "@/lib/inventory/merge-server";
 
 const createInventorySchema = z.object({
   sku: z.string().trim().max(64).optional(),
@@ -44,6 +45,8 @@ export async function GET(request: Request) {
   if (!supabase) {
     return NextResponse.json({ error: "Supabase not configured." }, { status: 503 });
   }
+  const db = supabase;
+  const business = tenant.activeBusiness;
 
   const { searchParams } = new URL(request.url);
   const page = Math.max(1, Number(searchParams.get("page") || 1));
@@ -54,59 +57,80 @@ export async function GET(request: Request) {
   const locationId = (searchParams.get("locationId") || "all").trim();
   const sort = (searchParams.get("sort") || "newest").trim();
 
-  let query = supabase
-    .from("inventory_items")
-    .select(
-      "*, location:inventory_locations(id, name, code, path, is_archived), card_catalog:card_catalog(image_url)",
-      { count: "exact" }
-    )
-    .eq("business_id", tenant.activeBusiness.id);
+  function buildInventoryQuery(applyArchiveFilter: boolean) {
+    let query = db
+      .from("inventory_items")
+      .select(
+        "*, location:inventory_locations(id, name, code, path, is_archived), card_catalog:card_catalog(image_url)",
+        { count: "exact" }
+      )
+      .eq("business_id", business.id);
+    if (applyArchiveFilter) {
+      query = query.is("archived_at", null).is("merged_into_item_id", null);
+    }
+    if (q) {
+      const safeQ = q.replace(/[%_,]/g, "");
+      query = query.or(
+        `card_name.ilike.%${safeQ}%,sku.ilike.%${safeQ}%,set_name.ilike.%${safeQ}%,card_number.ilike.%${safeQ}%`
+      );
+    }
+    if (game !== "all") {
+      query = query.eq("game_slug", game);
+    }
+    if (status !== "all") {
+      query = query.eq("listing_status", status);
+    }
+    if (locationId === "unassigned") {
+      query = query.is("location_id", null);
+    } else if (locationId !== "all") {
+      query = query.eq("location_id", locationId);
+    }
 
-  if (q) {
-    const safeQ = q.replace(/[%_,]/g, "");
-    query = query.or(
-      `card_name.ilike.%${safeQ}%,sku.ilike.%${safeQ}%,set_name.ilike.%${safeQ}%,card_number.ilike.%${safeQ}%`
-    );
-  }
-  if (game !== "all") {
-    query = query.eq("game_slug", game);
-  }
-  if (status !== "all") {
-    query = query.eq("listing_status", status);
-  }
-  if (locationId === "unassigned") {
-    query = query.is("location_id", null);
-  } else if (locationId !== "all") {
-    query = query.eq("location_id", locationId);
+    if (sort === "name") {
+      query = query.order("card_name", { ascending: true });
+    } else if (sort === "price_desc") {
+      query = query.order("listing_price", { ascending: false, nullsFirst: false });
+    } else if (sort === "qty_desc") {
+      query = query.order("quantity", { ascending: false });
+    } else {
+      query = query.order("created_at", { ascending: false });
+    }
+
+    const from = (page - 1) * pageSize;
+    const to = from + pageSize - 1;
+    return query.range(from, to);
   }
 
-  if (sort === "name") {
-    query = query.order("card_name", { ascending: true });
-  } else if (sort === "price_desc") {
-    query = query.order("listing_price", { ascending: false, nullsFirst: false });
-  } else if (sort === "qty_desc") {
-    query = query.order("quantity", { ascending: false });
-  } else {
-    query = query.order("created_at", { ascending: false });
+  let { data, count, error } = await buildInventoryQuery(true);
+  if (error && isMissingMergeSchemaError(error)) {
+    // Tolerate databases where migration 0006 has not been applied yet.
+    const retry = await buildInventoryQuery(false);
+    data = retry.data;
+    count = retry.count;
+    error = retry.error;
   }
-
-  const from = (page - 1) * pageSize;
-  const to = from + pageSize - 1;
-  query = query.range(from, to);
-
-  const { data, count, error } = await query;
   if (error) {
     return NextResponse.json({ error: error.message }, { status: 500 });
   }
 
+  const pageItems = (data ?? []).filter(
+    (row) =>
+      !(row as { archived_at?: string | null }).archived_at &&
+      !(row as { merged_into_item_id?: string | null }).merged_into_item_id
+  );
+
   // Workspace-level summary independent of the active page/filter set.
   const summaryCurrency = (tenant.activeBusiness.base_currency || "USD").toUpperCase();
-  const { data: summaryRows } = await supabase
+  const { data: summaryRows } = await db
     .from("inventory_items")
-    .select("quantity, acquisition_cost, estimated_market_value, currency, location_id, listing_status")
-    .eq("business_id", tenant.activeBusiness.id);
+    .select("*")
+    .eq("business_id", business.id);
 
-  const rows = summaryRows ?? [];
+  const rows = (summaryRows ?? []).filter(
+    (row) =>
+      !(row as { archived_at?: string | null }).archived_at &&
+      !(row as { merged_into_item_id?: string | null }).merged_into_item_id
+  );
   let totalUnits = 0;
   let costBasisValue = 0;
   let missingCostBasisUnits = 0;
@@ -136,8 +160,81 @@ export async function GET(request: Request) {
     }
   }
 
+  const pageIds = pageItems.map((row) => row.id as string);
+  const allocationsByItem = new Map<string, Array<Record<string, unknown>>>();
+  const listingsByItem = new Map<string, Array<Record<string, unknown>>>();
+  if (pageIds.length > 0) {
+    const [allocRes, listingsRes] = await Promise.all([
+      db
+        .from("inventory_item_locations")
+        .select(
+          "inventory_item_id, location_id, quantity, location:inventory_locations(id, name, code, path)"
+        )
+        .eq("business_id", business.id)
+        .in("inventory_item_id", pageIds),
+      db
+        .from("marketplace_listings")
+        .select(
+          "id, inventory_item_id, connection_id, title, status, quantity, listing_price, currency, external_listing_id, connection:marketplace_connections(provider, account_identifier, shop_domain)"
+        )
+        .eq("business_id", business.id)
+        .in("inventory_item_id", pageIds),
+    ]);
+    if (!allocRes.error) {
+      for (const row of allocRes.data ?? []) {
+        const itemId = row.inventory_item_id as string;
+        const list = allocationsByItem.get(itemId) ?? [];
+        list.push({
+          location_id: row.location_id,
+          quantity: Number(row.quantity ?? 0),
+          location: row.location,
+        });
+        allocationsByItem.set(itemId, list);
+      }
+    }
+    if (!listingsRes.error) {
+      for (const row of listingsRes.data ?? []) {
+        const itemId = row.inventory_item_id as string;
+        const list = listingsByItem.get(itemId) ?? [];
+        list.push({
+          id: row.id,
+          connection_id: row.connection_id,
+          title: row.title,
+          status: row.status,
+          quantity: row.quantity,
+          listing_price: row.listing_price,
+          currency: row.currency,
+          external_listing_id: row.external_listing_id,
+          connection: row.connection,
+        });
+        listingsByItem.set(itemId, list);
+      }
+    }
+  }
+
+  const hydratedItems = pageItems.map((item) => {
+    const storedAllocations = allocationsByItem.get(item.id as string);
+    const locationAllocations =
+      storedAllocations && storedAllocations.length > 0
+        ? storedAllocations
+        : Number(item.quantity ?? 0) > 0
+          ? [
+              {
+                location_id: item.location_id ?? null,
+                quantity: Number(item.quantity ?? 0),
+                location: item.location ?? null,
+              },
+            ]
+          : [];
+    return {
+      ...item,
+      location_allocations: locationAllocations,
+      marketplace_listings: listingsByItem.get(item.id as string) ?? [],
+    };
+  });
+
   return NextResponse.json({
-    items: data ?? [],
+    items: hydratedItems,
     totalCount: count ?? 0,
     page,
     pageSize,
