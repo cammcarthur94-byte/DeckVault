@@ -1,3 +1,11 @@
+import {
+  normalizeCollectorNumberKey,
+  normalizeDuplicateFieldValue,
+  normalizePlainText,
+  normalizeSetCode,
+  normalizeSetName,
+} from "@/lib/inventory/attributes";
+
 /**
  * Pure validation, preview, and duplicate-finder helpers for combining
  * duplicate inventory records. Stock is always based on inventory quantities;
@@ -62,6 +70,8 @@ export interface MergeMarketplaceListing {
   status: string | null;
   quantity: number | null;
   external_listing_id?: string | null;
+  last_error?: string | null;
+  sku?: string | null;
 }
 
 export interface MergeFieldConflict {
@@ -120,7 +130,9 @@ export const MERGE_IDENTITY_FIELDS: ReadonlyArray<{
   { field: "game_slug", label: "Game" },
   { field: "card_name", label: "Card name" },
   { field: "set_name", label: "Set" },
+  { field: "set_code", label: "Set code" },
   { field: "card_number", label: "Collector number" },
+  { field: "card_catalog_id", label: "Catalog ID" },
   { field: "rarity", label: "Rarity" },
   { field: "finish", label: "Finish" },
   { field: "printing", label: "Printing" },
@@ -165,7 +177,9 @@ export function findMergeConflicts(
 
   for (const { field, label } of MERGE_IDENTITY_FIELDS) {
     const normalized = new Set(
-      records.map((record) => normalizeMergeValue(record[field]))
+      records.map((record) =>
+        normalizeDuplicateFieldValue(String(field), record[field])
+      )
     );
     if (normalized.size <= 1) continue;
     conflicts.push({
@@ -392,8 +406,42 @@ export interface DuplicateSummary {
 
 function fullIdentityKey(record: MergeInventoryRecord): string {
   return MERGE_IDENTITY_FIELDS.map(({ field }) =>
-    normalizeMergeValue(record[field])
+    normalizeDuplicateFieldValue(String(field), record[field])
   ).join("|");
+}
+
+/** A record has a verified identifier when it has a catalog ID or set + number. */
+export function hasVerifiedCardIdentifier(
+  record: MergeInventoryRecord
+): boolean {
+  if (normalizeMergeValue(record.card_catalog_id) !== "") return true;
+  return (
+    normalizeMergeValue(record.set_name) !== "" &&
+    normalizeMergeValue(record.card_number) !== ""
+  );
+}
+
+/**
+ * Loose grouping anchor used to find possible duplicate groups. Requires a
+ * verified card identifier (catalog ID, or set + collector number) plus the
+ * card name. Never groups by card name alone.
+ */
+export function getDuplicateAnchorKey(
+  record: MergeInventoryRecord
+): string | null {
+  if (record.archived_at || record.merged_into_item_id) return null;
+  const game = normalizePlainText(record.game_slug);
+  const name = normalizePlainText(record.card_name);
+  if (!name) return null;
+  const setKey =
+    normalizeSetName(record.set_name) || normalizeSetCode(record.set_code);
+  const number = normalizeCollectorNumberKey(record.card_number);
+  const catalogId = normalizeMergeValue(record.card_catalog_id);
+  if (setKey && number) {
+    return `${game}|${name}|set:${setKey}|num:${number}`;
+  }
+  if (catalogId) return `${game}|catalog:${catalogId}`;
+  return null;
 }
 
 function isMissingDuplicateValue(value: unknown): boolean {
@@ -429,17 +477,9 @@ export function buildPotentialDuplicateGroups(
   const groups = new Map<string, MergeInventoryRecord[]>();
   for (const item of items) {
     if (item.archived_at || item.merged_into_item_id) continue;
-    const catalogId = normalizeMergeValue(item.card_catalog_id);
-    const setPart = normalizeMergeValue(item.set_name);
-    const numberPart = normalizeMergeValue(item.card_number);
-    const namePart = normalizeMergeValue(item.card_name);
     // Never group by card name alone: require a verified catalog ID or set + collector number.
-    if (!catalogId && !(setPart && numberPart)) continue;
-    const anchor =
-      setPart && numberPart
-        ? `${namePart}|${setPart}|${numberPart}`
-        : `catalog:${catalogId}`;
-    const key = `${normalizeMergeValue(item.game_slug)}|${anchor}`;
+    const key = getDuplicateAnchorKey(item);
+    if (!key) continue;
     const list = groups.get(key) ?? [];
     list.push(item);
     groups.set(key, list);
@@ -464,21 +504,33 @@ export function buildPotentialDuplicateGroups(
     const missingFields = DUPLICATE_REQUIRED_FIELDS.filter(({ field }) =>
       mergeable.some((record) => isMissingDuplicateValue(record[field]))
     ).map(({ label }) => label);
-    const verifiedIdentifier =
-      mergeable.some(
-        (record) => normalizeMergeValue(record.card_catalog_id) !== ""
-      ) ||
-      mergeable.every(
-        (record) =>
-          normalizeMergeValue(record.set_name) !== "" &&
-          normalizeMergeValue(record.card_number) !== ""
+    const verifiedIdentifier = mergeable.every(hasVerifiedCardIdentifier);
+
+    // A conflict is only uncertain when at least one value is missing. Real
+    // variant differences (for example Holofoil vs Reverse Holo) stay Not
+    // Compatible unless there is also an identical subset to review.
+    const allConflictsUncertain = conflicts.every((conflict) => {
+      // A missing grading value means raw/ungraded, not an unknown. Graded vs
+      // raw, or different companies/grades, is a real variant difference.
+      if (
+        conflict.field === "grading_status" ||
+        conflict.field === "grading_company" ||
+        conflict.field === "grade_value"
+      ) {
+        return false;
+      }
+      return records.some((record) =>
+        isMissingDuplicateValue(record[conflict.field as keyof MergeInventoryRecord])
       );
+    });
 
     let matchStatus: DuplicateMatchStatus;
     if (conflicts.length === 0) {
       matchStatus =
-        missingFields.length > 0 ? "needs_review" : "exact_match";
-    } else if (largest.length >= 2) {
+        missingFields.length > 0 || !verifiedIdentifier
+          ? "needs_review"
+          : "exact_match";
+    } else if (largest.length >= 2 || allConflictsUncertain) {
       matchStatus = "needs_review";
     } else {
       matchStatus = "not_compatible";
@@ -588,6 +640,8 @@ const PLAIN_CONFLICT_MESSAGES: Record<string, string> = {
   grading_status: "These cards have different grading statuses.",
   grading_company: "These cards have different grading companies.",
   grade_value: "These cards have different grades.",
+  set_code: "These cards have different set codes.",
+  card_catalog_id: "These cards have different catalog identifiers.",
   currency: "These cards use different currencies.",
 };
 
@@ -660,15 +714,22 @@ export interface SelectionPartitionResult {
 }
 
 function compatibleIdentityKey(record: MergeInventoryRecord): string | null {
-  const catalogId = normalizeMergeValue(record.card_catalog_id);
-  const setPart = normalizeMergeValue(record.set_name);
-  const numberPart = normalizeMergeValue(record.card_number);
   // Require verified card identifier (catalog_id) OR set + collector number.
   // Never group by card name alone.
-  if (!catalogId && !(setPart && numberPart)) return null;
-
+  if (!hasVerifiedCardIdentifier(record)) return null;
+  const catalogId = normalizeDuplicateFieldValue(
+    "card_catalog_id",
+    record.card_catalog_id
+  );
   const base = fullIdentityKey(record);
   return catalogId ? `${catalogId}||${base}` : `setnum||${base}`;
+}
+
+/** Stable key for the same verified printing/variant. */
+export function getCardVariantKey(
+  record: MergeInventoryRecord
+): string | null {
+  return compatibleIdentityKey(record);
 }
 
 function hydrateCompatibleGroup(
@@ -687,8 +748,11 @@ function hydrateCompatibleGroup(
   const missingFields = DUPLICATE_REQUIRED_FIELDS.filter(({ field }) =>
     records.some((r) => isMissingDuplicateValue(r[field]))
   ).map(({ label }) => label);
+  const verifiedIdentifier = records.every(hasVerifiedCardIdentifier);
   const matchStatus: "exact_match" | "needs_review" =
-    missingFields.length > 0 ? "needs_review" : "exact_match";
+    missingFields.length > 0 || !verifiedIdentifier
+      ? "needs_review"
+      : "exact_match";
   const gradingParts = [
     first.grading_company,
     first.grade_value,

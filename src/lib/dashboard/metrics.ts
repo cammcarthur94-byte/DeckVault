@@ -1,12 +1,16 @@
 import { createSupabaseServerClient } from "@/lib/supabase/server";
-import { buildPotentialDuplicateGroups } from "@/lib/inventory/merge";
-import { loadMergeInventoryRecords } from "@/lib/inventory/merge-server";
+import { loadInventoryCleanupReport } from "@/lib/inventory/cleanup-server";
+import type { InventoryHealthMetric } from "@/lib/inventory/cleanup";
 import type { DashboardMetrics } from "@/types/database";
 
 export async function getDashboardMetrics(
   businessId: string,
   currency: string
-): Promise<{ metrics: DashboardMetrics; error?: string }> {
+): Promise<{
+  metrics: DashboardMetrics;
+  error?: string;
+  inventoryHealth?: InventoryHealthMetric[];
+}> {
   const emptyMetrics: DashboardMetrics = {
     totalInventoryQuantity: 0,
     estimatedInventoryValue: null,
@@ -118,14 +122,19 @@ export async function getDashboardMetrics(
     }
 
     let potentialDuplicateGroups = 0;
+    let inventoryHealth: InventoryHealthMetric[] = [];
     try {
-      const mergeRecords = await loadMergeInventoryRecords(supabase, businessId);
-      potentialDuplicateGroups = buildPotentialDuplicateGroups(mergeRecords).length;
+      const cleanup = await loadInventoryCleanupReport(supabase, businessId);
+      inventoryHealth = cleanup.health;
+      potentialDuplicateGroups =
+        cleanup.health.find((metric) => metric.id === "potential_duplicates")
+          ?.count ?? 0;
     } catch {
       potentialDuplicateGroups = 0;
     }
 
     return {
+      ...(inventoryHealth.length > 0 ? { inventoryHealth } : {}),
       metrics: {
         totalInventoryQuantity: totalQty,
         estimatedInventoryValue: hasAnyCostBasis ? Number(totalCostBasis.toFixed(2)) : null,

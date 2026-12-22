@@ -9,6 +9,7 @@ import {
   Copy,
   DollarSign,
   Filter,
+  Layers,
   PackageOpen,
   ScanLine,
   ShoppingCart,
@@ -115,6 +116,7 @@ async function DashboardContent() {
     : [null, null];
 
   const m = metricsResult?.metrics;
+  const health = metricsResult?.inventoryHealth ?? [];
   const activity = activityResult?.activity;
   const pendingActionsCount = m
     ? m.cardsRequiringReview + m.failedListings + m.ordersAwaitingFulfillment
@@ -285,6 +287,61 @@ async function DashboardContent() {
             <ArrowRight className="h-3 w-3" />
           </span>
         </Link>
+      )}
+
+      {health.length > 0 && (
+        <Card className="shadow-xs">
+          <CardHeader className="flex flex-row items-center justify-between gap-2 pb-2">
+            <div>
+              <CardTitle className="text-sm font-semibold">Inventory Health</CardTitle>
+              <CardDescription className="text-xs">
+                Inventory issues grouped for cleanup. Each metric opens the affected records.
+              </CardDescription>
+            </div>
+            <SectionLink href="/inventory/cleanup" label="Open Cleanup" />
+          </CardHeader>
+          <CardContent className="grid gap-2 pt-0 sm:grid-cols-2 xl:grid-cols-4">
+            {health.map((metric) => {
+              const Icon = healthIcon(metric.id);
+              return (
+                <Link
+                  key={metric.id}
+                  href={metric.href}
+                  className="flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs transition-colors hover:border-primary/35 hover:bg-accent/50"
+                >
+                  <span className="flex min-w-0 items-center gap-2.5">
+                    <Icon
+                      className={`h-3.5 w-3.5 shrink-0 ${
+                        metric.tone === "danger"
+                          ? "text-destructive"
+                          : metric.tone === "warning"
+                            ? "text-amber-600 dark:text-amber-400"
+                            : "text-muted-foreground"
+                      }`}
+                    />
+                    <span className="min-w-0">
+                      <span className="block truncate font-medium">{metric.label}</span>
+                      <span className="block truncate text-[11px] text-muted-foreground">
+                        {metric.description}
+                      </span>
+                    </span>
+                  </span>
+                  <span
+                    className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold tabular-nums ${
+                      metric.tone === "danger"
+                        ? "bg-destructive/10 text-destructive"
+                        : metric.tone === "warning"
+                          ? "bg-amber-500/12 text-amber-700 dark:text-amber-300"
+                          : "bg-muted text-muted-foreground"
+                    }`}
+                  >
+                    {metric.count.toLocaleString()}
+                  </span>
+                </Link>
+              );
+            })}
+          </CardContent>
+        </Card>
       )}
 
       {/* Action Center + Recent Scanning + Recent Orders */}
@@ -564,6 +621,27 @@ async function DashboardContent() {
       </div>
     </div>
   );
+}
+
+function healthIcon(id: string) {
+  switch (id) {
+    case "potential_duplicates":
+      return Copy;
+    case "missing_card_details":
+      return AlertTriangle;
+    case "unassigned_locations":
+      return Boxes;
+    case "marketplace_sync_errors":
+      return Store;
+    case "oversell_risks":
+      return TrendingUp;
+    case "duplicate_marketplace_listings":
+      return Layers;
+    case "missing_acquisition_costs":
+      return DollarSign;
+    default:
+      return Activity;
+  }
 }
 
 function BadgeCount({ count }: { count: number }) {

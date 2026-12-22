@@ -39,6 +39,9 @@ import { formatConditionLabel } from "@/components/scanning/types";
 import { CsvImportDialog } from "@/components/inventory/csv-import-dialog";
 import { CombineCardsDialog } from "@/components/inventory/combine-cards-dialog";
 import { DuplicateManagementView } from "@/components/inventory/duplicate-management-view";
+import { BulkEditDialog } from "@/components/inventory/bulk-edit-dialog";
+import { LocationBreakdownDialog } from "@/components/inventory/location-breakdown-dialog";
+import { ActivityHistoryDialog } from "@/components/inventory/activity-history-dialog";
 import { PageHeader } from "@/components/shared/page-header";
 import { MetricCard } from "@/components/shared/metric-card";
 import { TableEmptyRow } from "@/components/shared/table-empty-row";
@@ -282,6 +285,9 @@ export function InventoryWorkspace({
   const [importOpen, setImportOpen] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
   const [editItem, setEditItem] = useState<InventoryRow | null>(null);
+  const [bulkEditOpen, setBulkEditOpen] = useState(false);
+  const [locationDialogItem, setLocationDialogItem] = useState<InventoryRow | null>(null);
+  const [historyItem, setHistoryItem] = useState<InventoryRow | null>(null);
   const [movements, setMovements] = useState<MovementRow[]>([]);
   const [loadingMovements, setLoadingMovements] = useState(false);
 
@@ -1157,17 +1163,29 @@ export function InventoryWorkspace({
                 Clear filters
               </Button>
             )}
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              className="ml-auto h-8"
-              nativeButton={false}
-              render={<Link href="/inventory/duplicates" />}
-            >
-              <Copy className="mr-1.5 h-3.5 w-3.5" />
-              Find Duplicates
-            </Button>
+            <div className="ml-auto flex items-center gap-1.5">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-8"
+                nativeButton={false}
+                render={<Link href="/inventory/cleanup" />}
+              >
+                Cleanup
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-8"
+                nativeButton={false}
+                render={<Link href="/inventory/duplicates" />}
+              >
+                <Copy className="mr-1.5 h-3.5 w-3.5" />
+                Find Duplicates
+              </Button>
+            </div>
           </div>
 
           {/* Bulk Action Bar */}
@@ -1188,6 +1206,15 @@ export function InventoryWorkspace({
                     Combine Cards
                   </Button>
                 )}
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onClick={() => setBulkEditOpen(true)}
+                  disabled={bulkBusy}
+                >
+                  <PencilLine className="mr-1 h-3 w-3" />
+                  Bulk Edit
+                </Button>
                 <Select
                   items={bulkMoveItems}
                   onValueChange={(v) => {
@@ -1610,6 +1637,24 @@ export function InventoryWorkspace({
                             <Button
                               size="icon-xs"
                               variant="ghost"
+                              title="Manage storage locations (transfer, split, combine)"
+                              aria-label={`Manage locations for ${row.sku}`}
+                              onClick={() => setLocationDialogItem(row)}
+                            >
+                              <MapPin className="h-3.5 w-3.5 text-muted-foreground" />
+                            </Button>
+                            <Button
+                              size="icon-xs"
+                              variant="ghost"
+                              title="View activity history"
+                              aria-label={`Activity history for ${row.sku}`}
+                              onClick={() => setHistoryItem(row)}
+                            >
+                              <History className="h-3.5 w-3.5 text-muted-foreground" />
+                            </Button>
+                            <Button
+                              size="icon-xs"
+                              variant="ghost"
                               title="Quick edit quantity, price, and location"
                               aria-label={`Quick edit ${row.sku}`}
                               onClick={() => startQuickEdit(row)}
@@ -1625,10 +1670,21 @@ export function InventoryWorkspace({
                         <td colSpan={10} className="px-4 py-3">
                           <div className="grid gap-3 md:grid-cols-2">
                             <div className="rounded-lg border bg-background p-3">
-                              <p className="flex items-center gap-1.5 text-xs font-semibold">
-                                <MapPin className="h-3.5 w-3.5 text-muted-foreground" />
-                                Location quantities
-                              </p>
+                              <div className="flex items-center justify-between gap-2">
+                                <p className="flex items-center gap-1.5 text-xs font-semibold">
+                                  <MapPin className="h-3.5 w-3.5 text-muted-foreground" />
+                                  Location quantities
+                                </p>
+                                <Button
+                                  type="button"
+                                  size="xs"
+                                  variant="outline"
+                                  className="h-6 text-[11px]"
+                                  onClick={() => setLocationDialogItem(row)}
+                                >
+                                  Transfer / Split
+                                </Button>
+                              </div>
                               {allocations.length === 0 ? (
                                 <p className="mt-1.5 text-xs text-muted-foreground">
                                   No stock allocated to a location.
@@ -2224,6 +2280,42 @@ export function InventoryWorkspace({
           onMerged={handleCardsCombined}
         />
       )}
+
+      <BulkEditDialog
+        open={bulkEditOpen}
+        itemIds={Array.from(selectedIds)}
+        listedCount={
+          items.filter(
+            (i) =>
+              selectedIds.has(i.id) &&
+              (i.listing_status === "listed" ||
+                i.listing_status === "partially_listed")
+          ).length
+        }
+        locations={locations}
+        onClose={() => setBulkEditOpen(false)}
+        onApplied={async (count) => {
+          setSelectedIds(new Set());
+          setInfo(`Updated ${count} inventory record(s).`);
+          await fetchInventory();
+        }}
+      />
+
+      <LocationBreakdownDialog
+        key={locationDialogItem?.id ?? "closed"}
+        item={locationDialogItem}
+        locations={locations}
+        onClose={() => setLocationDialogItem(null)}
+        onUpdated={async () => {
+          setInfo("Storage locations updated.");
+          await fetchInventory();
+        }}
+      />
+
+      <ActivityHistoryDialog
+        item={historyItem}
+        onClose={() => setHistoryItem(null)}
+      />
     </div>
   );
 }

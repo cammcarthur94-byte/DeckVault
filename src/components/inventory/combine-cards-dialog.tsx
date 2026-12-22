@@ -23,6 +23,7 @@ import type {
 import {
   formatPlainConflictMessages,
   getRecordLocationLines,
+  weightedAverage,
 } from "@/lib/inventory/merge";
 import { formatConditionLabel } from "@/components/scanning/types";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -724,6 +725,55 @@ export function CombineCardsDialog({
                 </dd>
               </div>
             </dl>
+
+            {/* Preserved Acquisition Cost Lots Summary */}
+            {activeItemIds.length >= 2 &&
+              preview.records.some(
+                (r) =>
+                  r.acquisition_cost !== null &&
+                  r.acquisition_cost !== undefined &&
+                  r.acquisition_cost !== ""
+              ) && (() => {
+                const currency = (preview.records[0]?.currency || "USD").toUpperCase();
+                const avgCost = weightedAverage(preview.records, "acquisition_cost");
+                const fmt = (v: number) =>
+                  new Intl.NumberFormat("en-US", {
+                    style: "currency",
+                    currency,
+                    maximumFractionDigits: 2,
+                  }).format(v);
+                const lots = preview.records
+                  .filter(
+                    (r) =>
+                      r.acquisition_cost !== null &&
+                      r.acquisition_cost !== undefined &&
+                      r.acquisition_cost !== "" &&
+                      Number(r.quantity) > 0
+                  )
+                  .map((r) => `${r.quantity} × ${fmt(Number(r.acquisition_cost))}`);
+                return (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-emerald-500/[0.04] border-emerald-500/25 px-3 py-2 text-xs">
+                    <div>
+                      <p className="font-medium text-foreground">
+                        Acquisition cost lots preserved
+                      </p>
+                      <p className="text-[11px] text-muted-foreground">
+                        {lots.join(" + ")}
+                      </p>
+                    </div>
+                    {avgCost !== null && (
+                      <div className="text-right tabular-nums">
+                        <p className="text-[11px] text-muted-foreground">
+                          Weighted Avg Cost
+                        </p>
+                        <p className="font-semibold text-emerald-700 dark:text-emerald-300">
+                          {fmt(avgCost)} / card
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
             {/* Plain-English Conflict Warning if any */}
             {preview.conflicts.length > 0 && (

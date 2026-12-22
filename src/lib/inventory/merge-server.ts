@@ -158,7 +158,7 @@ export async function loadMergeMarketplaceListings(
     const { data, error } = await supabase
       .from("marketplace_listings")
       .select(
-        "id, inventory_item_id, connection_id, title, status, quantity, external_listing_id, connection:marketplace_connections(provider, account_identifier, shop_domain)"
+        "id, inventory_item_id, connection_id, title, status, quantity, external_listing_id, last_error, sku, connection:marketplace_connections(provider, account_identifier, shop_domain)"
       )
       .eq("business_id", businessId)
       .in("inventory_item_id", itemIds);
@@ -193,6 +193,8 @@ export async function loadMergeMarketplaceListings(
             : Number(row.quantity),
         external_listing_id:
           (row.external_listing_id as string | null) ?? null,
+        last_error: (row.last_error as string | null) ?? null,
+        sku: (row.sku as string | null) ?? null,
       };
     });
   } catch {

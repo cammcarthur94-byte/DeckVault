@@ -135,6 +135,7 @@ export async function POST(request: Request) {
         { status: 409 }
       );
     }
+
   } catch (error) {
     return NextResponse.json(
       {
@@ -205,7 +206,35 @@ export async function POST(request: Request) {
   }
 
   const canonicalId = String(result.canonicalInventoryItemId || "");
+  const mergeId = result.mergeId ? String(result.mergeId) : null;
   const duplicateRequest = Boolean(result.duplicate_request);
+
+  // Preserve original acquisition cost lots so profit calculations keep full per-lot history
+  if (!duplicateRequest && canonicalId && mergeId && preview?.records?.length) {
+    const lotRows = preview.records
+      .filter((rec) => Number(rec.quantity ?? 0) > 0)
+      .map((rec) => ({
+        business_id: businessId,
+        inventory_item_id: canonicalId,
+        source_inventory_item_id: rec.id,
+        source_merge_id: mergeId,
+        quantity: Math.max(0, Math.floor(Number(rec.quantity ?? 0))),
+        unit_cost:
+          rec.acquisition_cost !== null &&
+          rec.acquisition_cost !== undefined &&
+          rec.acquisition_cost !== ""
+            ? Number(rec.acquisition_cost)
+            : null,
+        currency: (rec.currency || "USD").toUpperCase(),
+        source_sku: rec.sku,
+      }));
+    if (lotRows.length > 0) {
+      await supabase
+        .from("inventory_cost_lots")
+        .insert(lotRows)
+        .then(() => undefined, () => undefined);
+    }
+  }
   let sync:
     | {
         ok: boolean;

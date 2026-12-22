@@ -4,6 +4,7 @@ import { AlertTriangle } from "lucide-react";
 import { getTenantContext } from "@/lib/tenant/context";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { DuplicateManagementView } from "@/components/inventory/duplicate-management-view";
+import { RecentCombinesPanel } from "@/components/inventory/recent-combines-panel";
 import { PageHeader } from "@/components/shared/page-header";
 import { PageLoadingSkeleton } from "@/components/shared/loading-skeleton";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -50,6 +51,7 @@ async function FindDuplicatesContent() {
         ]}
       />
       <DuplicateManagementView locations={locations ?? []} standalone />
+      <RecentCombinesPanel />
     </div>
   );
 }

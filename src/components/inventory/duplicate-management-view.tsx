@@ -217,13 +217,25 @@ export function DuplicateManagementView({
     });
   }, [groups, search]);
 
+  // Only Exact Match groups with every record selected can be combined in bulk.
+  const isBulkEligible = (group: CompatibleDuplicateGroup): boolean => {
+    if (group.matchStatus !== "exact_match") return false;
+    const chosen = selections[group.key] ?? group.records.map((r) => r.id);
+    return chosen.length >= 2 && chosen.length === group.records.length;
+  };
+
+  const bulkEligibleVisibleGroups = useMemo(
+    () => visibleGroups.filter((group) => isBulkEligible(group)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [visibleGroups, selections]
+  );
+
   const selectedBulkGroups = useMemo(
     () =>
-      groups.filter((group) => {
-        if (!bulkSelectedKeys.has(group.key)) return false;
-        const chosen = selections[group.key] ?? group.records.map((r) => r.id);
-        return chosen.length >= 2;
-      }),
+      groups.filter(
+        (group) => bulkSelectedKeys.has(group.key) && isBulkEligible(group)
+      ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [groups, bulkSelectedKeys, selections]
   );
 
@@ -255,11 +267,12 @@ export function DuplicateManagementView({
   }
 
   function toggleAllBulkGroups() {
-    setBulkSelectedKeys((prev) => {
-      if (prev.size === visibleGroups.length && visibleGroups.length > 0) {
-        return new Set();
-      }
-      return new Set(visibleGroups.map((group) => group.key));
+    setBulkSelectedKeys(() => {
+      const eligibleKeys = bulkEligibleVisibleGroups.map((group) => group.key);
+      const allSelected =
+        eligibleKeys.length > 0 &&
+        eligibleKeys.every((key) => bulkSelectedKeys.has(key));
+      return allSelected ? new Set() : new Set(eligibleKeys);
     });
   }
 
@@ -569,18 +582,23 @@ export function DuplicateManagementView({
                 />
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <label className="flex cursor-pointer items-center gap-2 rounded-md border bg-muted/30 px-2.5 py-1.5 text-xs font-medium">
+                <label
+                  className="flex cursor-pointer items-center gap-2 rounded-md border bg-muted/30 px-2.5 py-1.5 text-xs font-medium"
+                  title="Only Exact Match groups can be combined in bulk."
+                >
                   <input
                     type="checkbox"
                     checked={
-                      visibleGroups.length > 0 &&
-                      visibleGroups.every((g) => bulkSelectedKeys.has(g.key))
+                      bulkEligibleVisibleGroups.length > 0 &&
+                      bulkEligibleVisibleGroups.every((g) =>
+                        bulkSelectedKeys.has(g.key)
+                      )
                     }
-                    disabled={visibleGroups.length === 0}
+                    disabled={bulkEligibleVisibleGroups.length === 0}
                     onChange={toggleAllBulkGroups}
-                    aria-label="Select all visible duplicate groups"
+                    aria-label="Select all exact match duplicate groups"
                   />
-                  Select all ({visibleGroups.length})
+                  Select all exact matches ({bulkEligibleVisibleGroups.length})
                 </label>
                 <Button
                   type="button"
@@ -640,10 +658,15 @@ export function DuplicateManagementView({
                       <input
                         type="checkbox"
                         checked={bulkSelectedKeys.has(group.key)}
-                        disabled={!canCombineGroup}
+                        disabled={!canCombineGroup || group.matchStatus !== "exact_match"}
                         onChange={() => toggleBulkGroup(group.key)}
                         aria-label={`Select ${group.cardName} for bulk combine`}
-                        className="h-4 w-4 shrink-0 cursor-pointer accent-primary"
+                        title={
+                          group.matchStatus === "exact_match"
+                            ? "Select for bulk combine"
+                            : "Only Exact Match groups can be combined in bulk. Combine this group individually."
+                        }
+                        className="h-4 w-4 shrink-0 cursor-pointer accent-primary disabled:cursor-not-allowed disabled:opacity-40"
                       />
 
                       {/* Card Thumbnail */}
