@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildCompatibleDuplicateGroups,
   buildMergePreview,
   buildPotentialDuplicateGroups,
   calculateCombinedQuantities,
   findMergeConflicts,
+  formatPlainConflictMessages,
   getBulkEligibleDuplicateGroups,
   getRecordLocationLines,
+  partitionSelectionForCombine,
   summarizePotentialDuplicates,
   weightedAverage,
   type MergeInventoryRecord,
@@ -431,14 +434,21 @@ describe("potential duplicate finder", () => {
 
   it("marks records with missing attributes as needs review", () => {
     const [group] = buildPotentialDuplicateGroups([
-      record("a", { rarity: null, card_number: null }),
-      record("b", { rarity: null, card_number: null }),
+      record("a", { rarity: null, card_number: null, card_catalog_id: "cat-missing" }),
+      record("b", { rarity: null, card_number: null, card_catalog_id: "cat-missing" }),
     ]);
     expect(group.matchStatus).toBe("needs_review");
     expect(group.missingFields).toContain("Rarity");
     expect(group.missingFields).toContain("Collector number");
-    expect(group.verifiedIdentifier).toBe(false);
     expect(getBulkEligibleDuplicateGroups([group])).toEqual([]);
+  });
+
+  it("never groups records by card name alone when catalog ID and set/number are missing", () => {
+    const groups = buildPotentialDuplicateGroups([
+      record("a", { set_name: "Base Set", card_number: null, card_catalog_id: null }),
+      record("b", { set_name: "Base Set", card_number: null, card_catalog_id: null }),
+    ]);
+    expect(groups).toHaveLength(0);
   });
 
   it("does not group by card name alone across different sets or numbers", () => {
@@ -485,5 +495,105 @@ describe("potential duplicate finder", () => {
     const pikachu = groups.find((g) => g.records.some((r) => r.id === "a"));
     expect(pikachu?.records.find((r) => r.id === "a")?.marketplace_listings).toHaveLength(1);
     expect(getBulkEligibleDuplicateGroups(groups)).toHaveLength(1);
+  });
+});
+
+describe("compatible duplicate grouping and mixed-selection partitioning", () => {
+  it("groups only strictly compatible records of 2+ and preserves locations and marketplace links", () => {
+    const items = [
+      record("p1", {
+        card_name: "Pikachu",
+        quantity: 2,
+        allocations: [
+          { location_id: "loc-1", quantity: 2, location: { id: "loc-1", code: "BIN-A", path: "BIN-A" } },
+        ],
+      }),
+      record("p2", {
+        card_name: "Pikachu",
+        quantity: 3,
+        allocations: [
+          { location_id: "loc-2", quantity: 3, location: { id: "loc-2", code: "BIN-B", path: "BIN-B" } },
+        ],
+      }),
+      // Incompatible finish — must NOT be placed in the Pikachu Nonfoil group
+      record("p3", { card_name: "Pikachu", finish: "Holofoil", quantity: 1 }),
+      // Single unique card — must NOT produce a duplicate group
+      record("u1", { card_name: "Charizard", card_number: "006", quantity: 1 }),
+    ];
+    const listings = [
+      listing("l-1", "p1", { provider: "ebay" }),
+      listing("l-2", "p2", { provider: "shopify" }),
+    ];
+
+    const groups = buildCompatibleDuplicateGroups(items, listings);
+    expect(groups).toHaveLength(1);
+    expect(groups[0].cardName).toBe("Pikachu");
+    expect(groups[0].recordCount).toBe(2);
+    expect(groups[0].combinedQuantity).toBe(5);
+    expect(groups[0].locationCount).toBe(2);
+    expect(groups[0].marketplaceListingCount).toBe(2);
+    expect(groups[0].matchStatus).toBe("exact_match");
+  });
+
+  it("never groups by card name alone in compatible duplicate groups", () => {
+    const groups = buildCompatibleDuplicateGroups([
+      record("a", { set_name: null, card_number: null, card_catalog_id: null }),
+      record("b", { set_name: null, card_number: null, card_catalog_id: null }),
+    ]);
+    expect(groups).toHaveLength(0);
+  });
+
+  it("automatically separates mixed selections into compatible groups, near-misses, and unmatched records", () => {
+    const result = partitionSelectionForCombine([
+      // Compatible group 1: Pikachu Nonfoil NM
+      record("p1", { card_name: "Pikachu", quantity: 2 }),
+      record("p2", { card_name: "Pikachu", quantity: 1 }),
+      // Compatible group 2: Eevee Common NM
+      record("e1", { card_name: "Eevee", card_number: "133", quantity: 4 }),
+      record("e2", { card_name: "Eevee", card_number: "133", quantity: 2 }),
+      // Near-miss: Charizard with different finishes & conditions
+      record("c1", {
+        card_name: "Charizard",
+        card_number: "006",
+        finish: "Holofoil",
+        condition: "near_mint",
+      }),
+      record("c2", {
+        card_name: "Charizard",
+        card_number: "006",
+        finish: "Reverse Holo",
+        condition: "lightly_played",
+      }),
+      // Standalone unmatched record
+      record("s1", { card_name: "Mewtwo", card_number: "150", quantity: 1 }),
+    ]);
+
+    expect(result.isMixedSelection).toBe(true);
+    expect(result.totalSelected).toBe(7);
+    expect(result.compatibleGroups).toHaveLength(2);
+    expect(result.combinableRecordCount).toBe(4);
+    expect(result.nearMissGroups).toHaveLength(1);
+    expect(result.nearMissGroups[0].cardName).toBe("Charizard");
+    expect(result.nearMissGroups[0].reasons).toContain(
+      "These cards have different finishes."
+    );
+    expect(result.nearMissGroups[0].reasons).toContain(
+      "These cards have different conditions."
+    );
+    expect(result.unmatchedRecords.map((r) => r.id)).toEqual(["s1"]);
+  });
+
+  it("formats plain-English conflict messages without exposing internal SKUs or IDs", () => {
+    const conflicts = findMergeConflicts([
+      record("a", { set_name: "Base Set", finish: "Nonfoil", condition: "near_mint" }),
+      record("b", { set_name: "Jungle", finish: "Holofoil", condition: "heavily_played" }),
+    ]);
+    const messages = formatPlainConflictMessages(conflicts);
+    expect(messages).toContain("These cards have different sets.");
+    expect(messages).toContain("These cards have different finishes.");
+    expect(messages).toContain("These cards have different conditions.");
+    for (const msg of messages) {
+      expect(msg).not.toContain("SKU-");
+    }
   });
 });

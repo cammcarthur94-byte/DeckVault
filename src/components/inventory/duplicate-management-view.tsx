@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import Link from "next/link";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -10,6 +11,7 @@ import {
   Copy,
   GitMerge,
   Image as ImageIcon,
+  Layers,
   Loader2,
   MapPin,
   RefreshCw,
@@ -17,26 +19,17 @@ import {
   Store,
 } from "lucide-react";
 import type {
+  CompatibleDuplicateGroup,
   MergeInventoryRecord,
   MergeLocationStrategy,
-  PotentialDuplicateGroup,
 } from "@/lib/inventory/merge";
-import {
-  DUPLICATE_MATCH_LABELS,
-  getBulkEligibleDuplicateGroups,
-  getRecordLocationLines,
-  normalizeMergeValue,
-  type DuplicateSummary,
-} from "@/lib/inventory/merge";
+import { getRecordLocationLines } from "@/lib/inventory/merge";
 import { formatConditionLabel } from "@/components/scanning/types";
+import { CombineCardsDialog } from "@/components/inventory/combine-cards-dialog";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardHeader,
-} from "@/components/ui/card";
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -63,6 +56,14 @@ interface LocationOption {
   path: string;
 }
 
+interface CompatibleSummary {
+  compatibleGroups: number;
+  recordsInvolved: number;
+  combinedQuantity: number;
+  exactMatchGroups: number;
+  missingDetailsGroups: number;
+}
+
 interface BulkFailure {
   card: string;
   error: string;
@@ -78,17 +79,11 @@ interface BulkCombineResult {
 interface DuplicateManagementViewProps {
   locations: LocationOption[];
   refreshToken?: number;
-  onBack: () => void;
-  onReviewCombine: (itemIds: string[]) => void;
-  onInventoryChanged: () => void | Promise<void>;
+  standalone?: boolean;
+  onBack?: () => void;
+  onReviewCombine?: (itemIds: string[]) => void;
+  onInventoryChanged?: () => void | Promise<void>;
 }
-
-const STATUS_FILTER_ITEMS: Record<string, string> = {
-  all: "All Match Types",
-  exact_match: "Exact Match",
-  needs_review: "Needs Review",
-  not_compatible: "Not Compatible",
-};
 
 function makeRequestKey(): string {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
@@ -112,187 +107,48 @@ function formatMoney(value: unknown, currency?: string | null): string {
   }
 }
 
-function matchBadgeClass(status: PotentialDuplicateGroup["matchStatus"]): string {
+function locationLinesText(record: MergeInventoryRecord): string {
+  const lines = getRecordLocationLines(record);
+  if (lines.length === 0) return "Unassigned";
+  return lines.map((line) => `${line.code} (${line.quantity})`).join(" · ");
+}
+
+function matchBadgeClass(status: CompatibleDuplicateGroup["matchStatus"]): string {
   if (status === "exact_match") {
     return "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
   }
-  if (status === "needs_review") {
-    return "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300";
-  }
-  return "border-destructive/30 bg-destructive/10 text-destructive";
-}
-
-function locationLinesText(record: MergeInventoryRecord): string {
-  const lines = getRecordLocationLines(record);
-  if (lines.length === 0) return "No stock in a location";
-  return lines
-    .map((line) => `${line.code} — ${line.quantity}`)
-    .join(" · ");
-}
-
-function recordValue(record: MergeInventoryRecord, field: string): string | null {
-  const value = (record as unknown as Record<string, unknown>)[field];
-  if (value === null || value === undefined) return null;
-  const text = String(value).trim();
-  return text.length > 0 ? text : null;
-}
-
-function RecordRow({
-  record,
-  group,
-  checked,
-  onToggle,
-}: {
-  record: MergeInventoryRecord;
-  group: PotentialDuplicateGroup;
-  checked: boolean;
-  onToggle: () => void;
-}) {
-  const first = group.records[0];
-  const conflictFields = new Set(group.conflicts.map((conflict) => conflict.field));
-  const listings = record.marketplace_listings ?? [];
-  const differs = (field: string) =>
-    conflictFields.has(field) &&
-    normalizeMergeValue(recordValue(record, field)) !==
-      normalizeMergeValue(recordValue(first, field));
-
-  const attributeFields: Array<{ label: string; field: string; value: string | null }> = [
-    { label: "Condition", field: "condition", value: formatConditionLabel(record.condition || "near_mint") },
-    { label: "Finish", field: "finish", value: recordValue(record, "finish") ?? "Not set" },
-    { label: "Printing", field: "printing", value: recordValue(record, "printing") ?? "Not set" },
-    { label: "Rarity", field: "rarity", value: recordValue(record, "rarity") ?? "Not set" },
-    { label: "Edition", field: "edition", value: recordValue(record, "edition") ?? "Not set" },
-    { label: "Language", field: "language", value: (record.language || "Not set").toUpperCase() },
-    {
-      label: "Grading",
-      field: "grading_status",
-      value:
-        [record.grading_company, record.grade_value, record.grading_status]
-          .filter((part) => part && String(part).trim().length > 0)
-          .join(" ") || "Ungraded",
-    },
-  ];
-
-  return (
-    <div
-      className={cn(
-        "rounded-lg border p-3 text-xs transition-colors",
-        checked ? "border-primary/40 bg-primary/5" : "bg-background"
-      )}
-    >
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <label className="flex min-w-0 flex-1 cursor-pointer items-start gap-2.5">
-          <input
-            type="checkbox"
-            className="mt-0.5"
-            checked={checked}
-            onChange={onToggle}
-            aria-label={`Include ${record.sku} in combine`}
-          />
-          <span className="min-w-0">
-            <span className="flex flex-wrap items-center gap-2">
-              <span className="font-mono text-[11px] font-medium">{record.sku}</span>
-              {record.id === first.id && (
-                <span className="rounded-full border px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                  First record (becomes canonical by default)
-                </span>
-              )}
-            </span>
-            <span className="mt-1 block text-sm font-semibold">
-              Qty {record.quantity}
-              {record.reserved_quantity > 0
-                ? ` · ${record.reserved_quantity} reserved`
-                : ""}
-              {record.sold_quantity && record.sold_quantity > 0
-                ? ` · ${record.sold_quantity} sold`
-                : ""}
-            </span>
-          </span>
-        </label>
-        <div className="text-right">
-          <p className="text-[11px] text-muted-foreground">Acquisition</p>
-          <p className="font-medium tabular-nums">
-            Cost {formatMoney(record.acquisition_cost, record.currency)}
-          </p>
-          <p className="text-[11px] text-muted-foreground">
-            Market {formatMoney(record.estimated_market_value, record.currency)} ·
-            List {formatMoney(record.listing_price, record.currency)}
-          </p>
-        </div>
-      </div>
-
-      <dl className="mt-2.5 grid grid-cols-2 gap-x-3 gap-y-1.5 sm:grid-cols-4">
-        {attributeFields.map((entry) => (
-          <div key={entry.field}>
-            <dt className="text-[10px] uppercase tracking-wide text-muted-foreground">
-              {entry.label}
-            </dt>
-            <dd
-              className={cn(
-                "truncate",
-                differs(entry.field) &&
-                  "rounded bg-amber-500/15 px-1 font-semibold text-amber-800 dark:text-amber-300"
-              )}
-              title={differs(entry.field) ? "Differs from the first record" : undefined}
-            >
-              {entry.value}
-            </dd>
-          </div>
-        ))}
-      </dl>
-
-      <div className="mt-2.5 flex flex-wrap items-start gap-x-4 gap-y-1.5 border-t pt-2 text-[11px] text-muted-foreground">
-        <span className="flex items-start gap-1">
-          <MapPin className="mt-0.5 h-3 w-3 shrink-0" />
-          <span>
-            <span className="font-medium text-foreground">Locations:</span>{" "}
-            {locationLinesText(record)}
-          </span>
-        </span>
-        <span className="flex items-start gap-1">
-          <Store className="mt-0.5 h-3 w-3 shrink-0" />
-          <span>
-            <span className="font-medium text-foreground">Marketplace:</span>{" "}
-            {listings.length === 0
-              ? "Not listed"
-              : listings
-                  .map(
-                    (listing) =>
-                      `${(listing.provider || "marketplace").toUpperCase()} · ${
-                        listing.account_identifier || listing.shop_domain || "account"
-                      } · Qty ${listing.quantity ?? 0} · ${
-                        (listing.status || "unknown").replace(/_/g, " ")
-                      }`
-                  )
-                  .join(" | ")}
-          </span>
-        </span>
-      </div>
-    </div>
-  );
+  return "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300";
 }
 
 export function DuplicateManagementView({
   locations,
   refreshToken = 0,
+  standalone = false,
   onBack,
   onReviewCombine,
   onInventoryChanged,
 }: DuplicateManagementViewProps) {
-  const [groups, setGroups] = useState<PotentialDuplicateGroup[]>([]);
-  const [summary, setSummary] = useState<DuplicateSummary | null>(null);
+  const [groups, setGroups] = useState<CompatibleDuplicateGroup[]>([]);
+  const [summary, setSummary] = useState<CompatibleSummary | null>(null);
   const [selections, setSelections] = useState<Record<string, string[]>>({});
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(new Set());
+  const [showInternalIds, setShowInternalIds] = useState<Set<string>>(new Set());
   const [bulkSelectedKeys, setBulkSelectedKeys] = useState<Set<string>>(new Set());
   const [search, setSearch] = useState("");
-  const [statusFilter, setStatusFilter] = useState("all");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [info, setInfo] = useState<string | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
+
+  // Standalone combine preview dialog state
+  const [activeCombineIds, setActiveCombineIds] = useState<string[]>([]);
+
+  // Bulk combine confirmation dialog state
   const [bulkOpen, setBulkOpen] = useState(false);
   const [bulkStrategy, setBulkStrategy] = useState<MergeLocationStrategy>("keep");
   const [bulkDestinationId, setBulkDestinationId] = useState("");
   const [bulkRunning, setBulkRunning] = useState(false);
+  const [bulkProgress, setBulkProgress] = useState<{ done: number; total: number } | null>(null);
   const [bulkResult, setBulkResult] = useState<BulkCombineResult | null>(null);
   const [bulkError, setBulkError] = useState<string | null>(null);
 
@@ -303,20 +159,26 @@ export function DuplicateManagementView({
       .then(({ ok, json }) => {
         if (cancelled) return;
         if (!ok) {
-          setError(json.error || "Could not search for duplicate records.");
+          setError(json.error || "Could not scan inventory for duplicates.");
           setLoading(false);
           return;
         }
-        const loaded: PotentialDuplicateGroup[] = Array.isArray(json.groups)
-          ? json.groups
+        const loaded: CompatibleDuplicateGroup[] = Array.isArray(json.compatibleGroups)
+          ? json.compatibleGroups
           : [];
         setGroups(loaded);
-        setSummary(json.summary ?? null);
+        setSummary(
+          json.compatibleSummary ?? {
+            compatibleGroups: loaded.length,
+            recordsInvolved: loaded.reduce((sum, g) => sum + g.recordCount, 0),
+            combinedQuantity: loaded.reduce((sum, g) => sum + g.combinedQuantity, 0),
+            exactMatchGroups: loaded.filter((g) => g.matchStatus === "exact_match").length,
+            missingDetailsGroups: loaded.filter((g) => g.matchStatus === "needs_review").length,
+          }
+        );
         const nextSelections: Record<string, string[]> = {};
         for (const group of loaded) {
-          nextSelections[group.key] = Array.isArray(group.suggestedIds)
-            ? group.suggestedIds
-            : [];
+          nextSelections[group.key] = group.records.map((r) => r.id);
         }
         setSelections(nextSelections);
         setBulkSelectedKeys((current) => {
@@ -328,7 +190,7 @@ export function DuplicateManagementView({
       })
       .catch(() => {
         if (cancelled) return;
-        setError("Network error while searching for duplicate records.");
+        setError("Network error while scanning inventory for duplicates.");
         setLoading(false);
       });
     return () => {
@@ -336,30 +198,34 @@ export function DuplicateManagementView({
     };
   }, [refreshToken, reloadToken]);
 
-  const exactMatchGroups = useMemo(
-    () => getBulkEligibleDuplicateGroups(groups),
-    [groups]
-  );
-
   const visibleGroups = useMemo(() => {
     const query = search.trim().toLowerCase();
+    if (!query) return groups;
     return groups.filter((group) => {
-      if (statusFilter !== "all" && group.matchStatus !== statusFilter) return false;
-      if (!query) return true;
       const haystack = [
-        group.label,
-        ...group.records.flatMap((record) => [
-          record.card_name,
-          record.set_name ?? "",
-          record.card_number ?? "",
-          record.sku,
-        ]),
+        group.cardName,
+        group.setName ?? "",
+        group.cardNumber ?? "",
+        group.rarity ?? "",
+        group.finish ?? "",
+        group.condition ?? "",
+        group.gameSlug,
       ]
         .join(" ")
         .toLowerCase();
       return haystack.includes(query);
     });
-  }, [groups, search, statusFilter]);
+  }, [groups, search]);
+
+  const selectedBulkGroups = useMemo(
+    () =>
+      groups.filter((group) => {
+        if (!bulkSelectedKeys.has(group.key)) return false;
+        const chosen = selections[group.key] ?? group.records.map((r) => r.id);
+        return chosen.length >= 2;
+      }),
+    [groups, bulkSelectedKeys, selections]
+  );
 
   function toggleExpanded(groupKey: string) {
     setExpandedKeys((prev) => {
@@ -390,32 +256,51 @@ export function DuplicateManagementView({
 
   function toggleAllBulkGroups() {
     setBulkSelectedKeys((prev) => {
-      if (prev.size === exactMatchGroups.length && exactMatchGroups.length > 0) {
+      if (prev.size === visibleGroups.length && visibleGroups.length > 0) {
         return new Set();
       }
-      return new Set(exactMatchGroups.map((group) => group.key));
+      return new Set(visibleGroups.map((group) => group.key));
     });
   }
 
+  function openCombineForGroup(group: CompatibleDuplicateGroup) {
+    const selectedIds = selections[group.key] ?? group.records.map((r) => r.id);
+    if (selectedIds.length < 2) return;
+    if (onReviewCombine && !standalone) {
+      onReviewCombine(selectedIds);
+    } else {
+      setActiveCombineIds(selectedIds);
+    }
+  }
+
   async function handleBulkCombine() {
-    if (bulkRunning) return;
-    const selectedGroups = exactMatchGroups.filter((group) =>
-      bulkSelectedKeys.has(group.key)
-    );
-    if (selectedGroups.length === 0) return;
+    if (bulkRunning || selectedBulkGroups.length === 0) return;
     if (bulkStrategy === "single" && !bulkDestinationId) {
-      setBulkError("Choose a destination location for all combined stock.");
+      setBulkError("Choose a destination location to move all stock into.");
       return;
     }
+
     setBulkRunning(true);
     setBulkError(null);
+    setBulkProgress({ done: 0, total: selectedBulkGroups.length });
+
     const failed: BulkFailure[] = [];
     const syncIssues: BulkFailure[] = [];
     let succeeded = 0;
-    for (const group of selectedGroups) {
-      const cardName = group.label || "Duplicate group";
+
+    for (let i = 0; i < selectedBulkGroups.length; i += 1) {
+      const group = selectedBulkGroups[i];
+      const itemIds = selections[group.key] ?? group.records.map((r) => r.id);
+      const cardLabel = [
+        group.cardName,
+        group.setName,
+        group.cardNumber ? `#${group.cardNumber}` : null,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+
       try {
-        const itemIds = group.suggestedIds;
+        // Fresh server preview ensures quantities and compatibility are still valid
         const previewRes = await fetch("/api/inventory/merge/preview", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -431,14 +316,15 @@ export function DuplicateManagementView({
         const preview = previewJson.preview;
         if (!previewRes.ok || !preview?.canCombine) {
           failed.push({
-            card: cardName,
+            card: cardLabel,
             error:
               previewJson.error ||
-              preview?.conflicts?.[0]?.label ||
-              "Preview is no longer valid. Refresh and review the group again.",
+              "This group changed or is no longer compatible. Refresh and review it individually.",
           });
+          setBulkProgress({ done: i + 1, total: selectedBulkGroups.length });
           continue;
         }
+
         const expected = Object.fromEntries(
           (preview.records as MergeInventoryRecord[]).map((record) => [
             record.id,
@@ -448,6 +334,8 @@ export function DuplicateManagementView({
             },
           ])
         );
+
+        // Each compatible group is combined in its own atomic transaction
         const mergeRes = await fetch("/api/inventory/merge", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -464,29 +352,31 @@ export function DuplicateManagementView({
         const mergeJson = await mergeRes.json().catch(() => ({}));
         if (!mergeRes.ok) {
           failed.push({
-            card: cardName,
+            card: cardLabel,
             error: mergeJson.error || "Could not combine this group.",
           });
-          continue;
-        }
-        succeeded += 1;
-        if (mergeJson.sync && !mergeJson.sync.ok) {
-          syncIssues.push({
-            card: cardName,
-            error:
-              mergeJson.sync.error ||
-              "Marketplace synchronization needs attention. Retry from marketplace Sync Activity.",
-          });
+        } else {
+          succeeded += 1;
+          if (mergeJson.sync && !mergeJson.sync.ok) {
+            syncIssues.push({
+              card: cardLabel,
+              error:
+                mergeJson.sync.error ||
+                "Marketplace sync needs attention. Retry from Sync Activity.",
+            });
+          }
         }
       } catch {
         failed.push({
-          card: cardName,
+          card: cardLabel,
           error: "Network error while combining this group.",
         });
       }
+      setBulkProgress({ done: i + 1, total: selectedBulkGroups.length });
     }
+
     setBulkResult({
-      total: selectedGroups.length,
+      total: selectedBulkGroups.length,
       succeeded,
       failed,
       syncIssues,
@@ -494,199 +384,209 @@ export function DuplicateManagementView({
     setBulkSelectedKeys(new Set());
     setBulkOpen(false);
     setBulkRunning(false);
-    await onInventoryChanged();
+    setBulkProgress(null);
+    if (onInventoryChanged) {
+      await onInventoryChanged();
+    }
     setReloadToken((value) => value + 1);
   }
 
-  const bulkSelectedCount = exactMatchGroups.filter((group) =>
-    bulkSelectedKeys.has(group.key)
-  ).length;
-
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2">
-            <Button type="button" size="sm" variant="ghost" className="h-8 -ml-2" onClick={onBack}>
-              <ArrowLeft className="mr-1.5 h-3.5 w-3.5" />
-              Back to Inventory
-            </Button>
-          </div>
-          <h2 className="flex items-center gap-2 text-lg font-semibold tracking-tight">
-            <Copy className="h-4 w-4" />
-            Find Duplicate Cards
-          </h2>
-          <p className="max-w-3xl text-xs text-muted-foreground">
-            Potential duplicates are grouped by game, set, collector number, and
-            variant attributes. Nothing is merged automatically. Review each group,
-            exclude records you want to keep separate, and choose how locations
-            should be handled before combining.
-          </p>
-        </div>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        {standalone ? (
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className="h-8 -ml-2"
+            nativeButton={false}
+            render={<Link href="/inventory" />}
+          >
+            <ArrowLeft className="mr-1.5 h-3.5 w-3.5" />
+            Back to Inventory
+          </Button>
+        ) : onBack ? (
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className="h-8 -ml-2"
+            onClick={onBack}
+          >
+            <ArrowLeft className="mr-1.5 h-3.5 w-3.5" />
+            Back to Inventory
+          </Button>
+        ) : (
+          <div />
+        )}
         <Button
           type="button"
           size="sm"
           variant="outline"
           className="h-8"
-          onClick={() => setReloadToken((value) => value + 1)}
+          onClick={() => {
+            setLoading(true);
+            setReloadToken((value) => value + 1);
+          }}
           disabled={loading}
         >
           <RefreshCw className={cn("mr-1.5 h-3.5 w-3.5", loading && "animate-spin")} />
-          Refresh
+          Rescan Inventory
         </Button>
       </div>
+
+      {info && (
+        <Alert>
+          <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+          <AlertDescription className="text-xs">{info}</AlertDescription>
+        </Alert>
+      )}
 
       {bulkResult && (
         <Alert variant={bulkResult.failed.length > 0 ? "destructive" : undefined}>
           {bulkResult.failed.length > 0 ? (
             <AlertTriangle className="h-4 w-4" />
           ) : (
-            <CheckCircle2 className="h-4 w-4" />
+            <CheckCircle2 className="h-4 w-4 text-emerald-600" />
           )}
           <AlertTitle className="text-sm">
-            Combined {bulkResult.succeeded} of {bulkResult.total} duplicate group(s).
+            Combined {bulkResult.succeeded} of {bulkResult.total} duplicate group
+            {bulkResult.total === 1 ? "" : "s"}.
           </AlertTitle>
-          <AlertDescription className="space-y-1 text-xs">
-            {bulkResult.failed.map((failure) => (
-              <p key={`${failure.card}-${failure.error}`}>
-                {failure.card}: {failure.error}
-              </p>
-            ))}
-            {bulkResult.syncIssues.map((issue) => (
-              <p key={`${issue.card}-sync`}>
-                {issue.card}: {issue.error}
-              </p>
-            ))}
-          </AlertDescription>
+          {(bulkResult.failed.length > 0 || bulkResult.syncIssues.length > 0) && (
+            <AlertDescription className="space-y-1 text-xs">
+              {bulkResult.failed.map((failure) => (
+                <p key={`${failure.card}-${failure.error}`}>
+                  {failure.card}: {failure.error}
+                </p>
+              ))}
+              {bulkResult.syncIssues.map((issue) => (
+                <p key={`${issue.card}-sync`}>
+                  {issue.card}: {issue.error}
+                </p>
+              ))}
+            </AlertDescription>
+          )}
         </Alert>
       )}
 
       {error && (
         <Alert variant="destructive">
           <AlertTriangle className="h-4 w-4" />
-          <AlertTitle className="text-sm">Could not find duplicates</AlertTitle>
+          <AlertTitle className="text-sm">Could not load duplicates</AlertTitle>
           <AlertDescription className="text-xs">{error}</AlertDescription>
         </Alert>
       )}
 
       {!loading && summary && (
-        <section aria-label="Duplicate summary" className="grid grid-cols-2 gap-2.5 xl:grid-cols-4">
+        <section
+          aria-label="Duplicate summary"
+          className="grid grid-cols-1 gap-2.5 sm:grid-cols-3"
+        >
           <MetricCard
             compact
-            label="Duplicate Groups"
-            value={summary.duplicateGroups.toLocaleString()}
-            subtext={`${summary.exactMatchGroups} exact match · ${summary.notCompatibleGroups} not compatible`}
+            label="Compatible Groups"
+            value={summary.compatibleGroups.toLocaleString()}
+            subtext={
+              summary.compatibleGroups === 0
+                ? "Inventory is clean"
+                : `${summary.exactMatchGroups} exact match${summary.missingDetailsGroups > 0 ? ` · ${summary.missingDetailsGroups} missing details` : ""}`
+            }
             icon={<Copy className="h-3.5 w-3.5" />}
-            tone={summary.duplicateGroups > 0 ? "accent" : "default"}
+            tone={summary.compatibleGroups > 0 ? "accent" : "default"}
           />
           <MetricCard
             compact
-            label="Records Involved"
+            label="Records to Combine"
             value={summary.recordsInvolved.toLocaleString()}
-            subtext="Active inventory records in duplicate groups"
+            subtext="Identical printings across separate rows"
             icon={<GitMerge className="h-3.5 w-3.5" />}
           />
           <MetricCard
             compact
-            label="Combined Quantity"
+            label="Combined Units"
             value={summary.combinedQuantity.toLocaleString()}
-            subtext="Units in merge-ready records"
-            icon={<MapPin className="h-3.5 w-3.5" />}
-          />
-          <MetricCard
-            compact
-            label="Needs Review"
-            value={summary.needsReview.toLocaleString()}
-            subtext={
-              summary.needsReview > 0
-                ? "Review conflicts or missing attributes"
-                : "No groups need manual review"
-            }
-            icon={<AlertTriangle className="h-3.5 w-3.5" />}
-            tone={summary.needsReview > 0 ? "warning" : "default"}
+            subtext="Total quantity preserved across locations"
+            icon={<Layers className="h-3.5 w-3.5" />}
           />
         </section>
       )}
 
       {loading ? (
-        <div className="flex items-center justify-center gap-2 rounded-lg border border-dashed py-12 text-sm text-muted-foreground">
+        <div className="flex items-center justify-center gap-2 rounded-lg border border-dashed py-14 text-sm text-muted-foreground">
           <Loader2 className="h-4 w-4 animate-spin" />
-          Searching inventory for potential duplicates...
+          Scanning inventory for compatible duplicates...
         </div>
       ) : groups.length === 0 && !error ? (
         <Card className="shadow-xs">
-          <CardContent className="p-8 text-center">
-            <CheckCircle2 className="mx-auto h-6 w-6 text-emerald-600" />
-            <p className="mt-2 text-sm font-semibold">No potential duplicates found</p>
-            <p className="mt-1 text-xs text-muted-foreground">
-              Every active inventory record has a different game, card, set, or
-              collector number combination.
+          <CardContent className="p-10 text-center">
+            <CheckCircle2 className="mx-auto h-7 w-7 text-emerald-600" />
+            <p className="mt-2.5 text-sm font-semibold">
+              No compatible duplicate groups found
             </p>
-            <Button type="button" size="sm" variant="outline" className="mt-4" onClick={onBack}>
-              Back to Inventory
-            </Button>
+            <p className="mx-auto mt-1 max-w-md text-xs text-muted-foreground">
+              Every active inventory record has a unique combination of game, set,
+              collector number, rarity, finish, edition, language, condition, and
+              grading.
+            </p>
+            {standalone ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="mt-4"
+                nativeButton={false}
+                render={<Link href="/inventory" />}
+              >
+                Return to Inventory
+              </Button>
+            ) : onBack ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="mt-4"
+                onClick={onBack}
+              >
+                Return to Inventory
+              </Button>
+            ) : null}
           </CardContent>
         </Card>
       ) : (
         <Card className="shadow-xs">
           <CardHeader className="space-y-3 pb-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative min-w-[220px] flex-1">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="relative min-w-[240px] flex-1">
                 <Search className="absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted-foreground" />
                 <Input
                   className="h-8 pl-8 text-xs"
-                  placeholder="Search duplicate groups by card, set, number, or SKU..."
-                  aria-label="Search duplicate groups"
+                  placeholder="Filter by card name, set, collector number, finish, or condition..."
+                  aria-label="Filter duplicate groups"
                   value={search}
                   onChange={(event) => setSearch(event.target.value)}
                 />
               </div>
-              <div className="w-48">
-                <Select
-                  items={STATUS_FILTER_ITEMS}
-                  value={statusFilter}
-                  onValueChange={(value) => {
-                    if (value) setStatusFilter(value);
-                  }}
-                >
-                  <SelectTrigger className="h-8 w-full text-xs" aria-label="Filter duplicate match type">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {Object.entries(STATUS_FILTER_ITEMS).map(([value, label]) => (
-                      <SelectItem key={value} value={value}>
-                        {label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/30 px-3 py-2">
-              <label className="flex items-center gap-2 text-xs font-medium">
-                <input
-                  type="checkbox"
-                  checked={
-                    exactMatchGroups.length > 0 &&
-                    bulkSelectedCount === exactMatchGroups.length
-                  }
-                  disabled={exactMatchGroups.length === 0}
-                  onChange={toggleAllBulkGroups}
-                  aria-label="Select all exact match groups"
-                />
-                Select all exact match groups ({exactMatchGroups.length})
-              </label>
               <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs text-muted-foreground">
-                  {bulkSelectedCount} group(s) selected
-                </span>
+                <label className="flex cursor-pointer items-center gap-2 rounded-md border bg-muted/30 px-2.5 py-1.5 text-xs font-medium">
+                  <input
+                    type="checkbox"
+                    checked={
+                      visibleGroups.length > 0 &&
+                      visibleGroups.every((g) => bulkSelectedKeys.has(g.key))
+                    }
+                    disabled={visibleGroups.length === 0}
+                    onChange={toggleAllBulkGroups}
+                    aria-label="Select all visible duplicate groups"
+                  />
+                  Select all ({visibleGroups.length})
+                </label>
                 <Button
                   type="button"
                   size="sm"
-                  variant="outline"
                   className="h-8"
-                  disabled={bulkSelectedCount === 0}
+                  disabled={selectedBulkGroups.length === 0}
                   onClick={() => {
                     setBulkError(null);
                     setBulkStrategy("keep");
@@ -696,108 +596,138 @@ export function DuplicateManagementView({
                 >
                   <GitMerge className="mr-1.5 h-3.5 w-3.5" />
                   Combine Selected Groups
+                  {selectedBulkGroups.length > 0
+                    ? ` (${selectedBulkGroups.length})`
+                    : ""}
                 </Button>
               </div>
             </div>
           </CardHeader>
 
-          <CardContent className="space-y-3 pt-0">
+          <CardContent className="space-y-2.5 pt-0">
             {visibleGroups.length === 0 ? (
-              <div className="rounded-lg border border-dashed p-6 text-center text-xs text-muted-foreground">
-                No duplicate groups match this search or filter.
+              <div className="rounded-lg border border-dashed p-8 text-center text-xs text-muted-foreground">
+                No compatible duplicate groups match &ldquo;{search}&rdquo;.
               </div>
             ) : (
               visibleGroups.map((group) => {
-                const first = group.records[0];
                 const expanded = expandedKeys.has(group.key);
-                const selected = new Set(selections[group.key] ?? []);
-                const selectedCount = selected.size;
-                const isExact = group.matchStatus === "exact_match";
+                const selectedIds = new Set(
+                  selections[group.key] ?? group.records.map((r) => r.id)
+                );
+                const selectedRecords = group.records.filter((r) =>
+                  selectedIds.has(r.id)
+                );
+                const selectedQty = selectedRecords.reduce(
+                  (sum, r) => sum + Math.max(0, Number(r.quantity) || 0),
+                  0
+                );
+                const canCombineGroup = selectedRecords.length >= 2;
+                const showIds = showInternalIds.has(group.key);
+
                 return (
-                  <div key={group.key} className="overflow-hidden rounded-lg border">
-                    <div className="flex flex-wrap items-start gap-3 p-3.5">
-                      <div className="flex items-center gap-2">
-                        <input
-                          type="checkbox"
-                          checked={bulkSelectedKeys.has(group.key)}
-                          disabled={!isExact}
-                          onChange={() => toggleBulkGroup(group.key)}
-                          aria-label={`Select ${group.label} for bulk combine`}
-                          title={
-                            isExact
-                              ? "Include this exact match group in bulk combine"
-                              : "Only exact match groups can be bulk combined"
-                          }
-                        />
-                        <div className="flex h-16 w-11 shrink-0 items-center justify-center overflow-hidden rounded border bg-muted">
-                          {group.imageUrl ? (
-                            // eslint-disable-next-line @next/next/no-img-element
-                            <img
-                              src={group.imageUrl}
-                              alt={first?.card_name || "Card thumbnail"}
-                              className="h-full w-full object-cover"
-                            />
-                          ) : (
-                            <ImageIcon className="h-4 w-4 text-muted-foreground" />
-                          )}
-                        </div>
+                  <div
+                    key={group.key}
+                    className={cn(
+                      "overflow-hidden rounded-lg border transition-colors",
+                      bulkSelectedKeys.has(group.key)
+                        ? "border-primary/40 bg-primary/[0.02]"
+                        : "bg-card"
+                    )}
+                  >
+                    {/* Main Group Row */}
+                    <div className="flex flex-wrap items-center gap-3 p-3.5">
+                      <input
+                        type="checkbox"
+                        checked={bulkSelectedKeys.has(group.key)}
+                        disabled={!canCombineGroup}
+                        onChange={() => toggleBulkGroup(group.key)}
+                        aria-label={`Select ${group.cardName} for bulk combine`}
+                        className="h-4 w-4 shrink-0 cursor-pointer accent-primary"
+                      />
+
+                      {/* Card Thumbnail */}
+                      <div className="flex h-14 w-10 shrink-0 items-center justify-center overflow-hidden rounded border bg-muted">
+                        {group.imageUrl ? (
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img
+                            src={group.imageUrl}
+                            alt={group.cardName}
+                            className="h-full w-full object-cover"
+                          />
+                        ) : (
+                          <ImageIcon className="h-4 w-4 text-muted-foreground" />
+                        )}
                       </div>
 
+                      {/* Card Identity */}
                       <div className="min-w-0 flex-1 space-y-1">
                         <div className="flex flex-wrap items-center gap-2">
-                          <p className="text-sm font-semibold">{first?.card_name}</p>
-                          <Badge variant="outline" className={matchBadgeClass(group.matchStatus)}>
-                            {DUPLICATE_MATCH_LABELS[group.matchStatus]}
+                          <p className="truncate text-sm font-semibold">
+                            {group.cardName}
+                          </p>
+                          <Badge
+                            variant="outline"
+                            className={cn("text-[10px]", matchBadgeClass(group.matchStatus))}
+                          >
+                            {group.matchLabel}
                           </Badge>
-                          {group.missingFields.length > 0 && (
-                            <Badge variant="outline" className="border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300">
-                              Missing: {group.missingFields.join(", ")}
+                          {group.marketplaceListingCount > 0 && (
+                            <Badge variant="secondary" className="gap-1 text-[10px] font-normal">
+                              <Store className="h-2.5 w-2.5" />
+                              {group.marketplaceListingCount} listing
+                              {group.marketplaceListingCount === 1 ? "" : "s"}
                             </Badge>
                           )}
                         </div>
-                        <p className="text-xs text-muted-foreground">
+                        <p className="truncate text-xs text-muted-foreground">
                           {[
-                            first?.game_slug?.toUpperCase(),
-                            first?.set_name,
-                            first?.card_number ? `#${first.card_number}` : null,
+                            group.setName,
+                            group.cardNumber ? `#${group.cardNumber}` : null,
+                            formatConditionLabel(group.condition || "near_mint"),
+                            group.finish,
+                            group.rarity,
+                            group.edition,
+                            group.language?.toUpperCase(),
+                            group.gradingSummary,
                           ]
                             .filter(Boolean)
                             .join(" · ")}
                         </p>
-                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
-                          <span>
-                            <span className="font-semibold tabular-nums">{group.records.length}</span>{" "}
-                            record{group.records.length === 1 ? "" : "s"}
-                          </span>
-                          <span>
-                            <span className="font-semibold tabular-nums">{group.combinedQuantity}</span>{" "}
-                            combined qty
-                          </span>
-                          <span className="text-muted-foreground">
-                            {group.locationCount} location{group.locationCount === 1 ? "" : "s"}
-                          </span>
-                          <span className="text-muted-foreground">
-                            {group.verifiedIdentifier
-                              ? "Verified card identifier"
-                              : "Identifier needs review"}
-                          </span>
-                        </div>
-                        {group.conflicts.length > 0 && (
-                          <p className="text-[11px] text-amber-800 dark:text-amber-300">
-                            Differences:{" "}
-                            {group.conflicts
-                              .map((conflict) => conflict.label)
-                              .join(", ")}
-                          </p>
-                        )}
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-2">
+                      {/* Clean Group Metrics */}
+                      <div className="flex flex-wrap items-center gap-5 text-xs">
+                        <div className="text-center">
+                          <p className="font-semibold tabular-nums">
+                            {selectedRecords.length}
+                            {selectedRecords.length !== group.recordCount
+                              ? `/${group.recordCount}`
+                              : ""}
+                          </p>
+                          <p className="text-[11px] text-muted-foreground">Records</p>
+                        </div>
+                        <div className="text-center">
+                          <p className="font-semibold tabular-nums">{selectedQty}</p>
+                          <p className="text-[11px] text-muted-foreground">Combined Qty</p>
+                        </div>
+                        <div className="text-center">
+                          <p className="font-semibold tabular-nums">
+                            {group.locationCount}
+                          </p>
+                          <p className="text-[11px] text-muted-foreground">
+                            Location{group.locationCount === 1 ? "" : "s"}
+                          </p>
+                        </div>
+                      </div>
+
+                      {/* Row Actions */}
+                      <div className="flex items-center gap-1.5">
                         <Button
                           type="button"
                           size="sm"
                           variant="ghost"
-                          className="h-8"
+                          className="h-8 px-2 text-xs text-muted-foreground"
                           onClick={() => toggleExpanded(group.key)}
                           aria-expanded={expanded}
                         >
@@ -806,74 +736,124 @@ export function DuplicateManagementView({
                           ) : (
                             <ChevronRight className="mr-1 h-3.5 w-3.5" />
                           )}
-                          {expanded ? "Hide details" : "Review"}
+                          Details
                         </Button>
                         <Button
                           type="button"
                           size="sm"
-                          variant="outline"
                           className="h-8"
-                          disabled={selectedCount < 2}
-                          onClick={() => {
-                            const selectedIds = group.records
-                              .filter((record) => selected.has(record.id))
-                              .map((record) => record.id);
-                            onReviewCombine(selectedIds);
-                          }}
+                          disabled={!canCombineGroup}
+                          onClick={() => openCombineForGroup(group)}
                         >
                           <GitMerge className="mr-1.5 h-3.5 w-3.5" />
-                          Review &amp; Combine
+                          Combine
                         </Button>
                       </div>
                     </div>
 
+                    {/* Expandable Record Details (hidden by default; no ID dumps) */}
                     {expanded && (
-                      <div className="space-y-3 border-t bg-muted/20 p-3.5">
-                        {group.conflicts.length > 0 && (
-                          <Alert variant="destructive">
-                            <AlertTriangle className="h-4 w-4" />
-                            <AlertTitle className="text-xs">
-                              These records are not identical
-                            </AlertTitle>
-                            <AlertDescription className="space-y-1 text-[11px]">
-                              {group.conflicts.map((conflict) => (
-                                <p key={conflict.field}>
-                                  <span className="font-medium">{conflict.label}:</span>{" "}
-                                  {conflict.values
-                                    .map(
-                                      (entry) =>
-                                        `${entry.sku} = ${entry.value ?? "Not set"}`
-                                    )
-                                    .join(" · ")}
-                                </p>
-                              ))}
-                              <p>
-                                Uncheck records you want to keep separate. Only
-                                identical records can be combined.
-                              </p>
-                            </AlertDescription>
-                          </Alert>
-                        )}
-                        {group.missingFields.length > 0 && group.conflicts.length === 0 && (
-                          <p className="rounded border border-amber-500/25 bg-amber-500/5 p-2 text-[11px] text-amber-800 dark:text-amber-300">
-                            Missing attributes: {group.missingFields.join(", ")}.
-                            Confirm these records are the same card before combining.
+                      <div className="space-y-2.5 border-t bg-muted/20 px-4 py-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <p className="text-muted-foreground">
+                            Uncheck any record you want to exclude before combining.
+                            {!canCombineGroup && (
+                              <span className="ml-1.5 font-medium text-amber-700 dark:text-amber-300">
+                                Select at least 2 records to combine.
+                              </span>
+                            )}
                           </p>
-                        )}
-                        <p className="text-[11px] text-muted-foreground">
-                          {selectedCount} of {group.records.length} record(s) selected
-                          for combining. Use the checkboxes to exclude records.
-                        </p>
-                        <div className="space-y-2">
-                          {group.records.map((record) => (
-                            <RecordRow
-                              key={record.id}
-                              record={record}
-                              group={group}
-                              checked={selected.has(record.id)}
-                              onToggle={() => toggleRecord(group.key, record.id)}
-                            />
-                          ))}
+                          <button
+                            type="button"
+                            className="text-[11px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                            onClick={() =>
+                              setShowInternalIds((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(group.key)) next.delete(group.key);
+                                else next.add(group.key);
+                                return next;
+                              })
+                            }
+                          >
+                            {showIds ? "Hide SKUs" : "Show SKUs"}
+                          </button>
+                        </div>
+
+                        <div className="space-y-1.5">
+                          {group.records.map((record, index) => {
+                            const checked = selectedIds.has(record.id);
+                            const listings = record.marketplace_listings ?? [];
+                            return (
+                              <label
+                                key={record.id}
+                                className={cn(
+                                  "flex cursor-pointer flex-wrap items-center justify-between gap-3 rounded-md border px-3 py-2 text-xs transition-colors",
+                                  checked
+                                    ? "border-primary/30 bg-background"
+                                    : "bg-muted/30 opacity-65"
+                                )}
+                              >
+                                <div className="flex min-w-0 items-center gap-2.5">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() => toggleRecord(group.key, record.id)}
+                                    className="h-3.5 w-3.5 accent-primary"
+                                    aria-label={`Include record ${index + 1} of ${group.cardName}`}
+                                  />
+                                  <div className="min-w-0">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <span className="font-medium">
+                                        Record #{index + 1}
+                                      </span>
+                                      {index === 0 && (
+                                        <span className="rounded-full border px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                                          Primary
+                                        </span>
+                                      )}
+                                      {showIds && (
+                                        <span className="font-mono text-[11px] text-muted-foreground">
+                                          {record.sku}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
+                                      <span className="inline-flex items-center gap-1">
+                                        <MapPin className="h-3 w-3" />
+                                        {locationLinesText(record)}
+                                      </span>
+                                      {listings.length > 0 && (
+                                        <span className="inline-flex items-center gap-1">
+                                          <Store className="h-3 w-3" />
+                                          {listings
+                                            .map((l) =>
+                                              (l.provider || "Marketplace").toUpperCase()
+                                            )
+                                            .join(", ")}
+                                        </span>
+                                      )}
+                                      <span>
+                                        Cost{" "}
+                                        {formatMoney(
+                                          record.acquisition_cost,
+                                          record.currency
+                                        )}
+                                      </span>
+                                    </div>
+                                  </div>
+                                </div>
+
+                                <div className="text-right tabular-nums">
+                                  <p className="font-semibold">Qty {record.quantity}</p>
+                                  {record.reserved_quantity > 0 && (
+                                    <p className="text-[11px] text-muted-foreground">
+                                      {record.reserved_quantity} reserved
+                                    </p>
+                                  )}
+                                </div>
+                              </label>
+                            );
+                          })}
                         </div>
                       </div>
                     )}
@@ -885,20 +865,50 @@ export function DuplicateManagementView({
         </Card>
       )}
 
+      {/* Standalone Combine Group Preview Dialog */}
+      {activeCombineIds.length >= 2 && (
+        <CombineCardsDialog
+          key={activeCombineIds.join(",")}
+          open
+          itemIds={activeCombineIds}
+          locations={locations}
+          onClose={() => setActiveCombineIds([])}
+          onMerged={async (result) => {
+            setActiveCombineIds([]);
+            setInfo(
+              result.groupsCombined && result.groupsCombined > 1
+                ? `Combined ${result.groupsCombined} duplicate groups successfully.`
+                : "Cards combined successfully."
+            );
+            if (result.sync && !result.sync.ok) {
+              setError(
+                `Cards combined, but marketplace sync needs attention: ${
+                  result.sync.error || "Retry from Sync Activity."
+                }`
+              );
+            }
+            if (onInventoryChanged) {
+              await onInventoryChanged();
+            }
+            setReloadToken((v) => v + 1);
+          }}
+        />
+      )}
+
+      {/* Bulk Combine Confirmation Dialog */}
       <Dialog
         open={bulkOpen}
         onOpenChange={(next) => !next && !bulkRunning && setBulkOpen(false)}
       >
-        <DialogContent className="max-h-[92vh] overflow-y-auto sm:max-w-2xl">
+        <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-xl">
           <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <GitMerge className="h-4 w-4" />
-              Combine Selected Groups
+            <DialogTitle>
+              Combine {selectedBulkGroups.length} Compatible Group
+              {selectedBulkGroups.length === 1 ? "" : "s"}
             </DialogTitle>
             <DialogDescription>
-              Review the selected exact match groups. Each group is combined
-              separately in its own transaction. Groups that need review are never
-              included in bulk combine.
+              Each group will be combined in its own separate atomic transaction.
+              Different cards are never merged together.
             </DialogDescription>
           </DialogHeader>
 
@@ -909,87 +919,103 @@ export function DuplicateManagementView({
             </Alert>
           )}
 
-          <div className="space-y-2">
-            {exactMatchGroups
-              .filter((group) => bulkSelectedKeys.has(group.key))
-              .map((group) => (
-                <div
-                  key={group.key}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border p-2.5 text-xs"
-                >
-                  <div>
-                    <p className="font-medium">{group.records[0]?.card_name}</p>
-                    <p className="text-muted-foreground">
-                      {[
-                        group.records[0]?.set_name,
-                        group.records[0]?.card_number
-                          ? `#${group.records[0].card_number}`
-                          : null,
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")}
-                    </p>
-                  </div>
-                  <div className="text-right">
-                    <p className="font-semibold tabular-nums">
-                      {group.records.length} records → Qty {group.combinedQuantity}
-                    </p>
-                    <p className="text-muted-foreground">
-                      {group.locationCount} location
-                      {group.locationCount === 1 ? "" : "s"}
-                    </p>
-                  </div>
-                </div>
-              ))}
-          </div>
-
+          {/* Final Summary List */}
           <div className="space-y-2">
             <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-              Location strategy
+              Groups to combine
+            </p>
+            <div className="max-h-56 space-y-1.5 overflow-y-auto pr-1">
+              {selectedBulkGroups.map((group) => {
+                const chosenIds = new Set(
+                  selections[group.key] ?? group.records.map((r) => r.id)
+                );
+                const chosen = group.records.filter((r) => chosenIds.has(r.id));
+                const qty = chosen.reduce(
+                  (sum, r) => sum + Math.max(0, Number(r.quantity) || 0),
+                  0
+                );
+                return (
+                  <div
+                    key={group.key}
+                    className="flex items-center justify-between gap-3 rounded-md border bg-muted/20 px-3 py-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate font-medium">{group.cardName}</p>
+                      <p className="truncate text-[11px] text-muted-foreground">
+                        {[
+                          group.setName,
+                          group.cardNumber ? `#${group.cardNumber}` : null,
+                          formatConditionLabel(group.condition || "near_mint"),
+                          group.finish,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </p>
+                    </div>
+                    <div className="shrink-0 text-right tabular-nums">
+                      <p className="font-semibold">Qty {qty}</p>
+                      <p className="text-[11px] text-muted-foreground">
+                        {chosen.length} records → 1
+                      </p>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Location Options */}
+          <div className="space-y-2">
+            <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+              Location handling
             </p>
             <div className="grid gap-2 sm:grid-cols-2">
               <button
                 type="button"
-                onClick={() => setBulkStrategy("keep")}
+                onClick={() => {
+                  setBulkStrategy("keep");
+                  setBulkError(null);
+                }}
                 className={cn(
                   "rounded-lg border p-3 text-left text-xs transition-colors",
                   bulkStrategy === "keep"
                     ? "border-primary bg-primary/5"
                     : "hover:bg-muted/40"
                 )}
-                aria-pressed={bulkStrategy === "keep"}
               >
-                <span className="flex items-center gap-1.5 text-sm font-medium">
+                <span className="flex items-center gap-1.5 font-medium">
                   <MapPin className="h-3.5 w-3.5" />
-                  Keep existing locations
+                  Keep Existing Locations
                 </span>
-                <span className="mt-1 block text-muted-foreground">
-                  Preserve every location quantity for each group.
+                <span className="mt-1 block text-[11px] text-muted-foreground">
+                  Preserve location-level quantities for every combined card.
                 </span>
               </button>
               <button
                 type="button"
-                onClick={() => setBulkStrategy("single")}
+                onClick={() => {
+                  setBulkStrategy("single");
+                  setBulkError(null);
+                }}
                 className={cn(
                   "rounded-lg border p-3 text-left text-xs transition-colors",
                   bulkStrategy === "single"
                     ? "border-primary bg-primary/5"
                     : "hover:bg-muted/40"
                 )}
-                aria-pressed={bulkStrategy === "single"}
               >
-                <span className="flex items-center gap-1.5 text-sm font-medium">
+                <span className="flex items-center gap-1.5 font-medium">
                   <MapPin className="h-3.5 w-3.5" />
-                  Move all to one location
+                  Move All to One Location
                 </span>
-                <span className="mt-1 block text-muted-foreground">
-                  Consolidate each group into one existing location and record
-                  the transfer.
+                <span className="mt-1 block text-[11px] text-muted-foreground">
+                  Consolidate stock into one location and record transfers.
                 </span>
               </button>
             </div>
+
             {bulkStrategy === "single" && (
-              <div className="space-y-1.5">
+              <div className="space-y-1.5 pt-1">
                 <Label htmlFor="bulk-destination-location" className="text-xs">
                   Destination location
                 </Label>
@@ -1000,8 +1026,11 @@ export function DuplicateManagementView({
                   value={bulkDestinationId}
                   onValueChange={(value) => setBulkDestinationId(value ?? "")}
                 >
-                  <SelectTrigger id="bulk-destination-location" className="h-9 w-full text-xs">
-                    <SelectValue placeholder="Choose an existing location..." />
+                  <SelectTrigger
+                    id="bulk-destination-location"
+                    className="h-9 w-full text-xs"
+                  >
+                    <SelectValue placeholder="Choose a destination location..." />
                   </SelectTrigger>
                   <SelectContent>
                     {locations.map((loc) => (
@@ -1015,6 +1044,13 @@ export function DuplicateManagementView({
             )}
           </div>
 
+          {bulkRunning && bulkProgress && (
+            <div className="flex items-center gap-2 rounded-md border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              Combining group {bulkProgress.done} of {bulkProgress.total}...
+            </div>
+          )}
+
           <DialogFooter>
             <Button
               type="button"
@@ -1024,13 +1060,17 @@ export function DuplicateManagementView({
             >
               Cancel
             </Button>
-            <Button type="button" onClick={() => void handleBulkCombine()} disabled={bulkRunning}>
+            <Button
+              type="button"
+              onClick={() => void handleBulkCombine()}
+              disabled={bulkRunning || selectedBulkGroups.length === 0}
+            >
               {bulkRunning ? (
                 <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
               ) : (
                 <GitMerge className="mr-1.5 h-4 w-4" />
               )}
-              Combine Selected Groups ({bulkSelectedCount})
+              Confirm &amp; Combine ({selectedBulkGroups.length})
             </Button>
           </DialogFooter>
         </DialogContent>

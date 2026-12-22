@@ -2,7 +2,10 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { getTenantContext } from "@/lib/tenant/context";
-import { buildMergePreview } from "@/lib/inventory/merge";
+import {
+  buildMergePreview,
+  partitionSelectionForCombine,
+} from "@/lib/inventory/merge";
 import {
   loadMergeDestination,
   loadMergeInventoryRecords,
@@ -85,7 +88,12 @@ export async function POST(request: Request) {
       canonicalItemId: parsed.data.canonicalItemId ?? null,
     });
 
-    return NextResponse.json({ preview });
+    const partition = partitionSelectionForCombine(
+      orderedRecords,
+      marketplaceListings
+    );
+
+    return NextResponse.json({ preview, partition });
   } catch (error) {
     return NextResponse.json(
       {

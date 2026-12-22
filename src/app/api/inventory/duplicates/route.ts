@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { getTenantContext } from "@/lib/tenant/context";
 import {
+  buildCompatibleDuplicateGroups,
   buildPotentialDuplicateGroups,
   summarizePotentialDuplicates,
 } from "@/lib/inventory/merge";
@@ -28,8 +29,14 @@ export async function GET() {
     const businessId = tenant.activeBusiness.id;
     const records = await loadMergeInventoryRecords(supabase, businessId);
     const groups = buildPotentialDuplicateGroups(records);
-    const recordIds = groups.flatMap((group) =>
-      group.records.map((record) => record.id)
+    const rawCompatibleGroups = buildCompatibleDuplicateGroups(records);
+    const recordIds = Array.from(
+      new Set([
+        ...groups.flatMap((group) => group.records.map((record) => record.id)),
+        ...rawCompatibleGroups.flatMap((group) =>
+          group.records.map((record) => record.id)
+        ),
+      ])
     );
     const listings =
       recordIds.length > 0
@@ -41,6 +48,14 @@ export async function GET() {
       list.push(listing);
       listingsByItem.set(listing.inventory_item_id, list);
     }
+    const hydratedRecords = records.map((record) => ({
+      ...record,
+      marketplace_listings: listingsByItem.get(record.id) ?? [],
+    }));
+    const compatibleGroups = buildCompatibleDuplicateGroups(
+      hydratedRecords,
+      listings
+    );
     const hydratedGroups = groups.map((group) => ({
       ...group,
       records: group.records.map((record) => ({
@@ -49,11 +64,30 @@ export async function GET() {
       })),
     }));
     const summary = summarizePotentialDuplicates(hydratedGroups);
+    const compatibleSummary = {
+      compatibleGroups: compatibleGroups.length,
+      recordsInvolved: compatibleGroups.reduce(
+        (sum, group) => sum + group.recordCount,
+        0
+      ),
+      combinedQuantity: compatibleGroups.reduce(
+        (sum, group) => sum + group.combinedQuantity,
+        0
+      ),
+      exactMatchGroups: compatibleGroups.filter(
+        (group) => group.matchStatus === "exact_match"
+      ).length,
+      missingDetailsGroups: compatibleGroups.filter(
+        (group) => group.matchStatus === "needs_review"
+      ).length,
+    };
     return NextResponse.json({
+      compatibleGroups,
+      compatibleSummary,
       groups: hydratedGroups,
       summary,
-      totalGroups: hydratedGroups.length,
-      totalRecords: summary.recordsInvolved,
+      totalGroups: compatibleGroups.length,
+      totalRecords: compatibleSummary.recordsInvolved,
     });
   } catch (error) {
     return NextResponse.json(

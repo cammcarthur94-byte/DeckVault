@@ -553,6 +553,7 @@ export function InventoryWorkspace({
   function handleCardsCombined(result: {
     canonicalInventoryItemId: string;
     combinedQuantity: number;
+    groupsCombined?: number;
     duplicateRequest?: boolean;
     sync?: {
       ok: boolean;
@@ -565,7 +566,11 @@ export function InventoryWorkspace({
     setMergeItemIds([]);
     setSelectedIds(new Set());
     setError(null);
-    setInfo("Cards combined successfully.");
+    setInfo(
+      result.groupsCombined && result.groupsCombined > 1
+        ? `Combined ${result.groupsCombined} duplicate groups successfully.`
+        : "Cards combined successfully."
+    );
     setDuplicatesRefresh((value) => value + 1);
     if (result.sync && !result.sync.ok) {
       setError(
@@ -1157,7 +1162,8 @@ export function InventoryWorkspace({
               size="sm"
               variant="outline"
               className="ml-auto h-8"
-              onClick={() => setDuplicatesOpen(true)}
+              nativeButton={false}
+              render={<Link href="/inventory/duplicates" />}
             >
               <Copy className="mr-1.5 h-3.5 w-3.5" />
               Find Duplicates

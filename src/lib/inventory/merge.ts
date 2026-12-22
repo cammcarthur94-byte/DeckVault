@@ -433,12 +433,12 @@ export function buildPotentialDuplicateGroups(
     const setPart = normalizeMergeValue(item.set_name);
     const numberPart = normalizeMergeValue(item.card_number);
     const namePart = normalizeMergeValue(item.card_name);
+    // Never group by card name alone: require a verified catalog ID or set + collector number.
+    if (!catalogId && !(setPart && numberPart)) continue;
     const anchor =
-      setPart || numberPart
+      setPart && numberPart
         ? `${namePart}|${setPart}|${numberPart}`
-        : catalogId
-          ? `catalog:${catalogId}`
-          : `name:${namePart}`;
+        : `catalog:${catalogId}`;
     const key = `${normalizeMergeValue(item.game_slug)}|${anchor}`;
     const list = groups.get(key) ?? [];
     list.push(item);
@@ -572,4 +572,263 @@ export function weightedAverage(
   }
   if (totalWeight <= 0) return null;
   return Number((totalValue / totalWeight).toFixed(2));
+}
+
+const PLAIN_CONFLICT_MESSAGES: Record<string, string> = {
+  game_slug: "These cards are from different games.",
+  card_name: "These are different cards.",
+  set_name: "These cards have different sets.",
+  card_number: "These cards have different collector numbers.",
+  rarity: "These cards have different rarities.",
+  finish: "These cards have different finishes.",
+  printing: "These cards have different printings.",
+  edition: "These cards have different editions.",
+  language: "These cards are in different languages.",
+  condition: "These cards have different conditions.",
+  grading_status: "These cards have different grading statuses.",
+  grading_company: "These cards have different grading companies.",
+  grade_value: "These cards have different grades.",
+  currency: "These cards use different currencies.",
+};
+
+/**
+ * Converts technical field conflicts into short, plain-English explanations
+ * without exposing internal IDs or SKU dumps.
+ */
+export function formatPlainConflictMessages(
+  conflicts: readonly MergeFieldConflict[]
+): string[] {
+  const seen = new Set<string>();
+  const messages: string[] = [];
+  for (const conflict of conflicts) {
+    const msg =
+      PLAIN_CONFLICT_MESSAGES[conflict.field] ??
+      `These cards have different ${conflict.label.toLowerCase()}s.`;
+    if (!seen.has(msg)) {
+      seen.add(msg);
+      messages.push(msg);
+    }
+  }
+  return messages;
+}
+
+export interface CompatibleDuplicateGroup {
+  key: string;
+  cardName: string;
+  gameSlug: string;
+  setName: string | null;
+  cardNumber: string | null;
+  rarity: string | null;
+  finish: string | null;
+  edition: string | null;
+  language: string | null;
+  condition: string | null;
+  gradingSummary: string | null;
+  imageUrl: string | null;
+  records: MergeInventoryRecord[];
+  recordCount: number;
+  combinedQuantity: number;
+  combinedReserved: number;
+  combinedAvailable: number;
+  locationCount: number;
+  locations: MergeLocationLine[];
+  marketplaceListingCount: number;
+  matchStatus: "exact_match" | "needs_review";
+  matchLabel: string;
+  missingFields: string[];
+  canonicalItemId: string;
+}
+
+export interface NearMissGroup {
+  key: string;
+  cardName: string;
+  setName: string | null;
+  cardNumber: string | null;
+  imageUrl: string | null;
+  records: MergeInventoryRecord[];
+  reasons: string[];
+  conflicts: MergeFieldConflict[];
+}
+
+export interface SelectionPartitionResult {
+  compatibleGroups: CompatibleDuplicateGroup[];
+  nearMissGroups: NearMissGroup[];
+  unmatchedRecords: MergeInventoryRecord[];
+  totalSelected: number;
+  combinableRecordCount: number;
+  isMixedSelection: boolean;
+}
+
+function compatibleIdentityKey(record: MergeInventoryRecord): string | null {
+  const catalogId = normalizeMergeValue(record.card_catalog_id);
+  const setPart = normalizeMergeValue(record.set_name);
+  const numberPart = normalizeMergeValue(record.card_number);
+  // Require verified card identifier (catalog_id) OR set + collector number.
+  // Never group by card name alone.
+  if (!catalogId && !(setPart && numberPart)) return null;
+
+  const base = fullIdentityKey(record);
+  return catalogId ? `${catalogId}||${base}` : `setnum||${base}`;
+}
+
+function hydrateCompatibleGroup(
+  key: string,
+  records: MergeInventoryRecord[],
+  marketplaceListings: readonly MergeMarketplaceListing[] = []
+): CompatibleDuplicateGroup {
+  const first = records[0];
+  const ids = new Set(records.map((r) => r.id));
+  const qtySummary = calculateCombinedQuantities(records);
+  const allLocLines = records.flatMap((r) => getRecordLocationLines(r));
+  const locations = aggregateLocationLines(allLocLines);
+  const linkedCount = marketplaceListings.filter((l) =>
+    ids.has(l.inventory_item_id)
+  ).length;
+  const missingFields = DUPLICATE_REQUIRED_FIELDS.filter(({ field }) =>
+    records.some((r) => isMissingDuplicateValue(r[field]))
+  ).map(({ label }) => label);
+  const matchStatus: "exact_match" | "needs_review" =
+    missingFields.length > 0 ? "needs_review" : "exact_match";
+  const gradingParts = [
+    first.grading_company,
+    first.grade_value,
+    first.grading_status,
+  ]
+    .filter((p) => p && String(p).trim().length > 0)
+    .map((p) => String(p).trim());
+
+  return {
+    key,
+    cardName: first.card_name,
+    gameSlug: first.game_slug,
+    setName: first.set_name ?? null,
+    cardNumber: first.card_number ?? null,
+    rarity: first.rarity ?? null,
+    finish: first.finish ?? null,
+    edition: first.edition ?? null,
+    language: first.language ?? null,
+    condition: first.condition ?? null,
+    gradingSummary: gradingParts.length > 0 ? gradingParts.join(" ") : null,
+    imageUrl: records.find((r) => r.image_url)?.image_url ?? null,
+    records,
+    recordCount: records.length,
+    combinedQuantity: qtySummary.combinedQuantity,
+    combinedReserved: qtySummary.combinedReserved,
+    combinedAvailable: qtySummary.combinedAvailable,
+    locationCount: locations.length,
+    locations,
+    marketplaceListingCount: linkedCount,
+    matchStatus,
+    matchLabel:
+      matchStatus === "exact_match" ? "Exact Match" : "Missing Details",
+    missingFields,
+    canonicalItemId: first.id,
+  };
+}
+
+/**
+ * Automatically groups active inventory records into strictly compatible
+ * duplicate groups (2+ records with identical Game, verified card identifier,
+ * Set, Collector #, Rarity, Finish, Printing, Edition, Language, Condition,
+ * Grading, and Currency). Never groups by card name alone.
+ */
+export function buildCompatibleDuplicateGroups(
+  items: readonly MergeInventoryRecord[],
+  marketplaceListings: readonly MergeMarketplaceListing[] = []
+): CompatibleDuplicateGroup[] {
+  const buckets = new Map<string, MergeInventoryRecord[]>();
+  for (const item of items) {
+    if (item.archived_at || item.merged_into_item_id) continue;
+    const key = compatibleIdentityKey(item);
+    if (!key) continue;
+    const list = buckets.get(key) ?? [];
+    list.push(item);
+    buckets.set(key, list);
+  }
+
+  const groups: CompatibleDuplicateGroup[] = [];
+  for (const [key, records] of buckets) {
+    if (records.length < 2) continue;
+    groups.push(hydrateCompatibleGroup(key, records, marketplaceListings));
+  }
+
+  return groups.sort(
+    (a, b) =>
+      b.recordCount - a.recordCount ||
+      b.combinedQuantity - a.combinedQuantity ||
+      a.cardName.localeCompare(b.cardName)
+  );
+}
+
+/**
+ * Separates any user selection (including mixed selections of different cards)
+ * into:
+ * 1. Compatible duplicate groups ready to combine independently or in bulk
+ * 2. Near-miss groups (same card/set/number with different finish/condition/etc.)
+ *    with short plain-English explanations
+ * 3. Unmatched single records that will be left unchanged
+ */
+export function partitionSelectionForCombine(
+  records: readonly MergeInventoryRecord[],
+  marketplaceListings: readonly MergeMarketplaceListing[] = []
+): SelectionPartitionResult {
+  const active = records.filter(
+    (r) => !r.archived_at && !r.merged_into_item_id
+  );
+  const compatibleGroups = buildCompatibleDuplicateGroups(
+    active,
+    marketplaceListings
+  );
+  const groupedIds = new Set(
+    compatibleGroups.flatMap((g) => g.records.map((r) => r.id))
+  );
+  const remaining = active.filter((r) => !groupedIds.has(r.id));
+
+  // Detect near-misses among remaining records (same game + card name + set/number)
+  const nearBuckets = new Map<string, MergeInventoryRecord[]>();
+  for (const rec of remaining) {
+    const anchor = `${normalizeMergeValue(rec.game_slug)}|${normalizeMergeValue(rec.card_name)}`;
+    const list = nearBuckets.get(anchor) ?? [];
+    list.push(rec);
+    nearBuckets.set(anchor, list);
+  }
+
+  const nearMissGroups: NearMissGroup[] = [];
+  const nearMissIds = new Set<string>();
+  for (const [key, list] of nearBuckets) {
+    if (list.length < 2) continue;
+    const conflicts = findMergeConflicts(list);
+    if (conflicts.length === 0) continue;
+    for (const r of list) nearMissIds.add(r.id);
+    const first = list[0];
+    nearMissGroups.push({
+      key,
+      cardName: first.card_name,
+      setName: first.set_name ?? null,
+      cardNumber: first.card_number ?? null,
+      imageUrl: list.find((r) => r.image_url)?.image_url ?? null,
+      records: list,
+      reasons: formatPlainConflictMessages(conflicts),
+      conflicts,
+    });
+  }
+
+  const unmatchedRecords = remaining.filter((r) => !nearMissIds.has(r.id));
+  const combinableRecordCount = compatibleGroups.reduce(
+    (sum, g) => sum + g.recordCount,
+    0
+  );
+  const isMixedSelection =
+    compatibleGroups.length > 1 ||
+    nearMissGroups.length > 0 ||
+    unmatchedRecords.length > 0;
+
+  return {
+    compatibleGroups,
+    nearMissGroups,
+    unmatchedRecords,
+    totalSelected: active.length,
+    combinableRecordCount,
+    isMixedSelection,
+  };
 }
