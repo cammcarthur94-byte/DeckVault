@@ -10,12 +10,22 @@ import {
   MoreHorizontal,
   Pencil,
   Plus,
+  RefreshCw,
   RotateCcw,
   Save,
+  Trash2,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -26,7 +36,10 @@ import {
 import { TableEmptyRow } from "@/components/shared/table-empty-row";
 import { MarketplaceIcon } from "@/components/marketplaces/marketplace-icon";
 import { ListingCardImage } from "@/components/listings/listing-card-image";
-import { CardImageLightbox, type CardLightboxImage } from "@/components/shared/card-image-lightbox";
+import {
+  CardImageLightbox,
+  type CardLightboxImage,
+} from "@/components/shared/card-image-lightbox";
 import {
   calculateMarketplaceEstimatedFees,
   formatCurrencyAmount,
@@ -47,10 +60,12 @@ import {
 import type {
   InventoryConflictSnapshot,
   InventoryGroup,
+  InventoryGroupStatus,
   InventoryListingSnapshot,
   InventoryPublication,
   InventoryPublicationStatus,
-  InventoryGroupStatus,
+  MarketplaceAccountGroup,
+  MarketplaceAccountStatus,
 } from "@/lib/listings/inventory-groups";
 import { cn } from "@/lib/utils";
 
@@ -59,19 +74,32 @@ type FeeEstimate = ReturnType<typeof calculateMarketplaceEstimatedFees>;
 interface ConsolidatedListingsTableProps {
   groups: InventoryGroup[];
   allGroupCount: number;
-  connections: Array<{ id: string; provider: string; shop_domain?: string | null }>;
+  connections: Array<{
+    id: string;
+    provider: string;
+    account_identifier?: string | null;
+    shop_domain?: string | null;
+  }>;
   conflicts: InventoryConflictSnapshot[];
   visibleColumns: ListingColumnId[];
   feeEstimateById: Map<string, FeeEstimate>;
+  selectedIds: Set<string>;
+  onToggleSelect: (inventoryItemId: string) => void;
+  onToggleSelectAll: () => void;
+  syncingItemIds: Set<string>;
   busy: boolean;
   hasActiveFilters: boolean;
   onResetFilters: () => void;
   onOpenDetails: (listingId: string) => void;
   onRowAction: (listing: ListingRow, action: ListingActionId) => void;
   onEdit: (listing: ListingRow) => void;
+  onDeleteListing: (listingId: string) => Promise<void>;
   onOpenBreakdown: (listing: ListingRow) => void;
-  onInventoryQuantitySave: (inventoryItemId: string, quantity: number) => Promise<void>;
-  onSyncAction: (action: "all" | "retry_failed" | "reconcile") => void;
+  onInventoryQuantitySave: (
+    inventoryItemId: string,
+    quantity: number
+  ) => Promise<void>;
+  onSyncItem: (inventoryItemId: string) => Promise<void>;
 }
 
 const GROUP_STATUS_LABEL: Record<InventoryGroupStatus, string> = {
@@ -79,23 +107,31 @@ const GROUP_STATUS_LABEL: Record<InventoryGroupStatus, string> = {
   draft: "Draft",
   sold_out: "Sold Out",
   syncing: "Syncing",
-  sync_failed: "Sync Failed",
+  sync_failed: "Needs Attention",
   needs_attention: "Needs Attention",
   ended: "Ended",
   unlisted: "Not Listed",
+};
+
+const ACCOUNT_STATUS_LABEL: Record<MarketplaceAccountStatus, string> = {
+  active: "Active",
+  syncing: "Syncing",
+  needs_attention: "Needs Attention",
+  draft: "Draft",
+  ended: "Ended",
 };
 
 const PUBLICATION_STATUS_LABEL: Record<InventoryPublicationStatus, string> = {
   active: "Active",
   draft: "Draft",
   syncing: "Syncing",
-  sync_failed: "Sync Failed",
+  sync_failed: "Needs Attention",
   needs_attention: "Needs Attention",
   ended: "Ended",
 };
 
 const AVAILABILITY_LABEL = {
-  available: "Available",
+  available: "In Stock",
   sold_out: "Sold Out",
   out_of_stock: "Out of Stock",
 } as const;
@@ -104,33 +140,41 @@ function statusBadgeClass(status: InventoryGroupStatus): string {
   switch (status) {
     case "active":
       return "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
-    case "draft":
-      return "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300";
+    case "syncing":
+      return "border-blue-500/30 bg-blue-500/10 text-blue-700 dark:text-blue-300";
     case "sold_out":
       return "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300";
-    case "syncing":
-      return "border-indigo-500/30 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300";
     case "sync_failed":
     case "needs_attention":
       return "border-destructive/40 bg-destructive/10 text-destructive";
     default:
-      return "border-muted-foreground/30 bg-muted text-muted-foreground";
+      return "border-muted-foreground/25 bg-muted/60 text-muted-foreground";
   }
 }
 
-function publicationStatusClass(status: InventoryPublicationStatus): string {
+function accountDotClass(status: MarketplaceAccountStatus): string {
   switch (status) {
     case "active":
       return "bg-emerald-500";
-    case "draft":
-      return "bg-sky-500";
     case "syncing":
-      return "bg-indigo-500";
-    case "sync_failed":
+      return "bg-blue-500 animate-pulse";
     case "needs_attention":
       return "bg-destructive";
     default:
-      return "bg-muted-foreground";
+      return "bg-muted-foreground/60";
+  }
+}
+
+function accountBadgeBorderClass(status: MarketplaceAccountStatus): string {
+  switch (status) {
+    case "active":
+      return "border-emerald-500/25 hover:border-emerald-500/50";
+    case "syncing":
+      return "border-blue-500/30 bg-blue-500/[0.04] hover:border-blue-500/60";
+    case "needs_attention":
+      return "border-destructive/40 bg-destructive/[0.05] hover:border-destructive/70";
+    default:
+      return "border-border hover:border-muted-foreground/40";
   }
 }
 
@@ -148,7 +192,11 @@ function formatSyncTime(value: string | null | undefined): string {
 
 function resolvePublicationUrl(
   pub: InventoryPublication,
-  connections: Array<{ id: string; provider: string; shop_domain?: string | null }>
+  connections: Array<{
+    id: string;
+    provider: string;
+    shop_domain?: string | null;
+  }>
 ): string | null {
   const provider = (pub.provider || "").toLowerCase();
   const listing = pub.listing;
@@ -167,7 +215,9 @@ function resolvePublicationUrl(
           ? meta.productHandle
           : null;
     const conn = unwrapSingle(listing.connection);
-    const domain = conn?.shop_domain || connections.find((c) => c.id === listing.connection_id)?.shop_domain;
+    const domain =
+      conn?.shop_domain ||
+      connections.find((c) => c.id === listing.connection_id)?.shop_domain;
     if (handle && domain) return `https://${domain}/products/${handle}`;
   }
   return null;
@@ -184,16 +234,19 @@ function publicationDisplayId(listing: InventoryListingSnapshot): string {
 
 function GroupThumbnail({
   group,
-  size = "md",
+  size = "sm",
 }: {
   group: InventoryGroup;
-  size?: "md" | "lg";
+  size?: "sm" | "md";
 }) {
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const inv = group.inventory;
   const scannedImg = inv.image_url ?? null;
   const catalogImg = unwrapSingle(inv.card_catalog)?.image_url ?? null;
-  const meta = (group.primaryListing?.metadata ?? {}) as Record<string, unknown>;
+  const meta = (group.primaryListing?.metadata ?? {}) as Record<
+    string,
+    unknown
+  >;
   const metaImg =
     typeof meta.imageUrl === "string"
       ? meta.imageUrl
@@ -201,15 +254,20 @@ function GroupThumbnail({
         ? meta.image_url
         : null;
   const primaryUrl = scannedImg || catalogImg || metaImg || null;
-  const dims = size === "lg" ? "h-20 w-14" : "h-16 w-12";
+  const dims = size === "md" ? "h-14 w-10" : "h-12 w-9";
   const urls = Array.from(
-    new Set([primaryUrl, scannedImg, catalogImg].filter((url): url is string => Boolean(url)))
+    new Set(
+      [primaryUrl, scannedImg, catalogImg].filter((url): url is string =>
+        Boolean(url)
+      )
+    )
   );
   const lightboxImages: CardLightboxImage[] = [];
   if (scannedImg) {
     lightboxImages.push({
       src: scannedImg,
-      label: catalogImg && catalogImg !== scannedImg ? "Scanned Front" : "Card Image",
+      label:
+        catalogImg && catalogImg !== scannedImg ? "Scanned Front" : "Card Image",
       alt: inv.card_name,
     });
   }
@@ -221,7 +279,11 @@ function GroupThumbnail({
     });
   }
   if (!scannedImg && !catalogImg && metaImg) {
-    lightboxImages.push({ src: metaImg, label: "Card Image", alt: inv.card_name });
+    lightboxImages.push({
+      src: metaImg,
+      label: "Card Image",
+      alt: inv.card_name,
+    });
   }
 
   if (urls.length === 0) {
@@ -229,7 +291,7 @@ function GroupThumbnail({
       <ListingCardImage
         urls={[]}
         alt={inv.card_name}
-        className={cn("shrink-0", dims)}
+        className={cn("shrink-0 rounded-md", dims)}
       />
     );
   }
@@ -243,13 +305,17 @@ function GroupThumbnail({
           setLightboxOpen(true);
         }}
         className={cn(
-          "group/thumb relative shrink-0 cursor-zoom-in overflow-hidden rounded-lg shadow-2xs transition-transform hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+          "group/thumb relative shrink-0 cursor-zoom-in overflow-hidden rounded-md shadow-2xs transition-transform hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring",
           dims
         )}
         aria-label={`Enlarge card image for ${inv.card_name}`}
-        title="Click to enlarge card image"
+        title="Click to enlarge"
       >
-        <ListingCardImage urls={urls} alt={inv.card_name} className="h-full w-full rounded-lg" />
+        <ListingCardImage
+          urls={urls}
+          alt={inv.card_name}
+          className="h-full w-full rounded-md"
+        />
       </button>
       {lightboxOpen && lightboxImages.length > 0 && (
         <CardImageLightbox
@@ -257,7 +323,10 @@ function GroupThumbnail({
           onOpenChange={setLightboxOpen}
           images={lightboxImages}
           title={inv.card_name}
-          subtitle={[inv.set_name, inv.card_number ? `#${inv.card_number}` : null]
+          subtitle={[
+            inv.set_name,
+            inv.card_number ? `#${inv.card_number}` : null,
+          ]
             .filter(Boolean)
             .join(" · ")}
         />
@@ -282,7 +351,7 @@ function QuantityEditor({
 
   return (
     <form
-      className="flex flex-wrap items-end gap-2"
+      className="flex flex-wrap items-center gap-2"
       onSubmit={async (e) => {
         e.preventDefault();
         if (disabled) return;
@@ -294,347 +363,345 @@ function QuantityEditor({
         }
       }}
     >
-      <label className="space-y-1">
-        <span className="block text-[11px] font-medium text-muted-foreground">
-          On-hand quantity
-        </span>
+      <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+        <span>On-hand:</span>
         <Input
           type="number"
-          min={Math.min(0, group.numbers.reservedQuantity)}
+          min={Math.max(0, group.numbers.reservedQuantity)}
           step={1}
           value={value}
           onChange={(e) => setValue(e.target.value)}
-          className="h-8 w-24 text-xs"
+          className="h-7 w-20 text-xs tabular-nums"
           aria-label={`On-hand quantity for ${group.inventory.card_name}`}
         />
       </label>
-      <Button type="submit" size="xs" variant="outline" disabled={disabled} className="h-8">
+      <Button
+        type="submit"
+        size="xs"
+        variant="outline"
+        disabled={disabled}
+        className="h-7"
+      >
         {saving ? (
           <Loader2 className="mr-1 h-3 w-3 animate-spin" />
         ) : (
           <Save className="mr-1 h-3 w-3" />
         )}
-        Save quantity
+        Update Stock
       </Button>
-      <p className="w-full text-[11px] text-muted-foreground">
-        Saving updates the single inventory record and queues eligible marketplace listings.
-        Reserved stock ({group.numbers.reservedQuantity}) cannot be removed.
-      </p>
     </form>
   );
 }
 
-function ExpandedDetails({
+function ExpandedMarketplacePanel({
   group,
   feeEstimateById,
   connections,
   openConflicts,
+  syncing,
   busy,
   onOpenDetails,
   onRowAction,
   onEdit,
+  onRequestDelete,
   onOpenBreakdown,
   onInventoryQuantitySave,
+  onSyncItem,
 }: {
   group: InventoryGroup;
   feeEstimateById: Map<string, FeeEstimate>;
-  connections: Array<{ id: string; provider: string; shop_domain?: string | null }>;
+  connections: Array<{
+    id: string;
+    provider: string;
+    account_identifier?: string | null;
+    shop_domain?: string | null;
+  }>;
   openConflicts: Array<Record<string, unknown>>;
+  syncing: boolean;
   busy: boolean;
   onOpenDetails: (listingId: string) => void;
   onRowAction: (listing: ListingRow, action: ListingActionId) => void;
   onEdit: (listing: ListingRow) => void;
+  onRequestDelete: (listing: ListingRow) => void;
   onOpenBreakdown: (listing: ListingRow) => void;
-  onInventoryQuantitySave: (inventoryItemId: string, quantity: number) => Promise<void>;
+  onInventoryQuantitySave: (
+    inventoryItemId: string,
+    quantity: number
+  ) => Promise<void>;
+  onSyncItem: (inventoryItemId: string) => Promise<void>;
 }) {
-  const inv = group.inventory;
   return (
-    <div className="space-y-4 bg-muted/20 px-4 py-4">
-      {group.hasOversellRisk && (
-        <div className="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-xs text-destructive">
-          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-          <div>
-            <p className="font-semibold">Oversell risk detected</p>
-            <p className="mt-0.5 text-destructive/90">
-              One or more marketplace listings are live with no available stock, a quantity
-              higher than available stock, or a failed synchronization. Retry synchronization
-              before selling this card elsewhere.
-            </p>
-          </div>
+    <div className="space-y-3 bg-muted/20 px-4 py-3.5">
+      {/* Compact Stock Bar + Quick Editor */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-background px-3 py-2 text-xs">
+        <div className="flex flex-wrap items-center gap-4">
+          <span>
+            <span className="text-muted-foreground">Available:</span>{" "}
+            <strong className="tabular-nums">
+              {group.numbers.availableQuantity}
+            </strong>
+          </span>
+          <span>
+            <span className="text-muted-foreground">Total:</span>{" "}
+            <strong className="tabular-nums">{group.numbers.totalStock}</strong>
+          </span>
+          <span>
+            <span className="text-muted-foreground">Reserved:</span>{" "}
+            <strong className="tabular-nums">
+              {group.numbers.reservedQuantity}
+            </strong>
+          </span>
+          <span>
+            <span className="text-muted-foreground">Sold:</span>{" "}
+            <strong className="tabular-nums">{group.numbers.soldQuantity}</strong>
+          </span>
         </div>
-      )}
-
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-          {[
-            { label: "Available", value: group.numbers.availableQuantity },
-            { label: "Total stock", value: group.numbers.totalStock },
-            { label: "Reserved", value: group.numbers.reservedQuantity },
-            { label: "Sold", value: group.numbers.soldQuantity },
-          ].map((stat) => (
-            <div key={stat.label} className="rounded-lg border bg-background px-3 py-2">
-              <p className="text-[10px] uppercase tracking-wide text-muted-foreground">
-                {stat.label}
-              </p>
-              <p className="mt-0.5 text-lg font-semibold tabular-nums">{stat.value}</p>
-            </div>
-          ))}
-        </div>
-        <div className="text-[11px] text-muted-foreground">
-          <p>
-            Inventory item:{" "}
-            <span className="font-mono text-foreground">{group.inventoryItemId}</span>
-          </p>
-          <p className="mt-0.5">SKU: {inv.sku || "—"}</p>
-          <p>
-            Availability:{" "}
-            <span className="font-medium text-foreground">
-              {AVAILABILITY_LABEL[group.availabilityStatus]}
-            </span>
-          </p>
+        <div className="flex flex-wrap items-center gap-2">
+          <QuantityEditor
+            key={`${group.inventoryItemId}:${group.numbers.onHandQuantity}`}
+            group={group}
+            busy={busy}
+            onSave={(q) => onInventoryQuantitySave(group.inventoryItemId, q)}
+          />
+          {group.publications.length > 0 && (
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              className="h-7"
+              disabled={busy || syncing}
+              onClick={() => void onSyncItem(group.inventoryItemId)}
+            >
+              {syncing ? (
+                <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+              ) : (
+                <RefreshCw className="mr-1 h-3 w-3" />
+              )}
+              Sync Now
+            </Button>
+          )}
         </div>
       </div>
 
-      <QuantityEditor
-        key={`${group.inventoryItemId}:${group.numbers.onHandQuantity}`}
-        group={group}
-        busy={busy}
-        onSave={(quantity) => onInventoryQuantitySave(group.inventoryItemId, quantity)}
-      />
-
       {openConflicts.length > 0 && (
-        <div className="rounded-lg border border-amber-500/40 bg-amber-500/5 p-3">
-          <p className="text-xs font-semibold text-amber-800 dark:text-amber-300">
-            Open inventory conflicts
-          </p>
-          <ul className="mt-1.5 space-y-1 text-[11px] text-muted-foreground">
+        <div className="flex items-start gap-2 rounded-lg border border-destructive/35 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <div className="space-y-0.5">
             {openConflicts.map((conflict) => (
-              <li key={String(conflict.id)} className="break-words">
-                <span className="font-medium text-foreground">
-                  {String(conflict.conflict_type).replace(/_/g, " ")}
-                </span>
-                {": "}
+              <p key={String(conflict.id)}>
+                <span className="font-semibold">
+                  {String(conflict.conflict_type).replace(/_/g, " ")}:
+                </span>{" "}
                 {String(
-                  (conflict.details as Record<string, unknown> | null)?.message ||
-                    (conflict.details as Record<string, unknown> | null)?.error ||
-                    "Review this conflict."
+                  (conflict.details as Record<string, unknown> | null)
+                    ?.message ||
+                    (conflict.details as Record<string, unknown> | null)
+                      ?.error ||
+                    "Review this inventory conflict."
                 )}
-              </li>
+              </p>
             ))}
-          </ul>
+          </div>
         </div>
       )}
 
-      <div className="space-y-2">
-        <div className="flex items-center justify-between gap-2">
-          <p className="text-xs font-semibold">Marketplace listings</p>
-          <span className="text-[11px] text-muted-foreground">
-            {group.publications.length} listing
-            {group.publications.length === 1 ? "" : "s"}
-          </span>
+      {/* Account-grouped Marketplace Management List */}
+      {group.accountGroups.length === 0 ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed bg-background px-3.5 py-3 text-xs text-muted-foreground">
+          <span>Not listed on any marketplace yet.</span>
+          <Button
+            size="xs"
+            variant="outline"
+            render={
+              <Link
+                href={`/listings/create?inventoryItemId=${group.inventoryItemId}`}
+              />
+            }
+            nativeButton={false}
+          >
+            <Plus className="mr-1 h-3 w-3" />
+            Create Listing
+          </Button>
         </div>
-
-        {group.publications.length === 0 ? (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed bg-background p-3 text-xs text-muted-foreground">
-            <span>This inventory item is not listed on any marketplace.</span>
-            <Button
-              size="xs"
-              variant="outline"
-              render={<Link href={`/listings/create?inventoryItemId=${group.inventoryItemId}`} />}
-              nativeButton={false}
+      ) : (
+        <div className="space-y-2">
+          {group.accountGroups.map((account) => (
+            <div
+              key={account.accountKey}
+              className="overflow-hidden rounded-lg border bg-background"
             >
-              <Plus className="mr-1 h-3 w-3" />
-              Create Listing
-            </Button>
-          </div>
-        ) : (
-          <div className="overflow-x-auto rounded-lg border bg-background">
-            <table className="w-full min-w-[820px] text-xs">
-              <thead className="border-b bg-muted/40 text-[11px] text-muted-foreground">
-                <tr>
-                  <th className="px-3 py-2 text-left font-medium">Marketplace</th>
-                  <th className="px-3 py-2 text-left font-medium">Listing ID</th>
-                  <th className="px-3 py-2 text-left font-medium">Listing URL</th>
-                  <th className="px-3 py-2 text-right font-medium">Price</th>
-                  <th className="px-3 py-2 text-right font-medium">Est. fees</th>
-                  <th className="px-3 py-2 text-right font-medium">Est. profit</th>
-                  <th className="px-3 py-2 text-right font-medium">Published qty</th>
-                  <th className="px-3 py-2 text-left font-medium">Publication status</th>
-                  <th className="px-3 py-2 text-left font-medium">Last sync</th>
-                  <th className="px-3 py-2 text-right font-medium">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {group.publications.map((pub) => {
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/25 px-3 py-2 text-xs">
+                <div className="flex items-center gap-2">
+                  <MarketplaceIcon
+                    provider={asProvider(account.provider)}
+                    size="sm"
+                    className="h-4 w-4 rounded-sm shadow-none ring-0"
+                  />
+                  <span className="font-semibold">
+                    {getProviderDisplayName(account.provider)}
+                    {account.accountName ? `: ${account.accountName}` : ""}
+                  </span>
+                  <span className="inline-flex items-center gap-1 rounded-full border bg-background px-2 py-0.5 text-[10px] font-medium">
+                    <span
+                      className={cn(
+                        "h-1.5 w-1.5 rounded-full",
+                        accountDotClass(account.status)
+                      )}
+                    />
+                    {ACCOUNT_STATUS_LABEL[account.status]}
+                  </span>
+                  {account.listingCount > 1 && (
+                    <Badge variant="secondary" className="text-[10px] font-normal">
+                      {account.listingCount} listings in this account
+                    </Badge>
+                  )}
+                </div>
+                <span className="text-[11px] text-muted-foreground">
+                  Last synced: {formatSyncTime(account.latestSyncedAt)}
+                </span>
+              </div>
+
+              <div className="divide-y">
+                {account.publications.map((pub) => {
                   const listing = pub.listing as unknown as ListingRow;
                   const url = resolvePublicationUrl(pub, connections);
                   const fee = feeEstimateById.get(pub.listingId);
                   const profit = fee?.profit.estimatedProfit;
-                  const providerName = getProviderDisplayName(pub.provider);
                   return (
-                    <tr key={pub.listingId} className="border-b align-top last:border-b-0">
-                      <td className="px-3 py-2.5">
-                        <div className="flex items-center gap-2">
-                          <MarketplaceIcon
-                            provider={asProvider(pub.provider)}
-                            size="sm"
-                            className="h-5 w-5 rounded-sm shadow-none ring-0"
-                          />
-                          <div>
-                            <p className="font-medium">{providerName}</p>
-                            <p className="text-[11px] text-muted-foreground">
-                              {pub.connectionId ? `Connection ${pub.connectionId.slice(0, 8)}` : "No connection"}
-                            </p>
-                          </div>
+                    <div
+                      key={pub.listingId}
+                      className="flex flex-wrap items-center justify-between gap-3 px-3 py-2 text-xs"
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="truncate font-medium">
+                            {pub.listing.title}
+                          </span>
+                          <span className="font-mono text-[10px] text-muted-foreground">
+                            ID: {publicationDisplayId(pub.listing)}
+                          </span>
                         </div>
-                      </td>
-                      <td className="break-all px-3 py-2.5 font-mono text-[11px]">
-                        {publicationDisplayId(pub.listing)}
-                      </td>
-                      <td className="px-3 py-2.5">
-                        {url ? (
-                          <a
-                            href={url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 font-medium text-primary underline-offset-2 hover:underline"
-                          >
-                            Open listing
-                            <ExternalLink className="h-3 w-3" />
-                          </a>
-                        ) : (
-                          <span className="text-muted-foreground">—</span>
-                        )}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums">
-                        {formatCurrencyAmount(
-                          Number(pub.listing.listing_price ?? 0),
-                          pub.listing.currency || "USD"
-                        )}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums">
-                        {fee && fee.totalEstimatedFees !== null ? (
-                          <button
-                            type="button"
-                            onClick={() => onOpenBreakdown(listing)}
-                            className="underline decoration-dotted underline-offset-2 hover:text-primary"
-                            title="View fee breakdown"
-                          >
-                            {formatCurrencyAmount(fee.totalEstimatedFees, fee.currency)}
-                            {fee.status === "partial" ? " *" : ""}
-                          </button>
-                        ) : (
-                          <span className="text-muted-foreground">—</span>
-                        )}
-                      </td>
-                      <td
-                        className={cn(
-                          "whitespace-nowrap px-3 py-2.5 text-right font-medium tabular-nums",
-                          profit !== null && profit !== undefined && profit < 0
-                            ? "text-destructive"
-                            : "text-emerald-600 dark:text-emerald-400"
-                        )}
-                      >
-                        {profit !== null && profit !== undefined && fee
-                          ? formatCurrencyAmount(profit, fee.currency)
-                          : "—"}
-                      </td>
-                      <td className="px-3 py-2.5 text-right tabular-nums">{pub.quantity}</td>
-                      <td className="px-3 py-2.5">
-                        <Badge
-                          variant="outline"
-                          className={cn(
-                            "gap-1 text-[10px] font-medium",
-                            statusBadgeClass(
-                              pub.publicationStatus === "sync_failed"
-                                ? "sync_failed"
-                                : pub.publicationStatus === "needs_attention"
-                                  ? "needs_attention"
-                                  : pub.publicationStatus === "active"
-                                    ? "active"
-                                    : pub.publicationStatus === "draft"
-                                      ? "draft"
-                                      : pub.publicationStatus === "syncing"
-                                        ? "syncing"
-                                        : "ended"
-                            )
-                          )}
-                        >
-                          <span
-                            className={cn(
-                              "h-1.5 w-1.5 rounded-full",
-                              publicationStatusClass(pub.publicationStatus)
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
+                          <span className="font-medium text-foreground tabular-nums">
+                            {formatCurrencyAmount(
+                              Number(pub.listing.listing_price ?? 0),
+                              pub.listing.currency || "USD"
                             )}
-                          />
-                          {PUBLICATION_STATUS_LABEL[pub.publicationStatus]}
-                        </Badge>
+                          </span>
+                          <span>Qty: {pub.quantity}</span>
+                          {fee && fee.totalEstimatedFees !== null && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenBreakdown(listing)}
+                              className="underline decoration-dotted underline-offset-2 hover:text-primary"
+                            >
+                              Est. fees{" "}
+                              {formatCurrencyAmount(
+                                fee.totalEstimatedFees,
+                                fee.currency
+                              )}
+                            </button>
+                          )}
+                          {profit !== null && profit !== undefined && fee && (
+                            <span
+                              className={cn(
+                                "font-medium tabular-nums",
+                                profit < 0
+                                  ? "text-destructive"
+                                  : "text-emerald-600 dark:text-emerald-400"
+                              )}
+                            >
+                              Net {formatCurrencyAmount(profit, fee.currency)}
+                            </span>
+                          )}
+                          <span>
+                            {PUBLICATION_STATUS_LABEL[pub.publicationStatus]}
+                          </span>
+                        </div>
                         {pub.syncError && (
-                          <p className="mt-1 max-w-[220px] break-words text-[11px] text-destructive">
+                          <p className="text-[11px] text-destructive">
                             {pub.syncError}
                           </p>
                         )}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2.5 text-[11px] text-muted-foreground">
-                        {formatSyncTime(pub.listing.last_synced_at)}
-                      </td>
-                      <td className="px-3 py-2.5">
-                        <div className="flex flex-wrap justify-end gap-1">
-                          {pub.statusKey === "draft" && (
-                            <Button
-                              size="xs"
-                              disabled={busy}
-                              onClick={() => onRowAction(listing, "publish")}
-                            >
-                              Publish
-                            </Button>
-                          )}
-                          {pub.statusKey === "active" && (
-                            <Button
-                              size="xs"
-                              variant="outline"
-                              disabled={busy}
-                              onClick={() => onRowAction(listing, "end")}
-                            >
-                              End
-                            </Button>
-                          )}
-                          {pub.statusKey === "needs_attention" && (
-                            <Button
-                              size="xs"
-                              variant="destructive"
-                              disabled={busy}
-                              onClick={() => onRowAction(listing, "retry")}
-                            >
-                              Retry
-                            </Button>
-                          )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1">
+                        {pub.statusKey === "draft" && (
+                          <Button
+                            size="xs"
+                            disabled={busy}
+                            onClick={() => onRowAction(listing, "publish")}
+                          >
+                            Publish
+                          </Button>
+                        )}
+                        {pub.failedSync && (
+                          <Button
+                            size="xs"
+                            variant="destructive"
+                            disabled={busy || syncing}
+                            onClick={() =>
+                              void onSyncItem(group.inventoryItemId)
+                            }
+                          >
+                            <RotateCcw className="mr-1 h-3 w-3" />
+                            Retry Sync
+                          </Button>
+                        )}
+                        {pub.syncError && (
                           <Button
                             size="xs"
                             variant="outline"
-                            disabled={busy}
-                            onClick={() => onEdit(listing)}
-                            title="Edit marketplace-specific listing details"
+                            onClick={() => onOpenDetails(pub.listingId)}
                           >
-                            <Pencil className="mr-1 h-3 w-3" />
-                            Edit
+                            View Error
                           </Button>
+                        )}
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          disabled={busy}
+                          onClick={() => onEdit(listing)}
+                        >
+                          <Pencil className="mr-1 h-3 w-3" />
+                          Edit
+                        </Button>
+                        {url && (
                           <Button
                             size="xs"
                             variant="ghost"
-                            onClick={() => onOpenDetails(pub.listingId)}
+                            render={
+                              <a
+                                href={url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                              />
+                            }
+                            nativeButton={false}
+                            title="View on marketplace"
                           >
-                            Details
+                            <ExternalLink className="h-3.5 w-3.5" />
                           </Button>
-                        </div>
-                      </td>
-                    </tr>
+                        )}
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          className="text-muted-foreground hover:text-destructive"
+                          disabled={busy}
+                          onClick={() => onRequestDelete(listing)}
+                          title="Remove listing"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      </div>
+                    </div>
                   );
                 })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -646,17 +713,28 @@ export function ConsolidatedListingsTable({
   conflicts,
   visibleColumns,
   feeEstimateById,
+  selectedIds,
+  onToggleSelect,
+  onToggleSelectAll,
+  syncingItemIds,
   busy,
   hasActiveFilters,
   onResetFilters,
   onOpenDetails,
   onRowAction,
   onEdit,
+  onDeleteListing,
   onOpenBreakdown,
   onInventoryQuantitySave,
-  onSyncAction,
+  onSyncItem,
 }: ConsolidatedListingsTableProps) {
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
+  const [inspectedAccount, setInspectedAccount] = useState<{
+    group: InventoryGroup;
+    account: MarketplaceAccountGroup;
+  } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ListingRow | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const hasColumn = (id: ListingColumnId) => visibleColumns.includes(id);
   const toggleExpanded = (id: string) => {
@@ -668,119 +746,171 @@ export function ConsolidatedListingsTable({
     });
   };
 
+  const allSelected =
+    groups.length > 0 &&
+    groups.every((g) => selectedIds.has(g.inventoryItemId));
+
   function primaryAction(group: InventoryGroup) {
-    if (group.hasOversellRisk || group.hasSyncFailure || group.status === "sync_failed" || group.status === "needs_attention") {
+    const syncing = syncingItemIds.has(group.inventoryItemId);
+    // Only show Retry Sync for actual synchronization failures
+    if (group.hasSyncFailure) {
       return (
         <Button
           size="xs"
           variant="destructive"
-          disabled={busy}
-          onClick={() => onSyncAction("all")}
+          disabled={busy || syncing}
+          onClick={() => void onSyncItem(group.inventoryItemId)}
         >
-          {busy ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <RotateCcw className="mr-1 h-3 w-3" />}
+          {syncing ? (
+            <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+          ) : (
+            <RotateCcw className="mr-1 h-3 w-3" />
+          )}
           Retry Sync
         </Button>
       );
     }
-    if (group.status === "draft" || group.draftListingCount > 0) {
+    if (group.status === "needs_attention") {
+      return (
+        <Button
+          size="xs"
+          variant="destructive"
+          onClick={() => toggleExpanded(group.inventoryItemId)}
+        >
+          Fix Issue
+        </Button>
+      );
+    }
+    if (group.status === "draft" && group.draftListingCount > 0) {
       const draftListing = group.publications.find(
-        (pub) => pub.statusKey === "draft" || pub.statusKey === "needs_attention"
+        (pub) => pub.statusKey === "draft"
       );
       if (draftListing) {
         return (
           <Button
             size="xs"
             disabled={busy}
-            onClick={() => onRowAction(draftListing.listing as unknown as ListingRow, "publish")}
+            onClick={() =>
+              onRowAction(
+                draftListing.listing as unknown as ListingRow,
+                "publish"
+              )
+            }
           >
             Publish
           </Button>
         );
       }
     }
-    if (group.activeListingCount > 0) {
+    if (group.accountGroups.length > 0) {
       return (
-        <Button size="xs" variant="outline" onClick={() => toggleExpanded(group.inventoryItemId)}>
-          {expandedIds.has(group.inventoryItemId) ? "Hide" : "View"} Listings
-        </Button>
-      );
-    }
-    if (group.status === "sold_out") {
-      return (
-        <Button size="xs" variant="outline" onClick={() => toggleExpanded(group.inventoryItemId)}>
-          Manage Stock
+        <Button
+          size="xs"
+          variant="outline"
+          onClick={() => toggleExpanded(group.inventoryItemId)}
+        >
+          {expandedIds.has(group.inventoryItemId) ? "Hide" : "Manage"}
         </Button>
       );
     }
     return (
       <Button
         size="xs"
-        render={<Link href={`/listings/create?inventoryItemId=${group.inventoryItemId}`} />}
+        variant="outline"
+        render={
+          <Link
+            href={`/listings/create?inventoryItemId=${group.inventoryItemId}`}
+          />
+        }
         nativeButton={false}
       >
         <Plus className="mr-1 h-3 w-3" />
-        Create Listing
+        List
       </Button>
     );
   }
 
-  function renderBadges(group: InventoryGroup) {
-    if (group.publications.length === 0) {
-      return <span className="text-xs text-muted-foreground">Not listed</span>;
+  function renderAccountBadges(group: InventoryGroup) {
+    if (group.accountGroups.length === 0) {
+      return (
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-dashed px-2 py-0.5 text-[11px] text-muted-foreground">
+          <span className="h-1.5 w-1.5 rounded-full bg-muted-foreground/50" />
+          Not Listed
+        </span>
+      );
     }
+
+    const MAX_VISIBLE = 3;
+    const shown = group.accountGroups.slice(0, MAX_VISIBLE);
+    const overflow = group.accountGroups.length - MAX_VISIBLE;
+
     return (
-      <div className="flex flex-wrap gap-1.5">
-        {group.publications.map((pub) => (
+      <div className="flex flex-wrap items-center gap-1.5">
+        {shown.map((account) => (
           <button
-            key={pub.listingId}
+            key={account.accountKey}
             type="button"
-            onClick={() => toggleExpanded(group.inventoryItemId)}
+            onClick={(e) => {
+              e.stopPropagation();
+              setInspectedAccount({ group, account });
+            }}
             className={cn(
-              "inline-flex items-center gap-1.5 rounded-full border bg-background px-2 py-1 text-[11px] font-medium transition-colors hover:border-primary/50 hover:bg-accent",
-              (pub.failedSync || pub.publicationStatus === "sync_failed") &&
-                "border-destructive/40 bg-destructive/5"
+              "inline-flex items-center gap-1.5 rounded-full border bg-background px-2 py-0.5 text-[11px] font-medium transition-colors hover:bg-accent",
+              accountBadgeBorderClass(account.status)
             )}
-            title={`${getProviderDisplayName(pub.provider)} — ${PUBLICATION_STATUS_LABEL[pub.publicationStatus]}`}
+            title={`${account.displayLabel}${account.accountName && !account.displayLabel.includes(account.accountName) ? ` (${account.accountName})` : ""} — ${ACCOUNT_STATUS_LABEL[account.status]}`}
           >
             <MarketplaceIcon
-              provider={asProvider(pub.provider)}
+              provider={asProvider(account.provider)}
               size="sm"
-              className="h-4 w-4 rounded-sm shadow-none ring-0"
+              className="h-3.5 w-3.5 rounded-sm shadow-none ring-0"
             />
-            <span>{getProviderDisplayName(pub.provider)}</span>
+            <span className="max-w-[130px] truncate">{account.displayLabel}</span>
             <span
               className={cn(
-                "h-1.5 w-1.5 rounded-full",
-                publicationStatusClass(pub.publicationStatus)
+                "h-1.5 w-1.5 shrink-0 rounded-full",
+                accountDotClass(account.status)
               )}
             />
-            <span className="text-muted-foreground">
-              {PUBLICATION_STATUS_LABEL[pub.publicationStatus]}
-            </span>
+            {account.listingCount > 1 && (
+              <span className="rounded bg-muted px-1 text-[10px] text-muted-foreground tabular-nums">
+                ×{account.listingCount}
+              </span>
+            )}
           </button>
         ))}
+        {overflow > 0 && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              toggleExpanded(group.inventoryItemId);
+            }}
+            className="rounded-full border bg-muted/50 px-2 py-0.5 text-[11px] font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
+          >
+            +{overflow} more
+          </button>
+        )}
       </div>
     );
   }
 
   function renderStatusCell(group: InventoryGroup) {
     return (
-      <div className="flex flex-col items-start gap-1">
+      <div className="flex flex-col items-start gap-0.5">
         <Badge
           variant="outline"
           className={cn("text-[11px] font-medium", statusBadgeClass(group.status))}
         >
-          {group.hasOversellRisk && <AlertTriangle className="mr-1 h-3 w-3" />}
+          {(group.status === "needs_attention" ||
+            group.status === "sync_failed") && (
+            <AlertTriangle className="mr-1 h-3 w-3" />
+          )}
           {GROUP_STATUS_LABEL[group.status]}
         </Badge>
-        <span className="text-[11px] text-muted-foreground">
-          Inventory: {AVAILABILITY_LABEL[group.availabilityStatus]}
+        <span className="text-[10px] text-muted-foreground">
+          {AVAILABILITY_LABEL[group.availabilityStatus]}
         </span>
-        {group.hasOversellRisk && (
-          <span className="text-[11px] font-medium text-destructive">
-            Oversell risk
-          </span>
-        )}
       </div>
     );
   }
@@ -801,7 +931,8 @@ export function ConsolidatedListingsTable({
       case "sku":
         return <span className="font-mono text-[11px]">{inv.sku || "—"}</span>;
       case "marketValue":
-        return inv.estimated_market_value !== null && inv.estimated_market_value !== undefined
+        return inv.estimated_market_value !== null &&
+          inv.estimated_market_value !== undefined
           ? formatCurrencyAmount(
               Number(inv.estimated_market_value),
               inv.currency || "USD"
@@ -809,7 +940,10 @@ export function ConsolidatedListingsTable({
           : "—";
       case "price":
         return primary
-          ? formatCurrencyAmount(Number(primary.listing_price ?? 0), primary.currency || "USD")
+          ? formatCurrencyAmount(
+              Number(primary.listing_price ?? 0),
+              primary.currency || "USD"
+            )
           : "—";
       case "fees":
         if (!primary || !fee || fee.totalEstimatedFees === null) return "—";
@@ -824,7 +958,11 @@ export function ConsolidatedListingsTable({
           </button>
         );
       case "estimatedProfit":
-        if (!fee || fee.profit.estimatedProfit === null || fee.profit.estimatedProfit === undefined) {
+        if (
+          !fee ||
+          fee.profit.estimatedProfit === null ||
+          fee.profit.estimatedProfit === undefined
+        ) {
           return "—";
         }
         return (
@@ -840,7 +978,8 @@ export function ConsolidatedListingsTable({
           </span>
         );
       case "listingTemplate":
-        return primary && typeof primary.metadata?.listingTemplateName === "string"
+        return primary &&
+          typeof primary.metadata?.listingTemplateName === "string"
           ? primary.metadata.listingTemplateName
           : "—";
       default:
@@ -848,71 +987,109 @@ export function ConsolidatedListingsTable({
     }
   }
 
+  const totalColSpan = Math.max(1, visibleColumns.length) + 1;
+
   return (
     <>
       {/* Desktop Table */}
       <div className="hidden overflow-x-auto rounded-xl border bg-card shadow-xs lg:block">
-        <table className="w-full min-w-[900px] text-sm">
+        <table className="w-full min-w-[880px] text-sm">
           <thead className="border-b bg-muted/40 text-xs text-muted-foreground">
             <tr>
+              <th className="w-10 px-3 py-2.5 text-left">
+                <input
+                  type="checkbox"
+                  checked={allSelected}
+                  onChange={onToggleSelectAll}
+                  aria-label="Select all visible inventory items"
+                  className="h-3.5 w-3.5 cursor-pointer accent-primary"
+                />
+              </th>
               {hasColumn("card") && (
-                <th className="min-w-[250px] px-4 py-3 text-left font-medium">Card</th>
+                <th className="min-w-[260px] px-3 py-2.5 text-left font-medium">
+                  Card
+                </th>
               )}
               {hasColumn("quantity") && (
-                <th className="min-w-[130px] px-4 py-3 text-left font-medium">
-                  Available Quantity
+                <th className="w-[100px] px-3 py-2.5 text-left font-medium">
+                  Available
                 </th>
               )}
               {hasColumn("marketplace") && (
-                <th className="min-w-[220px] px-4 py-3 text-left font-medium">Marketplaces</th>
+                <th className="min-w-[220px] px-3 py-2.5 text-left font-medium">
+                  Marketplaces
+                </th>
               )}
-              {hasColumn("set") && <th className="px-4 py-3 text-left font-medium">Set</th>}
-              {hasColumn("rarity") && <th className="px-4 py-3 text-left font-medium">Rarity</th>}
-              {hasColumn("finish") && <th className="px-4 py-3 text-left font-medium">Finish</th>}
+              {hasColumn("set") && (
+                <th className="px-3 py-2.5 text-left font-medium">Set</th>
+              )}
+              {hasColumn("rarity") && (
+                <th className="px-3 py-2.5 text-left font-medium">Rarity</th>
+              )}
+              {hasColumn("finish") && (
+                <th className="px-3 py-2.5 text-left font-medium">Finish</th>
+              )}
               {hasColumn("condition") && (
-                <th className="px-4 py-3 text-left font-medium">Condition</th>
+                <th className="px-3 py-2.5 text-left font-medium">Condition</th>
               )}
-              {hasColumn("sku") && <th className="px-4 py-3 text-left font-medium">SKU</th>}
+              {hasColumn("sku") && (
+                <th className="px-3 py-2.5 text-left font-medium">SKU</th>
+              )}
               {hasColumn("marketValue") && (
-                <th className="px-4 py-3 text-right font-medium">Market Value</th>
+                <th className="px-3 py-2.5 text-right font-medium">
+                  Market Value
+                </th>
               )}
               {hasColumn("price") && (
-                <th className="px-4 py-3 text-right font-medium">Listing Price</th>
+                <th className="px-3 py-2.5 text-right font-medium">Price</th>
               )}
               {hasColumn("fees") && (
-                <th className="px-4 py-3 text-right font-medium">Estimated Fees</th>
+                <th className="px-3 py-2.5 text-right font-medium">
+                  Est. Fees
+                </th>
               )}
               {hasColumn("estimatedProfit") && (
-                <th className="px-4 py-3 text-right font-medium">Estimated Profit</th>
+                <th className="px-3 py-2.5 text-right font-medium">
+                  Est. Profit
+                </th>
               )}
               {hasColumn("listingTemplate") && (
-                <th className="px-4 py-3 text-left font-medium">Template</th>
+                <th className="px-3 py-2.5 text-left font-medium">Template</th>
               )}
               {hasColumn("status") && (
-                <th className="px-4 py-3 text-left font-medium">Status</th>
+                <th className="w-[140px] px-3 py-2.5 text-left font-medium">
+                  Status
+                </th>
               )}
               {hasColumn("actions") && (
-                <th className="px-4 py-3 text-right font-medium">Actions</th>
+                <th className="w-[145px] px-3 py-2.5 text-right font-medium">
+                  Actions
+                </th>
               )}
             </tr>
           </thead>
           <tbody>
             {groups.length === 0 ? (
               <TableEmptyRow
-                colSpan={Math.max(1, visibleColumns.length)}
+                colSpan={totalColSpan}
                 title={
                   allGroupCount === 0
                     ? "No inventory yet"
-                    : "No matching inventory items"
+                    : "No matching listings"
                 }
                 description={
                   allGroupCount === 0
-                    ? "Add cards to inventory, then create listings to publish them across marketplaces."
-                    : "Try clearing your search or switching filters."
+                    ? "Add cards to inventory, then publish them across your connected marketplaces."
+                    : "Try clearing your search or adjusting the platform, account, or status filter."
                 }
                 action={
                   hasActiveFilters ? (
-                    <Button type="button" size="xs" variant="outline" onClick={onResetFilters}>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={onResetFilters}
+                    >
                       <RotateCcw className="mr-1 h-3 w-3" />
                       Clear filters
                     </Button>
@@ -922,48 +1099,80 @@ export function ConsolidatedListingsTable({
             ) : (
               groups.map((group) => {
                 const expanded = expandedIds.has(group.inventoryItemId);
-                const listingIds = new Set(group.publications.map((pub) => pub.listingId));
+                const selected = selectedIds.has(group.inventoryItemId);
+                const syncing = syncingItemIds.has(group.inventoryItemId);
+                const listingIds = new Set(
+                  group.publications.map((pub) => pub.listingId)
+                );
                 const groupConflicts = conflicts
                   .filter(
                     (conflict) =>
                       conflict.status === "open" &&
                       (conflict.inventory_item_id === group.inventoryItemId ||
-                        (conflict.listing_id ? listingIds.has(conflict.listing_id) : false))
+                        (conflict.listing_id
+                          ? listingIds.has(conflict.listing_id)
+                          : false))
                   )
                   .map((conflict) => conflict as unknown as Record<string, unknown>);
-                const subtitle = [
+
+                const metaLine = [
                   group.inventory.set_name,
-                  group.inventory.card_number ? `#${group.inventory.card_number}` : null,
-                  group.inventory.game_slug?.toUpperCase(),
+                  group.inventory.card_number
+                    ? `#${group.inventory.card_number}`
+                    : null,
+                  group.inventory.condition
+                    ? formatConditionLabel(group.inventory.condition)
+                    : null,
+                  group.inventory.finish
+                    ? formatFinishLabel(group.inventory.finish)
+                    : null,
                 ]
                   .filter(Boolean)
                   .join(" · ");
+
+                const primaryUrl = group.primaryListing
+                  ? resolvePublicationUrl(
+                      group.publications[0],
+                      connections
+                    )
+                  : null;
+
                 return (
                   <Fragment key={group.inventoryItemId}>
                     <tr
                       className={cn(
-                        "border-b align-top transition-colors hover:bg-muted/25",
+                        "border-b align-middle transition-colors hover:bg-muted/25",
                         expanded && "bg-muted/20",
+                        selected && "bg-primary/[0.03]",
                         group.hasOversellRisk && "bg-destructive/[0.03]"
                       )}
                     >
+                      <td className="px-3 py-2.5">
+                        <input
+                          type="checkbox"
+                          checked={selected}
+                          onChange={() => onToggleSelect(group.inventoryItemId)}
+                          aria-label={`Select ${group.inventory.card_name}`}
+                          className="h-3.5 w-3.5 cursor-pointer accent-primary"
+                        />
+                      </td>
                       {hasColumn("card") && (
-                        <td className="px-4 py-4">
-                          <div className="flex items-start gap-2.5">
+                        <td className="px-3 py-2.5">
+                          <div className="flex items-center gap-2.5">
                             <button
                               type="button"
                               onClick={() => toggleExpanded(group.inventoryItemId)}
-                              className="mt-1 rounded-md p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                              className="rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                               aria-label={
                                 expanded
-                                  ? `Collapse marketplace details for ${group.inventory.card_name}`
-                                  : `Expand marketplace details for ${group.inventory.card_name}`
+                                  ? `Collapse ${group.inventory.card_name}`
+                                  : `Expand ${group.inventory.card_name}`
                               }
                               aria-expanded={expanded}
                             >
                               <ChevronDown
                                 className={cn(
-                                  "h-4 w-4 transition-transform",
+                                  "h-3.5 w-3.5 transition-transform",
                                   expanded && "rotate-180"
                                 )}
                               />
@@ -972,22 +1181,16 @@ export function ConsolidatedListingsTable({
                             <div className="min-w-0">
                               <button
                                 type="button"
-                                onClick={() => toggleExpanded(group.inventoryItemId)}
-                                className="block max-w-full break-words text-left text-sm font-medium leading-snug text-foreground hover:underline focus:outline-none focus-visible:underline"
+                                onClick={() =>
+                                  toggleExpanded(group.inventoryItemId)
+                                }
+                                className="block max-w-[280px] truncate text-left text-sm font-medium text-foreground hover:underline"
                               >
                                 {group.inventory.card_name}
                               </button>
-                              {subtitle && (
-                                <p className="mt-1 break-words text-xs leading-snug text-muted-foreground">
-                                  {subtitle}
-                                </p>
-                              )}
-                              {group.inventory.condition && (
-                                <p className="mt-0.5 text-[11px] text-muted-foreground">
-                                  {formatConditionLabel(group.inventory.condition)}
-                                  {group.inventory.finish
-                                    ? ` · ${formatFinishLabel(group.inventory.finish)}`
-                                    : ""}
+                              {metaLine && (
+                                <p className="mt-0.5 max-w-[300px] truncate text-[11px] text-muted-foreground">
+                                  {metaLine}
                                 </p>
                               )}
                             </div>
@@ -995,88 +1198,96 @@ export function ConsolidatedListingsTable({
                         </td>
                       )}
                       {hasColumn("quantity") && (
-                        <td className="px-4 py-4">
+                        <td className="px-3 py-2.5">
                           <button
                             type="button"
                             onClick={() => toggleExpanded(group.inventoryItemId)}
                             className="text-left"
-                            title="Available = Total stock - Reserved - Sold. Click to manage stock."
+                            title={`Total ${group.numbers.totalStock} · Reserved ${group.numbers.reservedQuantity} · Sold ${group.numbers.soldQuantity}`}
                           >
                             <span
                               className={cn(
-                                "text-xl font-semibold tabular-nums",
-                                group.numbers.availableQuantity <= 0 && "text-destructive"
+                                "text-base font-semibold tabular-nums",
+                                group.numbers.availableQuantity <= 0 &&
+                                  "text-destructive"
                               )}
                             >
                               {group.numbers.availableQuantity}
                             </span>
-                            <span className="mt-0.5 block text-[11px] text-muted-foreground">
-                              Total {group.numbers.totalStock} · Reserved{" "}
-                              {group.numbers.reservedQuantity} · Sold{" "}
-                              {group.numbers.soldQuantity}
+                            <span className="ml-1 text-[11px] text-muted-foreground tabular-nums">
+                              / {group.numbers.onHandQuantity}
                             </span>
+                            {group.numbers.reservedQuantity > 0 && (
+                              <span className="block text-[10px] text-amber-700 dark:text-amber-300">
+                                {group.numbers.reservedQuantity} reserved
+                              </span>
+                            )}
                           </button>
                         </td>
                       )}
                       {hasColumn("marketplace") && (
-                        <td className="px-4 py-4">{renderBadges(group)}</td>
+                        <td className="px-3 py-2.5">
+                          {renderAccountBadges(group)}
+                        </td>
                       )}
                       {hasColumn("set") && (
-                        <td className="max-w-[200px] break-words px-4 py-4 text-xs">
+                        <td className="max-w-[180px] truncate px-3 py-2.5 text-xs">
                           {renderOptionalCell(group, "set")}
                         </td>
                       )}
                       {hasColumn("rarity") && (
-                        <td className="break-words px-4 py-4 text-xs">
+                        <td className="px-3 py-2.5 text-xs">
                           {renderOptionalCell(group, "rarity")}
                         </td>
                       )}
                       {hasColumn("finish") && (
-                        <td className="break-words px-4 py-4 text-xs">
+                        <td className="px-3 py-2.5 text-xs">
                           {renderOptionalCell(group, "finish")}
                         </td>
                       )}
                       {hasColumn("condition") && (
-                        <td className="break-words px-4 py-4 text-xs">
+                        <td className="px-3 py-2.5 text-xs">
                           {renderOptionalCell(group, "condition")}
                         </td>
                       )}
                       {hasColumn("sku") && (
-                        <td className="break-words px-4 py-4 text-xs">
+                        <td className="px-3 py-2.5 text-xs">
                           {renderOptionalCell(group, "sku")}
                         </td>
                       )}
                       {hasColumn("marketValue") && (
-                        <td className="whitespace-nowrap px-4 py-4 text-right text-xs tabular-nums">
+                        <td className="whitespace-nowrap px-3 py-2.5 text-right text-xs tabular-nums">
                           {renderOptionalCell(group, "marketValue")}
                         </td>
                       )}
                       {hasColumn("price") && (
-                        <td className="whitespace-nowrap px-4 py-4 text-right text-xs font-medium tabular-nums">
+                        <td className="whitespace-nowrap px-3 py-2.5 text-right text-xs font-medium tabular-nums">
                           {renderOptionalCell(group, "price")}
                         </td>
                       )}
                       {hasColumn("fees") && (
-                        <td className="whitespace-nowrap px-4 py-4 text-right text-xs">
+                        <td className="whitespace-nowrap px-3 py-2.5 text-right text-xs">
                           {renderOptionalCell(group, "fees")}
                         </td>
                       )}
                       {hasColumn("estimatedProfit") && (
-                        <td className="whitespace-nowrap px-4 py-4 text-right text-xs tabular-nums">
+                        <td className="whitespace-nowrap px-3 py-2.5 text-right text-xs tabular-nums">
                           {renderOptionalCell(group, "estimatedProfit")}
                         </td>
                       )}
                       {hasColumn("listingTemplate") && (
-                        <td className="max-w-[180px] break-words px-4 py-4 text-xs">
+                        <td className="max-w-[160px] truncate px-3 py-2.5 text-xs">
                           {renderOptionalCell(group, "listingTemplate")}
                         </td>
                       )}
                       {hasColumn("status") && (
-                        <td className="px-4 py-4">{renderStatusCell(group)}</td>
+                        <td className="px-3 py-2.5">
+                          {renderStatusCell(group)}
+                        </td>
                       )}
                       {hasColumn("actions") && (
-                        <td className="px-4 py-4 text-right">
-                          <div className="flex items-center justify-end gap-1.5">
+                        <td className="px-3 py-2.5 text-right">
+                          <div className="flex items-center justify-end gap-1">
                             {primaryAction(group)}
                             <DropdownMenu>
                               <DropdownMenuTrigger
@@ -1090,30 +1301,87 @@ export function ConsolidatedListingsTable({
                                   </Button>
                                 }
                               />
-                              <DropdownMenuContent align="end" className="w-52">
-                                <DropdownMenuItem onClick={() => toggleExpanded(group.inventoryItemId)}>
-                                  {expanded ? "Hide marketplace details" : "Show marketplace details"}
+                              <DropdownMenuContent align="end" className="w-48">
+                                <DropdownMenuItem
+                                  onClick={() =>
+                                    toggleExpanded(group.inventoryItemId)
+                                  }
+                                >
+                                  {expanded
+                                    ? "Hide marketplace panel"
+                                    : "Manage marketplaces"}
                                 </DropdownMenuItem>
                                 {group.primaryListing && (
                                   <>
                                     <DropdownMenuItem
-                                      onClick={() => onOpenDetails(group.primaryListing!.id)}
-                                    >
-                                      View listing details
-                                    </DropdownMenuItem>
-                                    <DropdownMenuItem
-                                      onClick={() => onEdit(group.primaryListing as unknown as ListingRow)}
+                                      onClick={() =>
+                                        onEdit(
+                                          group.primaryListing as unknown as ListingRow
+                                        )
+                                      }
                                     >
                                       <Pencil className="h-3.5 w-3.5" />
-                                      Edit listing
+                                      Edit Listing
+                                    </DropdownMenuItem>
+                                    {primaryUrl && (
+                                      <DropdownMenuItem
+                                        onClick={() =>
+                                          window.open(
+                                            primaryUrl,
+                                            "_blank",
+                                            "noopener,noreferrer"
+                                          )
+                                        }
+                                      >
+                                        <ExternalLink className="h-3.5 w-3.5" />
+                                        View on Marketplace
+                                      </DropdownMenuItem>
+                                    )}
+                                    {(group.hasSyncFailure ||
+                                      group.status === "needs_attention") && (
+                                      <DropdownMenuItem
+                                        onClick={() =>
+                                          onOpenDetails(
+                                            group.primaryListing!.id
+                                          )
+                                        }
+                                      >
+                                        <AlertTriangle className="h-3.5 w-3.5 text-destructive" />
+                                        View Sync Error
+                                      </DropdownMenuItem>
+                                    )}
+                                  </>
+                                )}
+                                {group.publications.length > 0 && (
+                                  <>
+                                    <DropdownMenuSeparator />
+                                    <DropdownMenuItem
+                                      disabled={busy || syncing}
+                                      onClick={() =>
+                                        void onSyncItem(group.inventoryItemId)
+                                      }
+                                    >
+                                      <RefreshCw className="h-3.5 w-3.5" />
+                                      Sync Now
                                     </DropdownMenuItem>
                                   </>
                                 )}
-                                <DropdownMenuSeparator />
-                                <DropdownMenuItem onClick={() => onSyncAction("all")}>
-                                  <RotateCcw className="h-3.5 w-3.5" />
-                                  Sync all inventory
-                                </DropdownMenuItem>
+                                {group.primaryListing && (
+                                  <>
+                                    <DropdownMenuSeparator />
+                                    <DropdownMenuItem
+                                      className="text-destructive focus:text-destructive"
+                                      onClick={() =>
+                                        setDeleteTarget(
+                                          group.primaryListing as unknown as ListingRow
+                                        )
+                                      }
+                                    >
+                                      <Trash2 className="h-3.5 w-3.5" />
+                                      Remove Listing
+                                    </DropdownMenuItem>
+                                  </>
+                                )}
                               </DropdownMenuContent>
                             </DropdownMenu>
                           </div>
@@ -1122,18 +1390,21 @@ export function ConsolidatedListingsTable({
                     </tr>
                     {expanded && (
                       <tr className="border-b last:border-b-0">
-                        <td colSpan={Math.max(1, visibleColumns.length)} className="p-0">
-                          <ExpandedDetails
+                        <td colSpan={totalColSpan} className="p-0">
+                          <ExpandedMarketplacePanel
                             group={group}
                             feeEstimateById={feeEstimateById}
                             connections={connections}
                             openConflicts={groupConflicts}
+                            syncing={syncing}
                             busy={busy}
                             onOpenDetails={onOpenDetails}
                             onRowAction={onRowAction}
                             onEdit={onEdit}
+                            onRequestDelete={(l) => setDeleteTarget(l)}
                             onOpenBreakdown={onOpenBreakdown}
                             onInventoryQuantitySave={onInventoryQuantitySave}
+                            onSyncItem={onSyncItem}
                           />
                         </td>
                       </tr>
@@ -1147,16 +1418,16 @@ export function ConsolidatedListingsTable({
       </div>
 
       {/* Mobile Card List */}
-      <div className="space-y-3 lg:hidden">
+      <div className="space-y-2.5 lg:hidden">
         {groups.length === 0 ? (
           <div className="rounded-xl border bg-card p-6 text-center">
             <p className="text-sm font-medium">
-              {allGroupCount === 0 ? "No inventory yet" : "No matching inventory items"}
+              {allGroupCount === 0 ? "No inventory yet" : "No matching listings"}
             </p>
             <p className="mt-1 text-xs text-muted-foreground">
               {allGroupCount === 0
-                ? "Add cards to inventory, then create listings to publish them across marketplaces."
-                : "Try clearing your search or switching filters."}
+                ? "Add cards to inventory, then publish them across your connected marketplaces."
+                : "Try clearing your search or adjusting filters."}
             </p>
             {hasActiveFilters && (
               <Button
@@ -1174,21 +1445,32 @@ export function ConsolidatedListingsTable({
         ) : (
           groups.map((group) => {
             const expanded = expandedIds.has(group.inventoryItemId);
-            const listingIds = new Set(group.publications.map((pub) => pub.listingId));
+            const syncing = syncingItemIds.has(group.inventoryItemId);
+            const listingIds = new Set(
+              group.publications.map((pub) => pub.listingId)
+            );
             const groupConflicts = conflicts
               .filter(
                 (conflict) =>
                   conflict.status === "open" &&
                   (conflict.inventory_item_id === group.inventoryItemId ||
-                    (conflict.listing_id ? listingIds.has(conflict.listing_id) : false))
+                    (conflict.listing_id
+                      ? listingIds.has(conflict.listing_id)
+                      : false))
               )
               .map((conflict) => conflict as unknown as Record<string, unknown>);
-            const subtitle = [
+            const metaLine = [
               group.inventory.set_name,
-              group.inventory.card_number ? `#${group.inventory.card_number}` : null,
+              group.inventory.card_number
+                ? `#${group.inventory.card_number}`
+                : null,
+              group.inventory.condition
+                ? formatConditionLabel(group.inventory.condition)
+                : null,
             ]
               .filter(Boolean)
               .join(" · ");
+
             return (
               <div
                 key={group.inventoryItemId}
@@ -1197,69 +1479,84 @@ export function ConsolidatedListingsTable({
                   group.hasOversellRisk && "border-destructive/40"
                 )}
               >
-                <div className="flex items-start gap-3">
-                  <GroupThumbnail group={group} size="lg" />
+                <div className="flex items-start gap-2.5">
+                  <input
+                    type="checkbox"
+                    checked={selectedIds.has(group.inventoryItemId)}
+                    onChange={() => onToggleSelect(group.inventoryItemId)}
+                    aria-label={`Select ${group.inventory.card_name}`}
+                    className="mt-1 h-3.5 w-3.5 cursor-pointer accent-primary"
+                  />
+                  <GroupThumbnail group={group} size="md" />
                   <div className="min-w-0 flex-1">
                     <button
                       type="button"
                       onClick={() => toggleExpanded(group.inventoryItemId)}
-                      className="block max-w-full break-words text-left text-sm font-medium leading-snug hover:underline"
+                      className="block max-w-full truncate text-left text-sm font-medium hover:underline"
                     >
                       {group.inventory.card_name}
                     </button>
-                    {subtitle && (
-                      <p className="mt-0.5 break-words text-xs text-muted-foreground">
-                        {subtitle}
+                    {metaLine && (
+                      <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
+                        {metaLine}
                       </p>
                     )}
-                    <div className="mt-2">{renderBadges(group)}</div>
+                    <div className="mt-1.5">{renderAccountBadges(group)}</div>
                   </div>
                   <button
                     type="button"
                     onClick={() => toggleExpanded(group.inventoryItemId)}
-                    className="rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
-                    aria-label={expanded ? "Collapse marketplace details" : "Expand marketplace details"}
-                    aria-expanded={expanded}
+                    className="rounded p-1 text-muted-foreground hover:bg-accent"
+                    aria-label={expanded ? "Collapse" : "Expand"}
                   >
-                    <ChevronDown className={cn("h-4 w-4 transition-transform", expanded && "rotate-180")} />
+                    <ChevronDown
+                      className={cn(
+                        "h-4 w-4 transition-transform",
+                        expanded && "rotate-180"
+                      )}
+                    />
                   </button>
                 </div>
-                <div className="mt-3 grid grid-cols-2 gap-2 rounded-lg bg-muted/30 px-3 py-2 text-xs">
+
+                <div className="mt-2.5 flex items-center justify-between gap-2 border-t pt-2 text-xs">
                   <div>
-                    <p className="text-[10px] uppercase tracking-wide text-muted-foreground">
-                      Available quantity
-                    </p>
-                    <p
+                    <span className="text-muted-foreground">Available: </span>
+                    <strong
                       className={cn(
-                        "text-lg font-semibold tabular-nums",
-                        group.numbers.availableQuantity <= 0 && "text-destructive"
+                        "tabular-nums",
+                        group.numbers.availableQuantity <= 0 &&
+                          "text-destructive"
                       )}
                     >
                       {group.numbers.availableQuantity}
-                    </p>
-                    <p className="text-[10px] text-muted-foreground">
-                      Total {group.numbers.totalStock} · Reserved {group.numbers.reservedQuantity} · Sold{" "}
-                      {group.numbers.soldQuantity}
-                    </p>
+                    </strong>
+                    <span className="text-muted-foreground">
+                      {" "}
+                      / {group.numbers.onHandQuantity}
+                    </span>
                   </div>
-                  <div className="text-right">{renderStatusCell(group)}</div>
+                  <div className="flex items-center gap-2">
+                    {renderStatusCell(group)}
+                    {primaryAction(group)}
+                  </div>
                 </div>
-                <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
-                  {primaryAction(group)}
-                </div>
+
                 {expanded && (
-                  <div className="mt-3 -mx-3 -mb-3 overflow-x-auto rounded-b-xl">
-                    <ExpandedDetails
+                  <div className="mt-2.5 -mx-3 -mb-3 overflow-hidden rounded-b-xl border-t">
+                    <ExpandedMarketplacePanel
                       group={group}
                       feeEstimateById={feeEstimateById}
                       connections={connections}
                       openConflicts={groupConflicts}
+                      syncing={syncing}
                       busy={busy}
                       onOpenDetails={onOpenDetails}
                       onRowAction={onRowAction}
                       onEdit={onEdit}
+                      onRequestDelete={(l) => setDeleteTarget(l)}
                       onOpenBreakdown={onOpenBreakdown}
                       onInventoryQuantitySave={onInventoryQuantitySave}
+                      onSyncItem={onSyncItem}
                     />
                   </div>
                 )}
@@ -1268,6 +1565,237 @@ export function ConsolidatedListingsTable({
           })
         )}
       </div>
+
+      {/* Clicking a Marketplace Badge opens Account Quick-Inspect Dialog */}
+      <Dialog
+        open={Boolean(inspectedAccount)}
+        onOpenChange={(open) => !open && setInspectedAccount(null)}
+      >
+        <DialogContent className="sm:max-w-lg">
+          {inspectedAccount && (
+            <>
+              <DialogHeader>
+                <DialogTitle className="flex items-center gap-2">
+                  <MarketplaceIcon
+                    provider={asProvider(inspectedAccount.account.provider)}
+                    size="sm"
+                    className="h-5 w-5 rounded-sm shadow-none ring-0"
+                  />
+                  <span>
+                    {getProviderDisplayName(inspectedAccount.account.provider)}
+                    {inspectedAccount.account.accountName
+                      ? `: ${inspectedAccount.account.accountName}`
+                      : ""}
+                  </span>
+                </DialogTitle>
+                <DialogDescription>
+                  {inspectedAccount.group.inventory.card_name} ·{" "}
+                  {inspectedAccount.account.listingCount} listing
+                  {inspectedAccount.account.listingCount === 1 ? "" : "s"} in
+                  this connected account
+                </DialogDescription>
+              </DialogHeader>
+
+              <div className="space-y-2.5 text-xs">
+                {inspectedAccount.account.publications.map((pub) => {
+                  const listing = pub.listing as unknown as ListingRow;
+                  const url = resolvePublicationUrl(pub, connections);
+                  return (
+                    <div
+                      key={pub.listingId}
+                      className="space-y-2 rounded-lg border bg-muted/20 p-3"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <p className="font-medium leading-snug">
+                          {pub.listing.title}
+                        </p>
+                        <Badge
+                          variant="outline"
+                          className={cn(
+                            "shrink-0 text-[10px]",
+                            statusBadgeClass(
+                              pub.publicationStatus === "sync_failed"
+                                ? "sync_failed"
+                                : pub.publicationStatus === "needs_attention"
+                                  ? "needs_attention"
+                                  : pub.publicationStatus === "syncing"
+                                    ? "syncing"
+                                    : pub.publicationStatus === "active"
+                                      ? "active"
+                                      : pub.publicationStatus === "draft"
+                                        ? "draft"
+                                        : "ended"
+                            )
+                          )}
+                        >
+                          {PUBLICATION_STATUS_LABEL[pub.publicationStatus]}
+                        </Badge>
+                      </div>
+
+                      <dl className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-[11px]">
+                        <div>
+                          <dt className="text-muted-foreground">Listing ID</dt>
+                          <dd className="break-all font-mono">
+                            {publicationDisplayId(pub.listing)}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-muted-foreground">Price &amp; Qty</dt>
+                          <dd className="font-medium tabular-nums">
+                            {formatCurrencyAmount(
+                              Number(pub.listing.listing_price ?? 0),
+                              pub.listing.currency || "USD"
+                            )}{" "}
+                            · Qty {pub.quantity}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-muted-foreground">
+                            Last Successful Sync
+                          </dt>
+                          <dd>{formatSyncTime(pub.listing.last_synced_at)}</dd>
+                        </div>
+                        <div>
+                          <dt className="text-muted-foreground">Marketplace Link</dt>
+                          <dd>
+                            {url ? (
+                              <a
+                                href={url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 font-medium text-primary hover:underline"
+                              >
+                                View on{" "}
+                                {getProviderDisplayName(
+                                  inspectedAccount.account.provider
+                                )}
+                                <ExternalLink className="h-3 w-3" />
+                              </a>
+                            ) : (
+                              <span className="text-muted-foreground">
+                                Not published yet
+                              </span>
+                            )}
+                          </dd>
+                        </div>
+                      </dl>
+
+                      {pub.syncError && (
+                        <div className="rounded border border-destructive/30 bg-destructive/5 px-2.5 py-1.5 text-[11px] text-destructive">
+                          <span className="font-semibold">Sync error: </span>
+                          {pub.syncError}
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center justify-end gap-1.5 pt-1">
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          onClick={() => {
+                            setInspectedAccount(null);
+                            onEdit(listing);
+                          }}
+                        >
+                          <Pencil className="mr-1 h-3 w-3" />
+                          Edit Listing
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          disabled={
+                            busy ||
+                            syncingItemIds.has(
+                              inspectedAccount.group.inventoryItemId
+                            )
+                          }
+                          onClick={() =>
+                            void onSyncItem(
+                              inspectedAccount.group.inventoryItemId
+                            )
+                          }
+                        >
+                          <RefreshCw className="mr-1 h-3 w-3" />
+                          Sync Now
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          className="text-destructive hover:text-destructive"
+                          onClick={() => {
+                            setInspectedAccount(null);
+                            setDeleteTarget(listing);
+                          }}
+                        >
+                          <Trash2 className="mr-1 h-3 w-3" />
+                          Remove
+                        </Button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <DialogFooter>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setInspectedAccount(null)}
+                >
+                  Close
+                </Button>
+              </DialogFooter>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* Confirm Remove Listing Dialog */}
+      <Dialog
+        open={Boolean(deleteTarget)}
+        onOpenChange={(open) => !open && !deleting && setDeleteTarget(null)}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Remove Listing Record?</DialogTitle>
+            <DialogDescription>
+              This removes the listing record{" "}
+              <span className="font-medium text-foreground">
+                {deleteTarget?.title}
+              </span>{" "}
+              from DeckLedger. Your underlying inventory record will not be
+              deleted.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setDeleteTarget(null)}
+              disabled={deleting}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={deleting}
+              onClick={async () => {
+                if (!deleteTarget) return;
+                setDeleting(true);
+                try {
+                  await onDeleteListing(deleteTarget.id);
+                  setDeleteTarget(null);
+                } finally {
+                  setDeleting(false);
+                }
+              }}
+            >
+              {deleting && <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />}
+              Remove Listing
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </>
   );
 }

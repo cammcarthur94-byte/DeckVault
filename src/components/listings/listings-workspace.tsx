@@ -78,8 +78,8 @@ import {
 import {
   buildInventoryGroups,
   countInventoryGroupsByTab,
-  getOversellWarningCount,
   matchesInventoryGroupTab,
+  summarizeInventoryGroups,
   type InventoryConflictSnapshot,
   type InventoryGroupTab,
   type InventoryItemSnapshot,
@@ -200,6 +200,9 @@ export function ListingsWorkspace({
   const [conflicts, setConflicts] = useState<InventoryConflictSnapshot[]>(initialConflicts);
   const [activeTab, setActiveTab] = useState<InventoryGroupTab>("all");
   const [marketplaceFilter, setMarketplaceFilter] = useState<string>("all");
+  const [accountFilter, setAccountFilter] = useState<string>("all");
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [syncingItemIds, setSyncingItemIds] = useState<Set<string>>(new Set());
   const [searchQuery, setSearchQuery] = useState("");
   const [sortField, setSortField] = useState<SortField>("newest");
   const [sortDirection, setSortDirection] = useState<SortDirection>("desc");
@@ -294,6 +297,50 @@ export function ListingsWorkspace({
       setError("Network error while running inventory synchronization.");
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleSyncItems(itemIds: string[]) {
+    const uniqueNewIds = Array.from(new Set(itemIds)).filter(
+      (id) => !syncingItemIds.has(id)
+    );
+    if (uniqueNewIds.length === 0) return;
+
+    setSyncingItemIds((prev) => {
+      const next = new Set(prev);
+      for (const id of uniqueNewIds) next.add(id);
+      return next;
+    });
+    setError(null);
+    setInfo(null);
+    try {
+      const res = await fetch("/api/listings/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "sync_items",
+          inventoryItemIds: uniqueNewIds,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(json.error || "Synchronization failed.");
+        return;
+      }
+      const completed = json.queue?.completed ?? 0;
+      const failed = json.queue?.failed ?? 0;
+      setInfo(
+        `Synced ${uniqueNewIds.length} item${uniqueNewIds.length === 1 ? "" : "s"}: ${completed} update${completed === 1 ? "" : "s"} confirmed${failed > 0 ? `, ${failed} failed` : ""}.`
+      );
+      await Promise.all([refreshListings(), refreshLimitStatuses()]);
+    } catch {
+      setError("Network error while synchronizing listings.");
+    } finally {
+      setSyncingItemIds((prev) => {
+        const next = new Set(prev);
+        for (const id of uniqueNewIds) next.delete(id);
+        return next;
+      });
     }
   }
 
@@ -669,15 +716,75 @@ export function ListingsWorkspace({
         listings: listings as unknown as InventoryListingSnapshot[],
         syncJobs,
         conflicts,
-        connections: connections.map((c) => ({ id: c.id, provider: c.provider })),
+        connections: connections.map((c) => ({
+          id: c.id,
+          provider: c.provider,
+          account_identifier: c.account_identifier ?? null,
+          shop_domain: c.shop_domain ?? null,
+        })),
       }),
     [inventorySource, listings, syncJobs, conflicts, connections]
   );
-  const tabCounts = useMemo(() => countInventoryGroupsByTab(groups), [groups]);
-  const oversellWarningCount = useMemo(
-    () => getOversellWarningCount(groups),
-    [groups]
+
+  // Scope groups by marketplace platform & individual account BEFORE computing
+  // summary cards and status tabs so every count matches the visible table 1:1.
+  const marketplaceScopedGroups = useMemo(
+    () =>
+      groups.filter((group) => {
+        if (
+          marketplaceFilter !== "all" &&
+          !group.accountGroups.some((acc) => acc.provider === marketplaceFilter)
+        ) {
+          return false;
+        }
+        if (
+          accountFilter !== "all" &&
+          !group.accountGroups.some((acc) => acc.connectionId === accountFilter)
+        ) {
+          return false;
+        }
+        return true;
+      }),
+    [groups, marketplaceFilter, accountFilter]
   );
+
+  const tabCounts = useMemo(
+    () => countInventoryGroupsByTab(marketplaceScopedGroups),
+    [marketplaceScopedGroups]
+  );
+  const summaryMetrics = useMemo(
+    () => summarizeInventoryGroups(marketplaceScopedGroups),
+    [marketplaceScopedGroups]
+  );
+  const syncFailureOrOversellCount = useMemo(
+    () =>
+      marketplaceScopedGroups.filter(
+        (group) => group.hasOversellRisk || group.hasSyncFailure
+      ).length,
+    [marketplaceScopedGroups]
+  );
+
+  const accountOptions = useMemo(() => {
+    const providerTotals = new Map<string, number>();
+    for (const c of connections) {
+      providerTotals.set(c.provider, (providerTotals.get(c.provider) ?? 0) + 1);
+    }
+    return connections
+      .filter((c) => marketplaceFilter === "all" || c.provider === marketplaceFilter)
+      .map((c) => {
+        const rawName = (c.shop_domain || c.account_identifier || "").trim();
+        const shortName = rawName
+          .replace(/^https?:\/\//i, "")
+          .replace(/\.myshopify\.com$/i, "");
+        const providerName = getProviderDisplayName(c.provider);
+        const label = shortName ? `${providerName}: ${shortName}` : providerName;
+        const count = groups.filter((g) =>
+          g.accountGroups.some((acc) => acc.connectionId === c.id)
+        ).length;
+        return { id: c.id, provider: c.provider, label, count };
+      })
+      .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+  }, [connections, groups, marketplaceFilter]);
 
   const marketplaceCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -686,8 +793,8 @@ export function ListingsWorkspace({
     }
     for (const group of groups) {
       const providers = new Set(
-        group.publications
-          .map((pub) => pub.provider)
+        group.accountGroups
+          .map((acc) => acc.provider)
           .filter((provider): provider is string => Boolean(provider))
       );
       for (const provider of providers) {
@@ -702,14 +809,8 @@ export function ListingsWorkspace({
 
   const visibleGroups = (() => {
     const q = searchQuery.trim().toLowerCase();
-    const filtered = groups.filter((group) => {
+    const filtered = marketplaceScopedGroups.filter((group) => {
       if (!matchesInventoryGroupTab(group, activeTab)) return false;
-      if (
-        marketplaceFilter !== "all" &&
-        !group.publications.some((pub) => pub.provider === marketplaceFilter)
-      ) {
-        return false;
-      }
       if (!q) return true;
       return group.searchText.includes(q);
     });
@@ -770,13 +871,38 @@ export function ListingsWorkspace({
   );
 
   const hasActiveFilters = Boolean(
-    searchQuery.trim() || activeTab !== "all" || marketplaceFilter !== "all"
+    searchQuery.trim() ||
+      activeTab !== "all" ||
+      marketplaceFilter !== "all" ||
+      accountFilter !== "all"
   );
 
   function resetFilters() {
     setSearchQuery("");
     setActiveTab("all");
     setMarketplaceFilter("all");
+    setAccountFilter("all");
+  }
+
+  function toggleSelect(inventoryItemId: string) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(inventoryItemId)) next.delete(inventoryItemId);
+      else next.add(inventoryItemId);
+      return next;
+    });
+  }
+
+  function toggleSelectAll() {
+    setSelectedIds((prev) => {
+      if (
+        visibleGroups.length > 0 &&
+        visibleGroups.every((g) => prev.has(g.inventoryItemId))
+      ) {
+        return new Set();
+      }
+      return new Set(visibleGroups.map((g) => g.inventoryItemId));
+    });
   }
 
   const summaryCards: Array<{
@@ -788,34 +914,37 @@ export function ListingsWorkspace({
   }> = [
     {
       key: "active",
-      label: "Active Inventory",
-      value: String(tabCounts.active),
-      hint: "Items live on a marketplace",
+      label: "Active Items",
+      value: String(summaryMetrics.activeItems),
+      hint: `${summaryMetrics.activeListings} live marketplace listing${summaryMetrics.activeListings === 1 ? "" : "s"}`,
       tone: "text-emerald-600 dark:text-emerald-400",
     },
     {
       key: "draft",
       label: "Drafts",
-      value: String(tabCounts.draft),
-      hint: "Not published yet",
+      value: String(summaryMetrics.draftItems),
+      hint: "Inventory items with unpublished drafts",
       tone: "text-foreground",
     },
     {
       key: "sold_out",
       label: "Sold Out",
-      value: String(tabCounts.sold_out),
-      hint: "No available stock",
+      value: String(summaryMetrics.soldOutItems),
+      hint: "Inventory items with 0 available stock",
       tone:
-        tabCounts.sold_out > 0
+        summaryMetrics.soldOutItems > 0
           ? "text-amber-600 dark:text-amber-400"
           : "text-foreground",
     },
     {
       key: "needs_attention",
       label: "Needs Attention",
-      value: String(oversellWarningCount),
-      hint: "Oversell risk or sync failure",
-      tone: oversellWarningCount > 0 ? "text-destructive" : "text-foreground",
+      value: String(summaryMetrics.needsAttentionItems),
+      hint: "Sync failures, listing errors, or oversell risk",
+      tone:
+        summaryMetrics.needsAttentionItems > 0
+          ? "text-destructive"
+          : "text-foreground",
     },
   ];
 
@@ -1151,66 +1280,124 @@ export function ListingsWorkspace({
         </div>
 
         {marketplaceCounts.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setMarketplaceFilter("all")}
-              className={cn(
-                "inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors",
-                marketplaceFilter === "all"
-                  ? "border-primary bg-primary text-primary-foreground shadow-2xs"
-                  : "bg-background text-muted-foreground hover:bg-accent hover:text-foreground"
-              )}
-            >
-              All Marketplaces
-              <span className="rounded-full bg-black/10 px-1.5 py-0.2 text-[10px] tabular-nums">
-                {groups.length}
-              </span>
-            </button>
-            {marketplaceCounts.map(([provider, count]) => {
-              const active = marketplaceFilter === provider;
-              return (
-                <button
-                  key={provider}
-                  type="button"
-                  onClick={() => setMarketplaceFilter(provider)}
-                  className={cn(
-                    "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors",
-                    active
-                      ? "border-primary bg-primary/10 text-primary shadow-2xs"
-                      : "bg-background text-muted-foreground hover:bg-accent hover:text-foreground"
-                  )}
-                >
-                  <MarketplaceIcon
-                    provider={asProvider(provider)}
-                    size="sm"
-                    className="h-4 w-4 rounded-sm shadow-none ring-0"
-                  />
-                  {getProviderDisplayName(provider)}
-                  <span className="rounded-full bg-muted px-1.5 py-0.2 text-[10px] tabular-nums">
-                    {count}
-                  </span>
-                </button>
-              );
-            })}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setMarketplaceFilter("all");
+                  setAccountFilter("all");
+                }}
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors",
+                  marketplaceFilter === "all" && accountFilter === "all"
+                    ? "border-primary bg-primary text-primary-foreground shadow-2xs"
+                    : "bg-background text-muted-foreground hover:bg-accent hover:text-foreground"
+                )}
+              >
+                All Marketplaces
+                <span className="rounded-full bg-black/10 px-1.5 py-0.2 text-[10px] tabular-nums">
+                  {groups.length}
+                </span>
+              </button>
+              {marketplaceCounts.map(([provider, count]) => {
+                const active = marketplaceFilter === provider;
+                return (
+                  <button
+                    key={provider}
+                    type="button"
+                    onClick={() => {
+                      setMarketplaceFilter(provider);
+                      setAccountFilter("all");
+                    }}
+                    className={cn(
+                      "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors",
+                      active
+                        ? "border-primary bg-primary/10 text-primary shadow-2xs"
+                        : "bg-background text-muted-foreground hover:bg-accent hover:text-foreground"
+                    )}
+                  >
+                    <MarketplaceIcon
+                      provider={asProvider(provider)}
+                      size="sm"
+                      className="h-4 w-4 rounded-sm shadow-none ring-0"
+                    />
+                    {getProviderDisplayName(provider)}
+                    <span className="rounded-full bg-muted px-1.5 py-0.2 text-[10px] tabular-nums">
+                      {count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {accountOptions.length > 0 && (
+              <select
+                value={accountFilter}
+                onChange={(e) => setAccountFilter(e.target.value)}
+                aria-label="Filter by connected marketplace account"
+                className="h-8 rounded-md border bg-background px-2.5 text-xs"
+              >
+                <option value="all">
+                  All Connected Accounts ({accountOptions.length})
+                </option>
+                {accountOptions.map((acc) => (
+                  <option key={acc.id} value={acc.id}>
+                    {acc.label} ({acc.count})
+                  </option>
+                ))}
+              </select>
+            )}
           </div>
         )}
       </div>
 
-      {oversellWarningCount > 0 && (
+      {/* Bulk Action Bar */}
+      {selectedIds.size > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/40 px-3.5 py-2 text-xs">
+          <span className="font-medium">
+            {selectedIds.size} inventory item
+            {selectedIds.size === 1 ? "" : "s"} selected
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={busy || syncingItemIds.size > 0}
+              onClick={() => void handleSyncItems(Array.from(selectedIds))}
+            >
+              {syncingItemIds.size > 0 ? (
+                <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+              ) : (
+                <RotateCcw className="mr-1 h-3 w-3" />
+              )}
+              Sync Selected
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              onClick={() => setSelectedIds(new Set())}
+            >
+              Clear
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {syncFailureOrOversellCount > 0 && (
         <Alert variant="destructive">
           <AlertTriangle className="h-4 w-4" />
           <div className="flex flex-1 flex-wrap items-center justify-between gap-2">
             <div>
               <AlertTitle className="text-xs font-semibold">
-                Oversell risk detected
+                Synchronization or oversell attention required
               </AlertTitle>
               <AlertDescription className="text-xs">
-                {oversellWarningCount} inventory item
-                {oversellWarningCount === 1 ? " has" : "s have"} live listings
-                with no available stock, quantities above stock, or failed
-                synchronization. Retry synchronization to end or update those
-                listings now.
+                {syncFailureOrOversellCount} inventory item
+                {syncFailureOrOversellCount === 1 ? " has" : "s have"} failed
+                synchronization or live quantities exceeding available stock.
               </AlertDescription>
             </div>
             <Button
@@ -1218,11 +1405,11 @@ export function ListingsWorkspace({
               size="xs"
               variant="outline"
               disabled={busy}
-              onClick={() => void handleSyncAction("all")}
+              onClick={() => void handleSyncAction("retry_failed")}
               className="shrink-0 border-destructive/40 bg-background text-destructive hover:bg-destructive/10"
             >
               <RotateCcw className="mr-1 h-3 w-3" />
-              Retry Sync
+              Retry Failed Syncs
             </Button>
           </div>
         </Alert>
@@ -1234,20 +1421,26 @@ export function ListingsWorkspace({
         connections={connections.map((c) => ({
           id: c.id,
           provider: c.provider,
+          account_identifier: c.account_identifier ?? null,
           shop_domain: c.shop_domain ?? null,
         }))}
         conflicts={conflicts}
         visibleColumns={visibleColumns}
         feeEstimateById={feeEstimateById}
+        selectedIds={selectedIds}
+        onToggleSelect={toggleSelect}
+        onToggleSelectAll={toggleSelectAll}
+        syncingItemIds={syncingItemIds}
         busy={busy}
         hasActiveFilters={hasActiveFilters}
         onResetFilters={resetFilters}
         onOpenDetails={setDetailsListingId}
         onRowAction={handleRowAction}
         onEdit={openEdit}
+        onDeleteListing={handleDelete}
         onOpenBreakdown={openBreakdown}
         onInventoryQuantitySave={handleInventoryQuantitySave}
-        onSyncAction={(action) => void handleSyncAction(action)}
+        onSyncItem={(id) => handleSyncItems([id])}
       />
 
       {/* Listing Details Drawer */}

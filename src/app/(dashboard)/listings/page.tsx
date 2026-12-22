@@ -75,7 +75,11 @@ async function ListingsContent() {
   // New sync tables may not exist until migration 0005 is applied.
   const listings = listingsRes.error ? [] : listingsRes.data ?? [];
   const connections = connectionsRes.error ? [] : connectionsRes.data ?? [];
-  const invItems = invRes.error ? [] : invRes.data ?? [];
+  const invItems = (invRes.error ? [] : invRes.data ?? []).filter(
+    (item) =>
+      !(item as { archived_at?: string | null }).archived_at &&
+      !(item as { merged_into_item_id?: string | null }).merged_into_item_id
+  );
   const syncJobs = jobsRes.error ? [] : jobsRes.data ?? [];
   const conflicts = conflictsRes.error ? [] : conflictsRes.data ?? [];
 

@@ -37,6 +37,35 @@ export type InventoryGroupStatus =
 
 export type InventoryAvailabilityStatus = "available" | "sold_out" | "out_of_stock";
 
+export type MarketplaceAccountStatus =
+  | "active"
+  | "syncing"
+  | "needs_attention"
+  | "draft"
+  | "ended";
+
+export interface MarketplaceAccountGroup {
+  /** Unique account key (connectionId when present, otherwise provider fallback). */
+  accountKey: string;
+  connectionId: string | null;
+  provider: string | null;
+  /** Account/store label (e.g. "my-store.myshopify.com", "seller_us", or provider name). */
+  accountName: string | null;
+  /** Compact display label: shows provider name, or "Provider: Account" when multiple accounts share one provider. */
+  displayLabel: string;
+  status: MarketplaceAccountStatus;
+  publications: InventoryPublication[];
+  primaryPublication: InventoryPublication;
+  listingCount: number;
+  activeCount: number;
+  draftCount: number;
+  hasSyncFailure: boolean;
+  isSyncing: boolean;
+  hasError: boolean;
+  latestError: string | null;
+  latestSyncedAt: string | null;
+}
+
 export interface InventoryItemSnapshot {
   id: string;
   sku?: string | null;
@@ -59,6 +88,8 @@ export interface InventoryItemSnapshot {
   listing_price?: number | string | null;
   currency?: string | null;
   image_url?: string | null;
+  archived_at?: string | null;
+  merged_into_item_id?: string | null;
   created_at?: string | null;
   card_catalog?:
     | { image_url: string | null }
@@ -198,9 +229,12 @@ export interface InventoryGroup {
   numbers: InventoryNumbers;
   availabilityStatus: InventoryAvailabilityStatus;
   publications: InventoryPublication[];
+  /** Deduplicated by unique connected marketplace account (connection_id). Never merges different accounts or deletes individual listings. */
+  accountGroups: MarketplaceAccountGroup[];
   primaryListing: InventoryListingSnapshot | null;
   activeListingCount: number;
   draftListingCount: number;
+  uniqueAccountCount: number;
   status: InventoryGroupStatus;
   hasOversellRisk: boolean;
   hasOpenConflict: boolean;
@@ -217,8 +251,13 @@ export interface BuildInventoryGroupsInput {
   listings: InventoryListingSnapshot[];
   syncJobs?: InventorySyncJobSnapshot[];
   conflicts?: InventoryConflictSnapshot[];
-  /** Optional connection provider fallback keyed by connection_id. */
-  connections?: Array<{ id: string; provider?: string | null }>;
+  /** Optional connection metadata fallback keyed by connection_id. */
+  connections?: Array<{
+    id: string;
+    provider?: string | null;
+    account_identifier?: string | null;
+    shop_domain?: string | null;
+  }>;
 }
 
 function unwrap<T>(value: T | T[] | null | undefined): T | null {
@@ -230,23 +269,94 @@ function normalizeListingStatus(status: string | null | undefined): string {
   return (status || "").toLowerCase();
 }
 
+const PROVIDER_LABELS: Record<string, string> = {
+  ebay: "eBay",
+  shopify: "Shopify",
+  tcgplayer: "TCGplayer",
+  whatnot: "Whatnot",
+  mana_pool: "Mana Pool",
+  misprint: "Misprint",
+  square: "Square",
+  wix: "Wix",
+  woocommerce: "WooCommerce",
+};
+
+function formatProviderName(provider: string | null | undefined): string {
+  if (!provider) return "Marketplace";
+  return PROVIDER_LABELS[provider] ?? provider.replace(/_/g, " ");
+}
+
+function cleanAccountName(
+  shopDomain?: string | null,
+  accountIdentifier?: string | null
+): string | null {
+  const domain = (shopDomain || "").trim();
+  if (domain) return domain.replace(/^https?:\/\//i, "").replace(/\.myshopify\.com$/i, "");
+  const ident = (accountIdentifier || "").trim();
+  return ident || null;
+}
+
+function publicationPriority(pub: InventoryPublication): number {
+  if (pub.failedSync || pub.hasOversellConflict) return 6;
+  if (pub.publicationStatus === "needs_attention") return 5;
+  if (pub.publicationStatus === "syncing") return 4;
+  if (pub.publicationStatus === "active") return 3;
+  if (pub.publicationStatus === "draft") return 2;
+  return 1;
+}
+
 export function buildInventoryGroups(
   input: BuildInventoryGroupsInput
 ): InventoryGroup[] {
   const { inventoryItems, listings, syncJobs = [], conflicts = [] } = input;
-  const connectionProvider = new Map<string, string>();
+  const connectionMeta = new Map<
+    string,
+    { provider: string | null; accountName: string | null }
+  >();
+  const providerConnectionIds = new Map<string, Set<string>>();
+
   for (const conn of input.connections ?? []) {
-    if (conn.id && conn.provider) connectionProvider.set(conn.id, conn.provider);
+    if (!conn.id) continue;
+    const provider = conn.provider ?? null;
+    const accountName = cleanAccountName(conn.shop_domain, conn.account_identifier);
+    connectionMeta.set(conn.id, { provider, accountName });
+    if (provider) {
+      const set = providerConnectionIds.get(provider) ?? new Set<string>();
+      set.add(conn.id);
+      providerConnectionIds.set(provider, set);
+    }
+  }
+
+  // Also discover connections referenced by listings so multi-account detection works
+  for (const listing of listings) {
+    const conn = unwrap(listing.connection);
+    const cid = listing.connection_id ?? conn?.id ?? null;
+    const provider = conn?.provider ?? (cid ? connectionMeta.get(cid)?.provider ?? null : null);
+    if (cid && !connectionMeta.has(cid)) {
+      connectionMeta.set(cid, {
+        provider,
+        accountName: cleanAccountName(conn?.shop_domain, conn?.account_identifier),
+      });
+    }
+    if (cid && provider) {
+      const set = providerConnectionIds.get(provider) ?? new Set<string>();
+      set.add(cid);
+      providerConnectionIds.set(provider, set);
+    }
   }
 
   const inventoryById = new Map<string, InventoryItemSnapshot>();
-  for (const item of inventoryItems) inventoryById.set(item.id, item);
+  for (const item of inventoryItems) {
+    if (item.archived_at || item.merged_into_item_id) continue;
+    inventoryById.set(item.id, item);
+  }
 
   const listingsByItem = new Map<string, InventoryListingSnapshot[]>();
   for (const listing of listings) {
     const inv = unwrap(listing.inventory_item);
     const itemId = listing.inventory_item_id ?? inv?.id;
     if (!itemId) continue;
+    if (inv && (inv.archived_at || inv.merged_into_item_id)) continue;
     if (!inventoryById.has(itemId) && inv) {
       inventoryById.set(itemId, inv);
     }
@@ -302,11 +412,10 @@ export function buildInventoryGroups(
 
     const publications: InventoryPublication[] = itemListings.map((listing) => {
       const conn = unwrap(listing.connection);
+      const cid = listing.connection_id ?? conn?.id ?? null;
       const provider =
         conn?.provider ??
-        (listing.connection_id
-          ? connectionProvider.get(listing.connection_id) ?? null
-          : null);
+        (cid ? connectionMeta.get(cid)?.provider ?? null : null);
       const listingJobs = jobsByListing.get(listing.id) ?? [];
       const pendingJob = listingJobs.some(
         (job) => job.status === "pending" || job.status === "processing"
@@ -327,7 +436,7 @@ export function buildInventoryGroups(
       return {
         listing,
         listingId: listing.id,
-        connectionId: listing.connection_id ?? conn?.id ?? null,
+        connectionId: cid,
         provider,
         statusKey,
         publicationStatus,
@@ -341,12 +450,112 @@ export function buildInventoryGroups(
       };
     });
 
+    // Group publications by unique marketplace connection_id (account ID).
+    // Preserves multiple legitimate listings within one account without
+    // rendering duplicate badges for the same store/account.
+    const accountBuckets = new Map<string, InventoryPublication[]>();
+    for (const pub of publications) {
+      const accountKey = pub.connectionId
+        ? `conn:${pub.connectionId}`
+        : `provider:${pub.provider ?? "unknown"}`;
+      const list = accountBuckets.get(accountKey) ?? [];
+      list.push(pub);
+      accountBuckets.set(accountKey, list);
+    }
+
+    const accountGroups: MarketplaceAccountGroup[] = [];
+    for (const [accountKey, pubs] of accountBuckets) {
+      const sortedPubs = [...pubs].sort((a, b) => {
+        const diff = publicationPriority(b) - publicationPriority(a);
+        if (diff !== 0) return diff;
+        return (
+          new Date(b.listing.created_at ?? 0).getTime() -
+          new Date(a.listing.created_at ?? 0).getTime()
+        );
+      });
+      const primary = sortedPubs[0];
+      const conn = unwrap(primary.listing.connection);
+      const cid = primary.connectionId;
+      const provider = primary.provider;
+      const meta = cid ? connectionMeta.get(cid) : undefined;
+      const accountName =
+        cleanAccountName(conn?.shop_domain, conn?.account_identifier) ??
+        meta?.accountName ??
+        null;
+      const multiAccountsForProvider =
+        provider ? (providerConnectionIds.get(provider)?.size ?? 0) > 1 : false;
+      const providerLabel = formatProviderName(provider);
+      const displayLabel =
+        multiAccountsForProvider && accountName
+          ? `${providerLabel}: ${accountName}`
+          : providerLabel;
+
+      const hasSyncFailure = pubs.some((p) => p.failedSync);
+      const isSyncing = pubs.some((p) => p.pendingSync);
+      const hasError = pubs.some(
+        (p) =>
+          p.failedSync ||
+          p.hasOversellConflict ||
+          p.publicationStatus === "needs_attention" ||
+          p.publicationStatus === "sync_failed"
+      );
+      const activeCount = pubs.filter((p) => p.statusKey === "active").length;
+      const draftCount = pubs.filter((p) => p.statusKey === "draft").length;
+
+      let accountStatus: MarketplaceAccountStatus;
+      if (hasError) accountStatus = "needs_attention";
+      else if (isSyncing) accountStatus = "syncing";
+      else if (activeCount > 0) accountStatus = "active";
+      else if (draftCount > 0) accountStatus = "draft";
+      else accountStatus = "ended";
+
+      const latestError =
+        sortedPubs.find((p) => p.syncError)?.syncError ?? null;
+      const latestSyncedAtForAccount =
+        pubs
+          .map((p) => p.listing.last_synced_at)
+          .filter((v): v is string => Boolean(v))
+          .sort()
+          .pop() ?? null;
+
+      accountGroups.push({
+        accountKey,
+        connectionId: cid,
+        provider,
+        accountName,
+        displayLabel,
+        status: accountStatus,
+        publications: sortedPubs,
+        primaryPublication: primary,
+        listingCount: pubs.length,
+        activeCount,
+        draftCount,
+        hasSyncFailure,
+        isSyncing,
+        hasError,
+        latestError,
+        latestSyncedAt: latestSyncedAtForAccount,
+      });
+    }
+
+    accountGroups.sort((a, b) => {
+      const rank = (s: MarketplaceAccountStatus) => {
+        if (s === "needs_attention") return 4;
+        if (s === "syncing") return 3;
+        if (s === "active") return 2;
+        if (s === "draft") return 1;
+        return 0;
+      };
+      const diff = rank(b.status) - rank(a.status);
+      if (diff !== 0) return diff;
+      return a.displayLabel.localeCompare(b.displayLabel);
+    });
+
     const activePublications = publications.filter(
       (pub) => pub.statusKey === "active"
     );
     const draftPublications = publications.filter(
-      (pub) =>
-        pub.statusKey === "draft" || pub.statusKey === "needs_attention"
+      (pub) => pub.statusKey === "draft"
     );
     const anyPendingSync = publications.some((pub) => pub.pendingSync);
     const anyFailedSync = publications.some((pub) => pub.failedSync);
@@ -423,6 +632,10 @@ export function buildInventoryGroups(
       inventory.set_code ?? "",
       inventory.sku ?? "",
       inventory.game_slug ?? "",
+      ...accountGroups.flatMap((acc) => [
+        acc.displayLabel,
+        acc.accountName ?? "",
+      ]),
       ...publications.flatMap((pub) => [
         pub.listing.title,
         pub.listing.sku,
@@ -439,9 +652,11 @@ export function buildInventoryGroups(
       numbers,
       availabilityStatus,
       publications,
+      accountGroups,
       primaryListing,
       activeListingCount: activePublications.length,
       draftListingCount: draftPublications.length,
+      uniqueAccountCount: accountGroups.length,
       status,
       hasOversellRisk,
       hasOpenConflict: openConflicts.length > 0,
@@ -513,9 +728,40 @@ export function countInventoryGroupsByTab(
 export function getOversellWarningCount(
   groups: readonly InventoryGroup[]
 ): number {
-  return groups.filter(
-    (group) => group.hasOversellRisk || group.hasSyncFailure
-  ).length;
+  return groups.filter((group) => matchesInventoryGroupTab(group, "needs_attention")).length;
+}
+
+export interface ListingsSummaryMetrics {
+  totalInventoryItems: number;
+  totalListings: number;
+  activeItems: number;
+  activeListings: number;
+  draftItems: number;
+  soldOutItems: number;
+  syncingItems: number;
+  needsAttentionItems: number;
+}
+
+export function summarizeInventoryGroups(
+  groups: readonly InventoryGroup[]
+): ListingsSummaryMetrics {
+  const tabCounts = countInventoryGroupsByTab(groups);
+  let totalListings = 0;
+  let activeListings = 0;
+  for (const group of groups) {
+    totalListings += group.publications.length;
+    activeListings += group.activeListingCount;
+  }
+  return {
+    totalInventoryItems: groups.length,
+    totalListings,
+    activeItems: tabCounts.active,
+    activeListings,
+    draftItems: tabCounts.draft,
+    soldOutItems: tabCounts.sold_out,
+    syncingItems: tabCounts.syncing,
+    needsAttentionItems: tabCounts.needs_attention,
+  };
 }
 
 export function countUniqueInventoryRows(

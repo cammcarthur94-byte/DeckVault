@@ -79,9 +79,14 @@ export async function GET(request: Request) {
   }
 
   // The sync tables may not exist until migration 0005 is applied.
+  const activeInventoryItems = (invRes.error ? [] : invRes.data ?? []).filter(
+    (item) =>
+      !(item as { archived_at?: string | null }).archived_at &&
+      !(item as { merged_into_item_id?: string | null }).merged_into_item_id
+  );
   return NextResponse.json({
     listings: listingsRes.data ?? [],
-    inventoryItems: invRes.error ? [] : invRes.data ?? [],
+    inventoryItems: activeInventoryItems,
     syncJobs: jobsRes.error ? [] : jobsRes.data ?? [],
     conflicts: conflictsRes.error ? [] : conflictsRes.data ?? [],
   });

@@ -5,10 +5,14 @@ import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import { processInventorySyncQueue, retryFailedInventorySync } from "@/lib/inventory/sync-worker";
-import { reconcileBusinessInventory } from "@/lib/inventory/stock";
+import {
+  queueInventorySyncForItem,
+  reconcileBusinessInventory,
+} from "@/lib/inventory/stock";
 
 const syncRequestSchema = z.object({
-  action: z.enum(["all", "process", "retry_failed", "reconcile"]).optional(),
+  action: z.enum(["all", "process", "retry_failed", "reconcile", "sync_items"]).optional(),
+  inventoryItemIds: z.array(z.string().uuid()).max(100).optional(),
 });
 
 export async function POST(request: Request) {
@@ -39,6 +43,20 @@ export async function POST(request: Request) {
 
   let requeued = 0;
   let reconciliation: Awaited<ReturnType<typeof reconcileBusinessInventory>> | null = null;
+
+  if (action === "sync_items" && parsed.data.inventoryItemIds?.length) {
+    let queuedCount = 0;
+    for (const inventoryItemId of Array.from(new Set(parsed.data.inventoryItemIds))) {
+      const res = await queueInventorySyncForItem(supabase, {
+        businessId,
+        inventoryItemId,
+        mode: "manual",
+        reason: "manual_listing_sync",
+      });
+      queuedCount += res.queued.length;
+    }
+    requeued = queuedCount;
+  }
 
   if (action === "retry_failed" || action === "all") {
     const retry = await retryFailedInventorySync(supabase, { businessId });
