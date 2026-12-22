@@ -6,6 +6,10 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import { recomputeSessionCounters } from "@/lib/scanning/persist";
+import {
+  findExactInventoryVariantMatch,
+  type MergeInventoryRecord,
+} from "@/lib/inventory/merge";
 
 const manualOverridesSchema = z.object({
   cardName: z.string().trim().max(180).nullable().optional(),
@@ -364,12 +368,6 @@ export async function POST(request: Request) {
     const effectiveLocationId =
       gameSpecificLocation ?? requestedLocationId ?? item.target_location_id ?? null;
 
-    const skuToken = randomBytes(3).toString("hex").toUpperCase();
-    const gameCode = String(effectiveGameSlug || "TCG")
-      .slice(0, 3)
-      .toUpperCase();
-    const sku = `${prefix}-${gameCode}-${skuToken}`;
-
     const foilDet =
       visionObj.foilDetection && typeof visionObj.foilDetection === "object"
         ? (visionObj.foilDetection as Record<string, unknown>)
@@ -379,6 +377,128 @@ export async function POST(request: Request) {
       (foilDet?.verification_status === "needs_review" ||
         foilDet?.verification_status === "unknown" ||
         foilDet?.verification_status === "likely");
+
+    const effectiveFinish =
+      item.finish_override || (finishUnconfirmed ? "unknown" : card.finish);
+    const effectiveLanguage =
+      item.language_override || card.language || "en";
+    const effectiveCurrency =
+      item.currency || tenant.activeBusiness.base_currency || "USD";
+
+    // Repeated scans: reuse an existing canonical inventory item only when the
+    // verified card identity, condition, finish, language and printing match
+    // exactly. Never auto-publish or alter marketplace listing relationships.
+    const mergeCandidate: MergeInventoryRecord = {
+      id: "__scan_candidate__",
+      sku: "",
+      card_name: effectiveCardName,
+      game_slug: effectiveGameSlug,
+      card_catalog_id: card.id,
+      set_code: (card as { set_code?: string | null }).set_code ?? null,
+      set_name: effectiveSetName,
+      card_number: effectiveCardNumber,
+      rarity: effectiveRarity,
+      finish: effectiveFinish,
+      printing: card.printing ?? null,
+      edition: null,
+      language: effectiveLanguage,
+      condition: effectiveCondition,
+      grading_status: null,
+      grading_company: null,
+      grade_value: null,
+      currency: effectiveCurrency,
+      quantity: effectiveQuantity,
+      reserved_quantity: 0,
+    };
+    const { data: existingCandidates } = await supabase
+      .from("inventory_items")
+      .select(
+        "id, sku, card_name, game_slug, card_catalog_id, set_code, set_name, card_number, rarity, finish, printing, edition, language, condition, grading_status, grading_company, grade_value, currency, quantity, reserved_quantity, archived_at, merged_into_item_id"
+      )
+      .eq("business_id", tenant.activeBusiness.id)
+      .eq("card_catalog_id", card.id)
+      .is("archived_at", null)
+      .is("merged_into_item_id", null)
+      .limit(25);
+    const matchedExisting = findExactInventoryVariantMatch(
+      ((existingCandidates ?? []) as Array<Record<string, unknown>>).map(
+        (row) => ({
+          id: String(row.id),
+          sku: String(row.sku ?? ""),
+          card_name: String(row.card_name ?? ""),
+          game_slug: String(row.game_slug ?? ""),
+          card_catalog_id: (row.card_catalog_id as string | null) ?? null,
+          set_code: (row.set_code as string | null) ?? null,
+          set_name: (row.set_name as string | null) ?? null,
+          card_number: (row.card_number as string | null) ?? null,
+          rarity: (row.rarity as string | null) ?? null,
+          finish: (row.finish as string | null) ?? null,
+          printing: (row.printing as string | null) ?? null,
+          edition: (row.edition as string | null) ?? null,
+          language: (row.language as string | null) ?? null,
+          condition: (row.condition as string | null) ?? null,
+          grading_status: (row.grading_status as string | null) ?? null,
+          grading_company: (row.grading_company as string | null) ?? null,
+          grade_value: (row.grade_value as string | null) ?? null,
+          currency: (row.currency as string | null) ?? null,
+          quantity: Number(row.quantity ?? 0),
+          reserved_quantity: Number(row.reserved_quantity ?? 0),
+        })
+      ),
+      mergeCandidate
+    );
+
+    if (matchedExisting) {
+      const nextQuantity =
+        Math.max(0, Math.floor(Number(matchedExisting.quantity ?? 0))) +
+        effectiveQuantity;
+      const { error: qtyErr } = await supabase
+        .from("inventory_items")
+        .update({ quantity: nextQuantity })
+        .eq("id", matchedExisting.id)
+        .eq("business_id", tenant.activeBusiness.id);
+      if (qtyErr) {
+        failed.push({
+          id: item.id,
+          cardName: effectiveCardName,
+          reason: qtyErr.message || "Failed to update existing inventory quantity",
+        });
+        continue;
+      }
+      await supabase.from("inventory_movements").insert({
+        business_id: tenant.activeBusiness.id,
+        inventory_item_id: matchedExisting.id,
+        to_location_id: effectiveLocationId,
+        quantity_delta: effectiveQuantity,
+        movement_type: "scan_in",
+        reference_type: "scan_item",
+        reference_id: item.id,
+        notes: `Added from scan session ${item.session_id} (matched existing inventory item ${matchedExisting.sku})`,
+        performed_by: tenant.user.id,
+      });
+      await supabase
+        .from("scan_items")
+        .update({
+          status: "added_to_inventory",
+          ...(effectiveLocationId ? { target_location_id: effectiveLocationId } : {}),
+        })
+        .eq("id", item.id)
+        .eq("business_id", tenant.activeBusiness.id);
+      succeeded.push({
+        id: item.id,
+        cardName: effectiveCardName,
+        sku: matchedExisting.sku,
+        quantity: effectiveQuantity,
+      });
+      touchedSessions.add(item.session_id);
+      continue;
+    }
+
+    const skuToken = randomBytes(3).toString("hex").toUpperCase();
+    const gameCode = String(effectiveGameSlug || "TCG")
+      .slice(0, 3)
+      .toUpperCase();
+    const sku = `${prefix}-${gameCode}-${skuToken}`;
 
     const { data: invItem, error: invErr } = await supabase
       .from("inventory_items")
@@ -391,9 +511,9 @@ export async function POST(request: Request) {
         set_name: effectiveSetName,
         card_number: effectiveCardNumber,
         printing: card.printing,
-        language: item.language_override || card.language || "en",
+        language: effectiveLanguage,
         rarity: effectiveRarity,
-        finish: item.finish_override || (finishUnconfirmed ? "unknown" : card.finish),
+        finish: effectiveFinish,
         condition: effectiveCondition,
         quantity: effectiveQuantity,
         reserved_quantity: 0,
@@ -401,7 +521,7 @@ export async function POST(request: Request) {
         estimated_market_value: finishUnconfirmed
           ? null
           : item.market_price_snapshot,
-        currency: item.currency || tenant.activeBusiness.base_currency || "USD",
+        currency: effectiveCurrency,
         location_id: effectiveLocationId,
         listing_status: "unlisted",
         image_url: card.image_url ?? null,

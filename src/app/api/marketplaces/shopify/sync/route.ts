@@ -7,6 +7,7 @@ import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import {
   publishLinkedProductsToShopifyCatalogs,
+  repairShopifyListingMappings,
   syncShopifyInventoryLevels,
   syncShopifyOrdersToDb,
   syncShopifyStoreAndLocations,
@@ -20,6 +21,7 @@ const syncActionSchema = z.object({
     "inventory",
     "orders",
     "publish_catalogs",
+    "repair_mappings",
     "full",
     "update_settings",
   ]),
@@ -171,6 +173,29 @@ export async function POST(request: Request) {
     return NextResponse.json({ ok: true, settings: merged });
   }
 
+  // Prevent concurrent sync operations on the same Shopify store from overwriting changes
+  const twoMinutesAgo = new Date(Date.now() - 2 * 60 * 1000).toISOString();
+  const { data: activeJob } = await supabase
+    .from("marketplace_sync_jobs")
+    .select("id, job_type, started_at")
+    .eq("business_id", businessId)
+    .eq("connection_id", connectionId)
+    .eq("status", "running")
+    .gte("started_at", twoMinutesAgo)
+    .limit(1)
+    .maybeSingle();
+
+  if (activeJob) {
+    return NextResponse.json(
+      {
+        ok: false,
+        error: `A Shopify ${activeJob.job_type} sync is already running for this store. Wait a moment and try again.`,
+        syncInProgress: true,
+      },
+      { status: 409 }
+    );
+  }
+
   const startedAt = new Date().toISOString();
   const { data: jobRow } = await supabase
     .from("marketplace_sync_jobs")
@@ -199,6 +224,20 @@ export async function POST(request: Request) {
     if (!storeRes.ok) {
       overallOk = false;
       errorMessage = storeRes.error || "Store health check failed.";
+    }
+  }
+
+  if (action === "repair_mappings" && overallOk) {
+    const repairRes = await repairShopifyListingMappings(
+      supabase,
+      businessId,
+      connectionId
+    );
+    summary.repair = repairRes;
+    if (!repairRes.ok) {
+      overallOk = false;
+      errorMessage =
+        repairRes.errors.join("; ") || "Failed to repair Shopify mappings.";
     }
   }
 

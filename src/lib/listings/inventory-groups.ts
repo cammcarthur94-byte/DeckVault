@@ -112,6 +112,7 @@ export interface InventoryListingSnapshot {
   external_listing_id?: string | null;
   external_offer_id?: string | null;
   external_product_id?: string | null;
+  external_variant_id?: string | null;
   metadata?: Record<string, unknown> | null;
   created_at?: string | null;
   connection?:
@@ -305,6 +306,109 @@ function publicationPriority(pub: InventoryPublication): number {
   return 1;
 }
 
+function listingCompletenessRank(listing: InventoryListingSnapshot): number {
+  const status = normalizeListingStatus(listing.status);
+  let score = 0;
+  if (status === "active") score += 100;
+  else if (status === "draft" || status === "publishing") score += 40;
+  else if (status === "error") score += 20;
+  if (listing.external_product_id) score += 25;
+  if (listing.external_variant_id) score += 25;
+  const meta = (listing.metadata ?? {}) as Record<string, unknown>;
+  if (
+    typeof meta.shopifyInventoryItemId === "string" &&
+    meta.shopifyInventoryItemId
+  ) {
+    score += 40;
+  }
+  if (listing.last_synced_at) score += 5;
+  return score;
+}
+
+function pickCanonicalListing(
+  rows: InventoryListingSnapshot[]
+): InventoryListingSnapshot {
+  return [...rows].sort((a, b) => {
+    const rankDiff = listingCompletenessRank(b) - listingCompletenessRank(a);
+    if (rankDiff !== 0) return rankDiff;
+    const ta = a.last_synced_at ? Date.parse(a.last_synced_at) : 0;
+    const tb = b.last_synced_at ? Date.parse(b.last_synced_at) : 0;
+    if (tb !== ta) return tb - ta;
+    const ca = a.created_at ? Date.parse(a.created_at) : 0;
+    const cb = b.created_at ? Date.parse(b.created_at) : 0;
+    if (cb !== ca) return cb - ca;
+    return a.id.localeCompare(b.id);
+  })[0];
+}
+
+/**
+ * Collapses duplicate internal DB rows that point to the same verified external
+ * listing on the same connected account, so counts/badges/panels show one
+ * verified listing. Different accounts and different external listing IDs are
+ * kept separate (legitimate multiple listings stay visible).
+ */
+function deduplicateItemListings(
+  listings: readonly InventoryListingSnapshot[]
+): InventoryListingSnapshot[] {
+  const byAccount = new Map<string, InventoryListingSnapshot[]>();
+  for (const listing of listings) {
+    const conn = unwrap(listing.connection);
+    const cid = listing.connection_id ?? conn?.id ?? null;
+    const accountKey = cid
+      ? `conn:${cid}`
+      : `provider:${conn?.provider ?? "unknown"}`;
+    const group = byAccount.get(accountKey) ?? [];
+    group.push(listing);
+    byAccount.set(accountKey, group);
+  }
+
+  const out: InventoryListingSnapshot[] = [];
+  for (const [accountKey, accountListings] of byAccount) {
+    const buckets = new Map<string, InventoryListingSnapshot[]>();
+    for (const listing of accountListings) {
+      const base =
+        (listing.external_product_id || listing.external_listing_id || listing.external_offer_id || "")
+          .trim();
+      const key = base
+        ? `${accountKey}::ext:${base}`
+        : `${accountKey}::row:${listing.id}`;
+      const bucket = buckets.get(key) ?? [];
+      bucket.push(listing);
+      buckets.set(key, bucket);
+    }
+
+    for (const [, bucket] of buckets) {
+      if (bucket.length === 1) {
+        out.push(bucket[0]);
+        continue;
+      }
+      const variantIds = Array.from(
+        new Set(
+          bucket
+            .map((l) => l.external_variant_id)
+            .filter((v): v is string => Boolean(v))
+        )
+      );
+      if (variantIds.length > 1) {
+        // Same product with multiple real variants: preserve one row per variant.
+        const byVariant = new Map<string, InventoryListingSnapshot[]>();
+        for (const row of bucket) {
+          const key = row.external_variant_id || variantIds[0];
+          const list = byVariant.get(key) ?? [];
+          list.push(row);
+          byVariant.set(key, list);
+        }
+        for (const [, variantRows] of byVariant) {
+          out.push(pickCanonicalListing(variantRows));
+        }
+      } else {
+        out.push(pickCanonicalListing(bucket));
+      }
+    }
+  }
+  return out;
+}
+
 export function buildInventoryGroups(
   input: BuildInventoryGroupsInput
 ): InventoryGroup[] {
@@ -410,7 +514,9 @@ export function buildInventoryGroups(
         .filter((id): id is string => Boolean(id))
     );
 
-    const publications: InventoryPublication[] = itemListings.map((listing) => {
+    const displayListings = deduplicateItemListings(itemListings);
+
+    const publications: InventoryPublication[] = displayListings.map((listing) => {
       const conn = unwrap(listing.connection);
       const cid = listing.connection_id ?? conn?.id ?? null;
       const provider =

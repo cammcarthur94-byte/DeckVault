@@ -53,6 +53,10 @@ export interface StudioInventoryItem {
   image_url: string | null;
   scanned_image_url?: string | null;
   catalog_image_url?: string | null;
+  location_id?: string | null;
+  location_name?: string | null;
+  location_path?: string | null;
+  created_at?: string | null;
 }
 
 export interface StudioMarketplaceConnection {

@@ -35,40 +35,62 @@ async function ReportsContent() {
 
   const baseCurrency = tenant.activeBusiness.base_currency || "USD";
   const supabase = await createSupabaseServerClient();
-  const [{ data: inv }, { data: orders }, { data: scans }] = supabase
-    ? await Promise.all([
-        supabase
-          .from("inventory_items")
-          .select(
-            "game_slug, rarity, quantity, estimated_market_value, acquisition_cost, currency, location:inventory_locations(path)"
-          )
-          .eq("business_id", tenant.activeBusiness.id),
-        supabase
-          .from("orders")
-          .select("marketplace, order_status, total_value, order_date, currency")
-          .eq("business_id", tenant.activeBusiness.id),
-        supabase
-          .from("scan_items")
-          .select("status, created_at")
-          .eq("business_id", tenant.activeBusiness.id),
-      ])
-    : [{ data: [] }, { data: [] }, { data: [] }];
+  const [{ data: inv }, { data: orders }, { data: scans }, { data: listings }] =
+    supabase
+      ? await Promise.all([
+          supabase
+            .from("inventory_items")
+            .select(
+              "game_slug, rarity, set_name, condition, finish, quantity, reserved_quantity, estimated_market_value, acquisition_cost, currency, archived_at, merged_into_item_id, location:inventory_locations(path)"
+            )
+            .eq("business_id", tenant.activeBusiness.id),
+          supabase
+            .from("orders")
+            .select("marketplace, order_status, total_value, order_date, currency")
+            .eq("business_id", tenant.activeBusiness.id),
+          supabase
+            .from("scan_items")
+            .select("status, created_at")
+            .eq("business_id", tenant.activeBusiness.id),
+          supabase
+            .from("marketplace_listings")
+            .select("connection_id, external_listing_id, external_product_id")
+            .eq("business_id", tenant.activeBusiness.id)
+            .eq("status", "active"),
+        ])
+      : [{ data: [] }, { data: [] }, { data: [] }, { data: [] }];
 
-  const inventory: AnalyticsInventoryRow[] = (inv ?? []).map((row) => {
-    const loc = Array.isArray(row.location) ? row.location[0] : row.location;
-    return {
-      game_slug: row.game_slug,
-      rarity: row.rarity,
-      quantity: Number(row.quantity ?? 0),
-      estimated_market_value:
-        row.estimated_market_value !== null
-          ? Number(row.estimated_market_value)
-          : null,
-      acquisition_cost:
-        row.acquisition_cost !== null ? Number(row.acquisition_cost) : null,
-      location_path: loc?.path ?? null,
-      currency: row.currency || baseCurrency,
-    };
+  // Only active inventory records count. Archived and merged rows are excluded
+  // so Analytics matches Dashboard stock definitions.
+  const inventory: AnalyticsInventoryRow[] = (inv ?? [])
+    .filter((row) => !row.archived_at && !row.merged_into_item_id)
+    .map((row) => {
+      const loc = Array.isArray(row.location) ? row.location[0] : row.location;
+      return {
+        game_slug: row.game_slug,
+        rarity: row.rarity,
+        set_name: row.set_name ?? null,
+        condition: row.condition ?? null,
+        finish: row.finish ?? null,
+        quantity: Number(row.quantity ?? 0),
+        reserved_quantity: Number(row.reserved_quantity ?? 0),
+        estimated_market_value:
+          row.estimated_market_value !== null
+            ? Number(row.estimated_market_value)
+            : null,
+        acquisition_cost:
+          row.acquisition_cost !== null ? Number(row.acquisition_cost) : null,
+        location_path: loc?.path ?? null,
+        currency: row.currency || baseCurrency,
+      };
+    });
+
+  // Active listings use the same dedupe rule as the Dashboard: one listing per
+  // account + external listing ID, so duplicate DB rows do not inflate counts.
+  const activeListingKeys = new Set<string>();
+  (listings ?? []).forEach((row, index) => {
+    const ext = (row.external_listing_id || row.external_product_id || "").trim();
+    activeListingKeys.add(`${row.connection_id}::${ext || `row:${index}`}`);
   });
 
   const orderRows: AnalyticsOrderRow[] = (orders ?? []).map((o) => ({
@@ -98,6 +120,7 @@ async function ReportsContent() {
         inventory={inventory}
         orders={orderRows}
         scans={scanRows}
+        activeListings={activeListingKeys.size}
         baseCurrency={baseCurrency}
         businessName={tenant.activeBusiness.name}
       />

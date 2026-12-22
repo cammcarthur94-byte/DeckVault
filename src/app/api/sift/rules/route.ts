@@ -1,51 +1,12 @@
 import { NextResponse } from "next/server";
-import { z } from "zod";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import { detectRuleConflicts } from "@/lib/sift/engine";
+import { siftRulePayloadSchema } from "@/lib/sift/validation";
 import type { SiftRuleRecord } from "@/lib/sift/types";
 
-const conditionSchema = z.object({
-  field: z.enum([
-    "market_value",
-    "game",
-    "rarity",
-    "set",
-    "language",
-    "finish",
-    "is_holo_or_reverse",
-    "condition",
-    "edition",
-    "confidence",
-  ]),
-  operator: z.enum(["eq", "neq", "gt", "gte", "lt", "lte", "contains"]),
-  value: z.union([z.string(), z.number(), z.boolean()]),
-});
-
-const actionSchema = z.object({
-  type: z.enum([
-    "keep",
-    "flag_for_review",
-    "mark_as_bulk",
-    "assign_location",
-    "assign_category",
-    "exclude_from_listing",
-    "assign_priority",
-  ]),
-  value: z.string().max(120).nullable().optional(),
-});
-
-export const siftRulePayloadSchema = z.object({
-  name: z.string().trim().min(2, "Rule name is required").max(120),
-  description: z.string().trim().max(300).nullable().optional(),
-  is_active: z.boolean().default(true),
-  is_template: z.boolean().default(false),
-  priority: z.number().int().min(1).max(9999).default(100),
-  logic_operator: z.enum(["AND", "OR"]).default("AND"),
-  conditions: z.array(conditionSchema).min(1, "Add at least one condition").max(12),
-  actions: z.array(actionSchema).min(1, "Add at least one action").max(5),
-});
+export { siftRulePayloadSchema };
 
 export async function GET() {
   const tenant = await getTenantContext();

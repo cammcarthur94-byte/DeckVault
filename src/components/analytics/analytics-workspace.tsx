@@ -27,6 +27,7 @@ import {
   type InventoryValuationMode,
 } from "@/lib/analytics/reports";
 import { SUPPORTED_GAMES } from "@/lib/config/games";
+import { summarizeInventory } from "@/lib/inventory/selectors";
 import { MetricCard } from "@/components/shared/metric-card";
 import { EmptyState } from "@/components/shared/empty-state";
 import { StatusBadge } from "@/components/shared/status-badge";
@@ -66,12 +67,33 @@ export interface AnalyticsWorkspaceProps {
   inventory: AnalyticsInventoryRow[];
   orders: AnalyticsOrderRow[];
   scans: AnalyticsScanRow[];
+  activeListings: number;
   baseCurrency: string;
   businessName: string;
 }
 
+function filterLabel(value: string): string {
+  return value
+    .replace(/_/g, " ")
+    .replace(/\b\w/g, (char) => char.toUpperCase());
+}
+
 function currencyLabel(code: string): string {
   return code.toUpperCase();
+}
+
+// KPI cards show exact amounts, matching the Dashboard formatting.
+function formatKpiMoney(value: number | null, currency: string): string {
+  if (value === null) return "—";
+  try {
+    return new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency,
+      maximumFractionDigits: 2,
+    }).format(value);
+  } catch {
+    return `${currency} ${value.toFixed(2)}`;
+  }
 }
 
 function gameLabel(slug: string): string {
@@ -82,6 +104,7 @@ export function AnalyticsWorkspace({
   inventory,
   orders,
   scans,
+  activeListings,
   baseCurrency,
   businessName,
 }: AnalyticsWorkspaceProps) {
@@ -91,8 +114,13 @@ export function AnalyticsWorkspace({
   const [currency, setCurrency] = useState(baseCurrency.toUpperCase());
   const [marketplace, setMarketplace] = useState("all");
   const [game, setGame] = useState("all");
+  const [setFilter, setSetFilter] = useState("all");
+  const [rarityFilter, setRarityFilter] = useState("all");
+  const [conditionFilter, setConditionFilter] = useState("all");
+  // Default to market value so Analytics matches the Dashboard KPI definition.
+  // Cost basis is shown as its own card, and the selector still drives charts.
   const [valuationMode, setValuationMode] =
-    useState<InventoryValuationMode>("cost_basis");
+    useState<InventoryValuationMode>("market");
   const [trendChartType, setTrendChartType] = useState<TrendChartType>("area");
   const [trendMetric, setTrendMetric] = useState<"revenue" | "orders">("revenue");
 
@@ -113,6 +141,30 @@ export function AnalyticsWorkspace({
     const set = new Set<string>();
     for (const row of inventory) set.add(row.game_slug);
     return Array.from(set).sort();
+  }, [inventory]);
+
+  const sets = useMemo(() => {
+    const set = new Set<string>();
+    for (const row of inventory) {
+      if (row.set_name && row.set_name.trim()) set.add(row.set_name.trim());
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [inventory]);
+
+  const rarities = useMemo(() => {
+    const set = new Set<string>();
+    for (const row of inventory) {
+      if (row.rarity && row.rarity.trim()) set.add(row.rarity.trim());
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [inventory]);
+
+  const conditions = useMemo(() => {
+    const set = new Set<string>();
+    for (const row of inventory) {
+      if (row.condition && row.condition.trim()) set.add(row.condition.trim());
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [inventory]);
 
   const bounds = useMemo(() => {
@@ -136,6 +188,9 @@ export function AnalyticsWorkspace({
       const rowCurrency = (row.currency || baseCurrency).toUpperCase();
       if (rowCurrency !== currency) return false;
       if (game !== "all" && row.game_slug !== game) return false;
+      if (setFilter !== "all" && (row.set_name ?? "") !== setFilter) return false;
+      if (rarityFilter !== "all" && (row.rarity ?? "") !== rarityFilter) return false;
+      if (conditionFilter !== "all" && (row.condition ?? "") !== conditionFilter) return false;
       return true;
     });
     const ords = orders.filter((row) => {
@@ -160,7 +215,19 @@ export function AnalyticsWorkspace({
       return true;
     });
     return { filteredInventory: inv, filteredOrders: ords, filteredScans: scns };
-  }, [inventory, orders, scans, currency, game, marketplace, bounds, baseCurrency]);
+  }, [
+    inventory,
+    orders,
+    scans,
+    currency,
+    game,
+    setFilter,
+    rarityFilter,
+    conditionFilter,
+    marketplace,
+    bounds,
+    baseCurrency,
+  ]);
 
   const report = useMemo(
     () =>
@@ -173,31 +240,22 @@ export function AnalyticsWorkspace({
     [filteredInventory, filteredOrders, filteredScans, valuationMode]
   );
 
-  const totalUnits = useMemo(
-    () => filteredInventory.reduce((sum, row) => sum + Number(row.quantity ?? 0), 0),
-    [filteredInventory]
+  // Shared selector: same stock and valuation definitions as the Dashboard.
+  const inventorySummary = useMemo(
+    () => summarizeInventory(filteredInventory, currency),
+    [filteredInventory, currency]
   );
-  const missingValuationUnits = useMemo(
+  const totalUnits = inventorySummary.totalCards;
+  const otherCurrencyUnits = useMemo(
     () =>
-      filteredInventory
-        .filter((row) =>
-          valuationMode === "market"
-            ? row.estimated_market_value === null
-            : row.acquisition_cost === null
+      inventory
+        .filter(
+          (row) =>
+            (row.currency || baseCurrency).toUpperCase() !== currency &&
+            (game === "all" || row.game_slug === game)
         )
         .reduce((sum, row) => sum + Number(row.quantity ?? 0), 0),
-    [filteredInventory, valuationMode]
-  );
-  const estimatedMarketTotal = useMemo(
-    () =>
-      filteredInventory.reduce(
-        (sum, row) =>
-          row.estimated_market_value !== null
-            ? sum + Number(row.quantity ?? 0) * Number(row.estimated_market_value)
-            : sum,
-        0
-      ),
-    [filteredInventory]
+    [inventory, baseCurrency, currency, game]
   );
   const inventoryValue = useMemo(
     () => report.inventoryByGame.reduce((sum, b) => sum + b.value, 0),
@@ -222,12 +280,36 @@ export function AnalyticsWorkspace({
     }),
     [games]
   );
+  const setItems = useMemo(
+    () => ({
+      all: "All sets",
+      ...Object.fromEntries(sets.map((s) => [s, s])),
+    }),
+    [sets]
+  );
+  const rarityItems = useMemo(
+    () => ({
+      all: "All rarities",
+      ...Object.fromEntries(rarities.map((r) => [r, r])),
+    }),
+    [rarities]
+  );
+  const conditionItems = useMemo(
+    () => ({
+      all: "All conditions",
+      ...Object.fromEntries(conditions.map((c) => [c, filterLabel(c)])),
+    }),
+    [conditions]
+  );
 
   const filtersActive =
     range !== "all" ||
     currency !== baseCurrency.toUpperCase() ||
     marketplace !== "all" ||
-    game !== "all";
+    game !== "all" ||
+    setFilter !== "all" ||
+    rarityFilter !== "all" ||
+    conditionFilter !== "all";
 
   function resetFilters() {
     setRange("all");
@@ -236,6 +318,9 @@ export function AnalyticsWorkspace({
     setCurrency(baseCurrency.toUpperCase());
     setMarketplace("all");
     setGame("all");
+    setSetFilter("all");
+    setRarityFilter("all");
+    setConditionFilter("all");
   }
 
   const hasSales = report.salesTotals.completedOrders > 0;
@@ -348,6 +433,78 @@ export function AnalyticsWorkspace({
                   </SelectContent>
                 </Select>
               </div>
+              <div className="min-w-[130px] space-y-1">
+                <label className="text-[11px] font-medium text-muted-foreground" htmlFor="analytics-set">
+                  Set
+                </label>
+                <Select
+                  items={setItems}
+                  value={setFilter}
+                  onValueChange={(v) => {
+                    if (v) setSetFilter(v);
+                  }}
+                >
+                  <SelectTrigger id="analytics-set" size="sm" className="h-8 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All sets</SelectItem>
+                    {sets.map((s) => (
+                      <SelectItem key={s} value={s}>
+                        {s}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="min-w-[120px] space-y-1">
+                <label className="text-[11px] font-medium text-muted-foreground" htmlFor="analytics-rarity">
+                  Rarity
+                </label>
+                <Select
+                  items={rarityItems}
+                  value={rarityFilter}
+                  onValueChange={(v) => {
+                    if (v) setRarityFilter(v);
+                  }}
+                >
+                  <SelectTrigger id="analytics-rarity" size="sm" className="h-8 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All rarities</SelectItem>
+                    {rarities.map((r) => (
+                      <SelectItem key={r} value={r}>
+                        {r}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="min-w-[125px] space-y-1">
+                <label className="text-[11px] font-medium text-muted-foreground" htmlFor="analytics-condition">
+                  Condition
+                </label>
+                <Select
+                  items={conditionItems}
+                  value={conditionFilter}
+                  onValueChange={(v) => {
+                    if (v) setConditionFilter(v);
+                  }}
+                >
+                  <SelectTrigger id="analytics-condition" size="sm" className="h-8 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All conditions</SelectItem>
+                    {conditions.map((c) => (
+                      <SelectItem key={c} value={c}>
+                        {filterLabel(c)}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
               <div className="min-w-[148px] space-y-1">
                 <label className="text-[11px] font-medium text-muted-foreground" htmlFor="analytics-valuation">
                   Inventory Valuation
@@ -418,42 +575,57 @@ export function AnalyticsWorkspace({
           <p className="flex items-start gap-1.5 text-[11px] text-muted-foreground">
             <Filter className="mt-0.5 h-3 w-3 shrink-0" />
             <span>
-              {businessName} · {rangeLabel} · {currency}. Sales and scanning metrics follow the date
-              range; inventory valuation reflects current stock. Currencies are never blended — no
-              exchange-rate conversion is applied.
+              {businessName} · {rangeLabel} · {currency}. Stock, cost basis, and market value
+              reflect active inventory now; sales and scans follow the date range. Est. Market Value
+              covers available units and Cost Basis covers on-hand units. Other currencies are never
+              blended or converted.
             </span>
           </p>
         </CardContent>
       </Card>
 
-      {/* Summary metrics */}
-      <div className="grid grid-cols-2 gap-2.5 md:grid-cols-3 xl:grid-cols-6">
+      {/* Summary metrics — shared definitions with the Dashboard */}
+      <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
         <MetricCard
           compact
-          label={
-            valuationMode === "cost_basis"
-              ? "Inventory Value (Cost)"
-              : "Est. Market Value"
-          }
-          value={formatChartMoney(inventoryValue, currency)}
+          label="Est. Market Value"
+          value={formatKpiMoney(inventorySummary.marketValue, currency)}
           subtext={
-            valuationMode === "cost_basis"
-              ? missingValuationUnits > 0
-                ? `${missingValuationUnits.toLocaleString()}u missing cost · Mkt ${formatChartMoney(estimatedMarketTotal, currency)}`
-                : `Cost basis · Mkt ${formatChartMoney(estimatedMarketTotal, currency)}`
-              : missingValuationUnits > 0
-                ? `${missingValuationUnits.toLocaleString()} unit(s) unpriced`
-                : "Estimated market value"
+            inventorySummary.missingMarketUnits > 0
+              ? `Available units · ${inventorySummary.missingMarketUnits.toLocaleString()} unpriced unit${inventorySummary.missingMarketUnits === 1 ? "" : "s"}`
+              : "Available units × estimated value"
           }
           icon={<CircleDollarSign className="h-3.5 w-3.5" />}
           tone="accent"
         />
         <MetricCard
           compact
+          label="Cost Basis"
+          value={formatKpiMoney(inventorySummary.costBasis, currency)}
+          subtext={
+            inventorySummary.missingCostUnits > 0
+              ? `On-hand cost · ${inventorySummary.missingCostUnits.toLocaleString()} unit${inventorySummary.missingCostUnits === 1 ? "" : "s"} missing cost`
+              : "Acquisition cost of on-hand stock"
+          }
+          icon={<CircleDollarSign className="h-3.5 w-3.5" />}
+        />
+        <MetricCard
+          compact
           label="Units in Stock"
           value={totalUnits.toLocaleString()}
-          subtext={`${filteredInventory.length.toLocaleString()} inventory line(s)`}
+          subtext={
+            otherCurrencyUnits > 0
+              ? `${inventorySummary.uniqueItems} item${inventorySummary.uniqueItems === 1 ? "" : "s"} · ${otherCurrencyUnits} unit${otherCurrencyUnits === 1 ? "" : "s"} in other currencies hidden`
+              : `${inventorySummary.uniqueItems} unique item${inventorySummary.uniqueItems === 1 ? "" : "s"}`
+          }
           icon={<Boxes className="h-3.5 w-3.5" />}
+        />
+        <MetricCard
+          compact
+          label="Active Listings"
+          value={activeListings.toLocaleString()}
+          subtext="Distinct live marketplace listings"
+          icon={<Tag className="h-3.5 w-3.5" />}
         />
         <MetricCard
           compact
@@ -465,25 +637,14 @@ export function AnalyticsWorkspace({
         <MetricCard
           compact
           label="Revenue"
-          value={formatChartMoney(report.salesTotals.totalRevenue, currency)}
-          subtext="Filtered completed sales"
-          icon={<TrendingUp className="h-3.5 w-3.5" />}
-          tone="success"
-        />
-        <MetricCard
-          compact
-          label="Avg Order Value"
-          value={
-            report.salesTotals.averageOrderValue !== null
-              ? formatChartMoney(report.salesTotals.averageOrderValue, currency)
-              : "—"
-          }
+          value={formatKpiMoney(report.salesTotals.totalRevenue, currency)}
           subtext={
             report.salesTotals.averageOrderValue !== null
-              ? "Across completed orders"
+              ? `AOV ${formatKpiMoney(report.salesTotals.averageOrderValue, currency)}`
               : "No orders in range"
           }
-          icon={<Tag className="h-3.5 w-3.5" />}
+          icon={<TrendingUp className="h-3.5 w-3.5" />}
+          tone="success"
         />
         <MetricCard
           compact
@@ -495,10 +656,21 @@ export function AnalyticsWorkspace({
           }
           subtext={
             report.scanningSummary.totalScanned > 0
-              ? `${report.scanningSummary.matchedOrInventoried}/${report.scanningSummary.totalScanned} verified`
+              ? `${report.scanningSummary.matchedOrInventoried}/${report.scanningSummary.totalScanned} scans matched or added`
               : "No scans in range"
           }
           icon={<Percent className="h-3.5 w-3.5" />}
+        />
+        <MetricCard
+          compact
+          label="Valuation in Charts"
+          value={formatKpiMoney(inventoryValue, currency)}
+          subtext={
+            valuationMode === "market"
+              ? `Est. market value · ${inventorySummary.valuedUnits.toLocaleString()} priced unit${inventorySummary.valuedUnits === 1 ? "" : "s"}`
+              : `Cost basis · ${inventorySummary.missingCostUnits.toLocaleString()} unit${inventorySummary.missingCostUnits === 1 ? "" : "s"} missing cost`
+          }
+          icon={<TrendingUp className="h-3.5 w-3.5" />}
         />
       </div>
 
@@ -513,6 +685,7 @@ export function AnalyticsWorkspace({
               Monthly completed {trendMetric === "orders" ? "orders" : `revenue in ${currency}`} ({rangeLabel}).
             </CardDescription>
           </div>
+          {report.revenueTrend.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5">
             <div className="inline-flex items-center rounded-md border bg-muted/40 p-0.5 text-[11px]">
               <button
@@ -565,6 +738,7 @@ export function AnalyticsWorkspace({
               {report.revenueTrend.length} month{report.revenueTrend.length === 1 ? "" : "s"}
             </BadgeMini>
           </div>
+          )}
         </CardHeader>
         <CardContent className="pt-1">
           {report.revenueTrend.length > 0 ? (
@@ -575,17 +749,15 @@ export function AnalyticsWorkspace({
               metric={trendMetric}
             />
           ) : (
-            <EmptyState
-              compact
-              icon={<TrendingUp className="h-4 w-4" />}
-              title="No completed sales in this view"
-              description="Revenue trends appear after orders sync or are recorded for the selected filters."
-              action={
-                <Button size="xs" variant="outline" nativeButton={false} render={<Link href="/orders" />}>
-                  View Orders
-                </Button>
-              }
-            />
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed bg-muted/15 px-3 py-2.5 text-[11px] text-muted-foreground">
+              <span className="inline-flex items-center gap-1.5">
+                <TrendingUp className="h-3.5 w-3.5" />
+                No completed sales in this view. Revenue trends appear after orders sync or are recorded.
+              </span>
+              <Button size="xs" variant="outline" nativeButton={false} render={<Link href="/orders" />}>
+                View Orders
+              </Button>
+            </div>
           )}
         </CardContent>
       </Card>
@@ -696,7 +868,8 @@ export function AnalyticsWorkspace({
             <div>
               <CardTitle className="text-sm font-semibold">Recognition Performance</CardTitle>
               <CardDescription className="text-xs">
-                Scan outcomes in {rangeLabel.toLowerCase()}.
+                Scan outcomes in {rangeLabel.toLowerCase()}. Match Rate = scans marked Matched
+                or Added to Inventory ÷ all scans. Items awaiting review count as unmatched.
               </CardDescription>
             </div>
             <Button

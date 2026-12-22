@@ -1,53 +1,49 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import {
-  AlertCircle,
-  Check,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  CircleDollarSign,
-  Info,
-  Layers,
-  Loader2,
-  RefreshCw,
-  Search,
-  SlidersHorizontal,
-  Sparkles,
-  Store,
-  X,
-} from "lucide-react";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { AlertCircle, ChevronRight, Loader2 } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
 import { PageHeader } from "@/components/shared/page-header";
-import { MarketplaceIcon } from "@/components/marketplaces/marketplace-icon";
-import { ListingCardImage } from "@/components/listings/listing-card-image";
-import {
-  asProvider,
-  formatConditionLabel,
-  getProviderDisplayName,
-} from "@/components/listings/listing-types";
 import { useToast } from "@/components/shared/toast-provider";
+import {
+  MarketplaceSelector,
+  isSelectableConnection,
+} from "@/components/listings/create/marketplace-selector";
+import {
+  InventoryFilterBar,
+  type InventoryViewMode,
+} from "@/components/listings/create/inventory-filter-bar";
+import {
+  InventoryBrowser,
+  InventoryBrowserSkeleton,
+} from "@/components/listings/create/inventory-browser";
+import { SelectedListingsPanel } from "@/components/listings/create/selected-listings-panel";
 import {
   buildPublishPayloads,
   buildRetryPayloads,
-  createProviderLabel,
-  getActiveListingConnectionIds,
+  calculateCreateListingTotals,
+  countActiveCreateFilters,
+  deduplicateMarketplaceConnections,
+  DEFAULT_CREATE_LISTINGS_FILTERS,
+  extractCreateInventoryFacets,
+  filterCreateInventoryItems,
   getAvailableQuantity,
-  isItemAlreadyListed,
-  resolveCreateItemImageUrls,
-  summarizePublishOutcomes,
+  getConnectionDisplayTitle,
+  sortCreateInventoryItems,
   suggestCreateListingPrice,
+  summarizePublishOutcomes,
+  type CreateCurrencyTotals,
+  type CreateInventoryFacets,
   type CreateListingPayload,
+  type CreateListingsFilterState,
+  type CreateListingsSortOption,
 } from "@/lib/listings/create-workflow";
 import {
-  calculateMarketplaceProfit,
   computeSmartListingPrice,
   STUDIO_PRICING_STRATEGY_LABELS,
+  type StudioPricingRule,
 } from "@/lib/listings/pricing";
 import {
   toStudioPricingRule,
@@ -60,55 +56,100 @@ import type {
 } from "@/lib/listings/readiness";
 import type { SavedListingTemplate } from "@/lib/listings/templates";
 import type { StudioPublishItemOutcome } from "@/app/api/listings/studio/publish/route";
-import { formatCurrencyAmount } from "@/lib/marketplaces/fee-schedules";
-import { cn } from "@/lib/utils";
 
 interface CreateListingsWorkspaceProps {
+  businessId?: string;
   businessName: string;
   baseCurrency: string;
   presetConnectionId?: string;
   presetInventoryItemId?: string;
 }
 
-interface CurrencyTotals {
-  currency: string;
-  value: number;
-  fees: number;
-  profit: number;
-  costedCount: number;
-  totalCount: number;
-}
-
 const CHUNK_SIZE = 10;
+const PAGE_SIZE = 60;
+const SEARCH_DEBOUNCE_MS = 220;
 
-function isSelectableConnection(conn: StudioMarketplaceConnection): boolean {
-  return conn.status === "connected" || conn.status === "csv_only";
+function mpPriceKey(itemId: string, connectionId: string): string {
+  return `${itemId}:${connectionId}`;
 }
 
-function connectionStatusLabel(status: string): string {
-  if (status === "connected") return "Connected";
-  if (status === "csv_only") return "CSV export only";
-  return "Not connected";
+function readStoredJson<T>(storage: Storage | null, key: string): T | null {
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(key);
+    if (!raw) return null;
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
 }
 
-function gameLabel(slug: string): string {
-  return slug
-    .split("-")
-    .map((part) =>
-      part.length <= 3 ? part.toUpperCase() : part[0].toUpperCase() + part.slice(1)
-    )
-    .join(" ");
+function writeStoredJson(storage: Storage | null, key: string, value: unknown) {
+  if (!storage) return;
+  try {
+    storage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Ignore quota/storage errors in private browsing.
+  }
+}
+
+function buildStudioQueryUrl(params: {
+  page: number;
+  pageSize: number;
+  filters: CreateListingsFilterState;
+  sort: CreateListingsSortOption;
+  itemsOnly?: boolean;
+}): string {
+  const sp = new URLSearchParams();
+  sp.set("mode", "create");
+  sp.set("page", String(params.page));
+  sp.set("pageSize", String(params.pageSize));
+  sp.set("sort", params.sort);
+  if (params.itemsOnly) sp.set("itemsOnly", "1");
+  if (params.filters.search.trim()) {
+    sp.set("q", params.filters.search.trim());
+  }
+  if (
+    params.filters.quantityFilter === "all" ||
+    params.filters.quantityFilter === "out_of_stock"
+  ) {
+    sp.set("includeOutOfStock", "1");
+  }
+  for (const g of params.filters.games) sp.append("game", g);
+  for (const s of params.filters.sets) sp.append("set", s);
+  for (const c of params.filters.conditions) sp.append("condition", c);
+  for (const r of params.filters.rarities) sp.append("rarity", r);
+  for (const f of params.filters.finishes) sp.append("finish", f);
+  for (const l of params.filters.languages) sp.append("language", l);
+  for (const loc of params.filters.locationIds) sp.append("locationId", loc);
+  if (params.filters.dateAdded !== "all") {
+    sp.set("dateAdded", params.filters.dateAdded);
+  }
+  return `/api/listings/studio?${sp.toString()}`;
 }
 
 export function CreateListingsWorkspace({
+  businessId,
   businessName,
   baseCurrency,
   presetConnectionId,
   presetInventoryItemId,
 }: CreateListingsWorkspaceProps) {
   const { notify } = useToast();
+  const storageScope = businessId || businessName || "default";
+  const marketplaceStorageKey = `deckledger:create-listings:marketplaces:${storageScope}`;
+  const filtersStorageKey = `deckledger:create-listings:filters:${storageScope}`;
+  const viewStorageKey = `deckledger:create-listings:view:${storageScope}`;
 
+  // Core data
   const [items, setItems] = useState<StudioInventoryItem[]>([]);
+  const [totalServerCount, setTotalServerCount] = useState(0);
+  const [totalInventoryCount, setTotalInventoryCount] = useState(0);
+  const [page, setPage] = useState(1);
+  const [hasMore, setHasMore] = useState(false);
+  const [serverFacets, setServerFacets] =
+    useState<CreateInventoryFacets | null>(null);
+
   const [connections, setConnections] = useState<StudioMarketplaceConnection[]>(
     []
   );
@@ -125,25 +166,39 @@ export function CreateListingsWorkspace({
     }
   );
 
-  const [loading, setLoading] = useState(true);
+  // Loading & error states
+  const [initialLoading, setInitialLoading] = useState(true);
+  const [searching, setSearching] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  const [search, setSearch] = useState("");
-  const [gameFilter, setGameFilter] = useState("all");
-  const [inStockOnly, setInStockOnly] = useState(true);
-  const [unlistedOnly, setUnlistedOnly] = useState(false);
+  // Discovery state (persisted in sessionStorage during workflow)
+  const [searchInput, setSearchInput] = useState("");
+  const [filters, setFilters] = useState<CreateListingsFilterState>(
+    DEFAULT_CREATE_LISTINGS_FILTERS
+  );
+  const [sort, setSort] = useState<CreateListingsSortOption>("newest");
+  const [viewMode, setViewMode] = useState<InventoryViewMode>("grid");
+  const [hydratedStorage, setHydratedStorage] = useState(false);
 
+  // Selection & pricing state
   const [selectedItemIds, setSelectedItemIds] = useState<Set<string>>(
     new Set()
   );
+  const [selectedItemsCache, setSelectedItemsCache] = useState<
+    Record<string, StudioInventoryItem>
+  >({});
   const [selectedConnectionIds, setSelectedConnectionIds] = useState<string[]>(
     []
   );
   const [prices, setPrices] = useState<Record<string, string>>({});
+  const [marketplacePrices, setMarketplacePrices] = useState<
+    Record<string, string>
+  >({});
+  const [quantities, setQuantities] = useState<Record<string, number>>({});
   const [templateId, setTemplateId] = useState("auto");
-  const [showAdvanced, setShowAdvanced] = useState(false);
-  const [showAllSelected, setShowAllSelected] = useState(false);
 
+  // Publishing state
   const [submitting, setSubmitting] = useState<"publish" | "draft" | null>(
     null
   );
@@ -153,13 +208,72 @@ export function CreateListingsWorkspace({
   const [lastPayloads, setLastPayloads] = useState<CreateListingPayload[]>([]);
   const [lastMode, setLastMode] = useState<"publish" | "draft">("publish");
 
+  const didInitialFetchRef = useRef(false);
+  const fetchCounterRef = useRef(0);
+
+  // Persist filters & sort during workflow
   useEffect(() => {
+    if (!hydratedStorage) return;
+    writeStoredJson(
+      typeof window !== "undefined" ? window.sessionStorage : null,
+      filtersStorageKey,
+      { filters, sort }
+    );
+  }, [filters, sort, hydratedStorage, filtersStorageKey]);
+
+  // Persist view mode
+  useEffect(() => {
+    if (!hydratedStorage) return;
+    writeStoredJson(
+      typeof window !== "undefined" ? window.localStorage : null,
+      viewStorageKey,
+      viewMode
+    );
+  }, [viewMode, hydratedStorage, viewStorageKey]);
+
+  // Debounce search input -> filters.search
+  useEffect(() => {
+    if (!hydratedStorage) return;
+    const timer = window.setTimeout(() => {
+      setFilters((prev) =>
+        prev.search === searchInput ? prev : { ...prev, search: searchInput }
+      );
+    }, SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [searchInput, hydratedStorage]);
+
+  // Initial load (hydrate saved workflow filters + fetch metadata, connections, first page, smart pricing)
+  useEffect(() => {
+    didInitialFetchRef.current = true;
     let active = true;
 
     async function loadInitial() {
       try {
+        const savedFilters = readStoredJson<{
+          filters?: Partial<CreateListingsFilterState>;
+          sort?: CreateListingsSortOption;
+        }>(
+          typeof window !== "undefined" ? window.sessionStorage : null,
+          filtersStorageKey
+        );
+        const initialFilters: CreateListingsFilterState = savedFilters?.filters
+          ? { ...DEFAULT_CREATE_LISTINGS_FILTERS, ...savedFilters.filters }
+          : DEFAULT_CREATE_LISTINGS_FILTERS;
+        const initialSort: CreateListingsSortOption =
+          savedFilters?.sort ?? "newest";
+        const savedView = readStoredJson<InventoryViewMode>(
+          typeof window !== "undefined" ? window.localStorage : null,
+          viewStorageKey
+        );
+
+        const url = buildStudioQueryUrl({
+          page: 1,
+          pageSize: PAGE_SIZE,
+          filters: initialFilters,
+          sort: initialSort,
+        });
         const [studioRes, pricingRes] = await Promise.all([
-          fetch("/api/listings/studio"),
+          fetch(url),
           fetch("/api/listings/pricing-settings"),
         ]);
         const studioJson = await studioRes.json().catch(() => ({}));
@@ -171,17 +285,46 @@ export function CreateListingsWorkspace({
           : {};
 
         if (!active) return;
+
+        setFilters(initialFilters);
+        setSearchInput(initialFilters.search);
+        setSort(initialSort);
+        if (savedView === "grid" || savedView === "table") {
+          setViewMode(savedView);
+        }
+        setHydratedStorage(true);
+
         const loadedItems: StudioInventoryItem[] = Array.isArray(
           studioJson.items
         )
           ? studioJson.items
           : [];
-        const loadedConnections: StudioMarketplaceConnection[] =
-          Array.isArray(studioJson.connections)
-            ? studioJson.connections
-            : [];
+        const rawConnections: StudioMarketplaceConnection[] = Array.isArray(
+          studioJson.connections
+        )
+          ? studioJson.connections
+          : [];
+        const dedupedConnections =
+          deduplicateMarketplaceConnections(rawConnections);
+
         setItems(loadedItems);
-        setConnections(loadedConnections);
+        setTotalServerCount(
+          Number(studioJson.totalCount ?? loadedItems.length)
+        );
+        setTotalInventoryCount(
+          Number(
+            studioJson.totalInventoryCount ??
+              studioJson.totalCount ??
+              loadedItems.length
+          )
+        );
+        setPage(1);
+        setHasMore(Boolean(studioJson.hasMore));
+        if (studioJson.facets) {
+          setServerFacets(studioJson.facets as CreateInventoryFacets);
+        }
+
+        setConnections(dedupedConnections);
         setExistingListings(
           Array.isArray(studioJson.existingListings)
             ? studioJson.existingListings
@@ -190,32 +333,63 @@ export function CreateListingsWorkspace({
         setTemplates(
           Array.isArray(studioJson.templates) ? studioJson.templates : []
         );
-        const selectableConnections = loadedConnections.filter(
-          isSelectableConnection
+
+        // Select marketplaces: URL preset -> saved localStorage selection -> all selectable
+        const selectable = dedupedConnections.filter(isSelectableConnection);
+        const selectableIdSet = new Set(selectable.map((c) => c.id));
+        const presetConnectionIds = (presetConnectionId || "")
+          .split(",")
+          .map((id) => id.trim())
+          .filter(Boolean);
+        const presetConns = selectable.filter((c) =>
+          presetConnectionIds.includes(c.id)
         );
-        const presetConnection = presetConnectionId
-          ? selectableConnections.find((conn) => conn.id === presetConnectionId)
-          : null;
-        setSelectedConnectionIds(
-          presetConnection
-            ? [presetConnection.id]
-            : selectableConnections.map((conn) => conn.id)
-        );
-        if (
-          presetInventoryItemId &&
-          loadedItems.some((item) => item.id === presetInventoryItemId)
-        ) {
-          setSelectedItemIds(new Set([presetInventoryItemId]));
-          const presetItem = loadedItems.find(
-            (item) => item.id === presetInventoryItemId
+
+        if (presetConns.length > 0) {
+          setSelectedConnectionIds(presetConns.map((c) => c.id));
+        } else {
+          const savedConnIds = readStoredJson<string[]>(
+            typeof window !== "undefined" ? window.localStorage : null,
+            marketplaceStorageKey
           );
-          if (presetItem && getAvailableQuantity(presetItem) <= 0) {
-            setInStockOnly(false);
+          const validSaved = Array.isArray(savedConnIds)
+            ? savedConnIds.filter((id) => selectableIdSet.has(id))
+            : [];
+          if (validSaved.length > 0) {
+            setSelectedConnectionIds(validSaved);
+          } else {
+            setSelectedConnectionIds(selectable.map((c) => c.id));
           }
         }
+
+        if (presetInventoryItemId) {
+          const presetIds = new Set(
+            presetInventoryItemId
+              .split(",")
+              .map((id) => id.trim())
+              .filter(Boolean)
+          );
+          const presetItems = loadedItems.filter((item) =>
+            presetIds.has(item.id)
+          );
+          if (presetItems.length > 0) {
+            setSelectedItemIds(new Set(presetItems.map((item) => item.id)));
+            setSelectedItemsCache((prev) => ({
+              ...prev,
+              ...Object.fromEntries(
+                presetItems.map((item) => [item.id, item] as const)
+              ),
+            }));
+            if (
+              presetItems.some((item) => getAvailableQuantity(item) <= 0)
+            ) {
+              setFilters((prev) => ({ ...prev, quantityFilter: "all" }));
+            }
+          }
+        }
+
         setSmartDefaults({
-          strategy:
-            pricingJson.defaults?.strategy ?? "match_market",
+          strategy: pricingJson.defaults?.strategy ?? "match_market",
           adjustmentValue: Number(pricingJson.defaults?.adjustmentValue ?? 0),
           minPrice:
             pricingJson.defaults?.minPrice === null ||
@@ -236,7 +410,7 @@ export function CreateListingsWorkspace({
             : "Could not load create listing workspace."
         );
       } finally {
-        if (active) setLoading(false);
+        if (active) setInitialLoading(false);
       }
     }
 
@@ -244,25 +418,192 @@ export function CreateListingsWorkspace({
     return () => {
       active = false;
     };
-    // Presets only seed the initial selection from the marketplace link.
-  }, [presetConnectionId, presetInventoryItemId]);
+  }, [
+    filtersStorageKey,
+    viewStorageKey,
+    presetConnectionId,
+    presetInventoryItemId,
+    marketplaceStorageKey,
+  ]);
+
+  // Server-side query whenever search / server-supported filters / sort change
+  const serverFilterSignature = useMemo(
+    () =>
+      JSON.stringify({
+        search: filters.search,
+        games: filters.games,
+        sets: filters.sets,
+        conditions: filters.conditions,
+        rarities: filters.rarities,
+        finishes: filters.finishes,
+        languages: filters.languages,
+        locationIds: filters.locationIds,
+        quantityFilter: filters.quantityFilter,
+        dateAdded: filters.dateAdded,
+        sort,
+      }),
+    [
+      filters.search,
+      filters.games,
+      filters.sets,
+      filters.conditions,
+      filters.rarities,
+      filters.finishes,
+      filters.languages,
+      filters.locationIds,
+      filters.quantityFilter,
+      filters.dateAdded,
+      sort,
+    ]
+  );
+
+  const prevSignatureRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (initialLoading || !didInitialFetchRef.current) return;
+    if (prevSignatureRef.current === null) {
+      prevSignatureRef.current = serverFilterSignature;
+      return;
+    }
+    if (prevSignatureRef.current === serverFilterSignature) return;
+    prevSignatureRef.current = serverFilterSignature;
+
+    const reqId = ++fetchCounterRef.current;
+    setSearching(true);
+
+    async function fetchFiltered() {
+      try {
+        const url = buildStudioQueryUrl({
+          page: 1,
+          pageSize: PAGE_SIZE,
+          filters,
+          sort,
+          itemsOnly: true,
+        });
+        const res = await fetch(url);
+        const json = await res.json().catch(() => ({}));
+        if (reqId !== fetchCounterRef.current) return;
+        if (!res.ok) return;
+        const nextItems: StudioInventoryItem[] = Array.isArray(json.items)
+          ? json.items
+          : [];
+        setItems(nextItems);
+        setTotalServerCount(Number(json.totalCount ?? nextItems.length));
+        setPage(1);
+        setHasMore(Boolean(json.hasMore));
+      } finally {
+        if (reqId === fetchCounterRef.current) {
+          setSearching(false);
+        }
+      }
+    }
+
+    void fetchFiltered();
+  }, [serverFilterSignature, initialLoading, filters, sort]);
+
+  async function handleLoadMore() {
+    if (loadingMore || !hasMore) return;
+    setLoadingMore(true);
+    try {
+      const nextPage = page + 1;
+      const url = buildStudioQueryUrl({
+        page: nextPage,
+        pageSize: PAGE_SIZE,
+        filters,
+        sort,
+        itemsOnly: true,
+      });
+      const res = await fetch(url);
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) return;
+      const moreItems: StudioInventoryItem[] = Array.isArray(json.items)
+        ? json.items
+        : [];
+      setItems((prev) => {
+        const seen = new Set(prev.map((i) => i.id));
+        const merged = [...prev];
+        for (const item of moreItems) {
+          if (!seen.has(item.id)) {
+            seen.add(item.id);
+            merged.push(item);
+          }
+        }
+        return merged;
+      });
+      setPage(nextPage);
+      setHasMore(Boolean(json.hasMore));
+      setTotalServerCount(Number(json.totalCount ?? totalServerCount));
+    } finally {
+      setLoadingMore(false);
+    }
+  }
 
   async function refreshStudio() {
     try {
-      const res = await fetch("/api/listings/studio");
+      const url = buildStudioQueryUrl({
+        page: 1,
+        pageSize: Math.max(PAGE_SIZE, items.length),
+        filters,
+        sort,
+      });
+      const res = await fetch(url);
       const json = await res.json().catch(() => ({}));
       if (!res.ok) return;
-      setItems(Array.isArray(json.items) ? json.items : []);
-      setConnections(
-        Array.isArray(json.connections) ? json.connections : []
-      );
-      setExistingListings(
-        Array.isArray(json.existingListings) ? json.existingListings : []
-      );
-      setTemplates(Array.isArray(json.templates) ? json.templates : []);
+      const refreshedItems: StudioInventoryItem[] = Array.isArray(json.items)
+        ? json.items
+        : [];
+      setItems(refreshedItems);
+      setTotalServerCount(Number(json.totalCount ?? refreshedItems.length));
+      setHasMore(Boolean(json.hasMore));
+      if (Array.isArray(json.connections)) {
+        setConnections(deduplicateMarketplaceConnections(json.connections));
+      }
+      if (Array.isArray(json.existingListings)) {
+        setExistingListings(json.existingListings);
+      }
+      if (Array.isArray(json.templates)) {
+        setTemplates(json.templates);
+      }
+      // Update cached selected items with freshest quantities/prices
+      setSelectedItemsCache((prev) => {
+        const next = { ...prev };
+        for (const item of refreshedItems) {
+          if (next[item.id]) next[item.id] = item;
+        }
+        return next;
+      });
     } catch {
       // Keep current data if refresh fails; outcomes remain visible.
     }
+  }
+
+  // Persist marketplace selection changes
+  function updateSelectedConnections(nextIds: string[]) {
+    setFormError(null);
+    setSelectedConnectionIds(nextIds);
+    writeStoredJson(
+      typeof window !== "undefined" ? window.localStorage : null,
+      marketplaceStorageKey,
+      nextIds
+    );
+  }
+
+  function handleToggleConnection(id: string) {
+    const next = selectedConnectionIds.includes(id)
+      ? selectedConnectionIds.filter((x) => x !== id)
+      : [...selectedConnectionIds, id];
+    updateSelectedConnections(next);
+  }
+
+  function handleSelectAllConnections() {
+    const selectableIds = connections
+      .filter(isSelectableConnection)
+      .map((c) => c.id);
+    updateSelectedConnections(selectableIds);
+  }
+
+  function handleClearAllConnections() {
+    updateSelectedConnections([]);
   }
 
   const selectedConnections = useMemo(
@@ -273,215 +614,231 @@ export function CreateListingsWorkspace({
 
   const primaryProvider = selectedConnections[0]?.provider ?? "ebay";
 
-  const selectedItems = useMemo(
-    () => items.filter((item) => selectedItemIds.has(item.id)),
-    [items, selectedItemIds]
+  const getSuggestedPrice = useCallback(
+    (item: StudioInventoryItem, provider: string = primaryProvider): number =>
+      suggestCreateListingPrice({
+        item,
+        provider,
+        defaults: smartDefaults,
+      }),
+    [primaryProvider, smartDefaults]
   );
 
-  const visibleSelectedItems = showAllSelected
-    ? selectedItems
-    : selectedItems.slice(0, 4);
-  const selectedListExpandable = selectedItems.length > 4;
-
-  const games = useMemo(
-    () =>
-      Array.from(new Set(items.map((item) => item.game_slug))).sort((a, b) =>
-        a.localeCompare(b)
-      ),
-    [items]
-  );
-
-  const filteredItems = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return items.filter((item) => {
-      if (inStockOnly && getAvailableQuantity(item) <= 0) return false;
-      if (
-        unlistedOnly &&
-        (item.listing_status !== "unlisted" ||
-          isItemAlreadyListed(item.id, existingListings))
-      ) {
-        return false;
+  const getEffectivePrice = useCallback(
+    (item: StudioInventoryItem, conn?: StudioMarketplaceConnection): number => {
+      if (conn) {
+        const mpRaw = marketplacePrices[mpPriceKey(item.id, conn.id)];
+        if (mpRaw !== undefined) {
+          const parsed = Number(mpRaw);
+          return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+        }
       }
-      if (gameFilter !== "all" && item.game_slug !== gameFilter) return false;
-      if (q) {
-        const haystack = [
-          item.card_name,
-          item.set_name ?? "",
-          item.card_number ?? "",
-        ]
-          .join(" ")
-          .toLowerCase();
-        if (!haystack.includes(q)) return false;
-      }
-      return true;
-    });
-  }, [items, search, gameFilter, inStockOnly, unlistedOnly, existingListings]);
-
-  const eligibleFilteredItems = useMemo(
-    () => filteredItems.filter((item) => getAvailableQuantity(item) > 0),
-    [filteredItems]
-  );
-
-  const allEligibleSelected =
-    eligibleFilteredItems.length > 0 &&
-    eligibleFilteredItems.every((item) => selectedItemIds.has(item.id));
-
-  function getSuggestedPrice(
-    item: StudioInventoryItem,
-    provider: string = primaryProvider
-  ): number {
-    return suggestCreateListingPrice({
-      item,
-      provider,
-      defaults: smartDefaults,
-    });
-  }
-
-  function priceForItem(item: StudioInventoryItem): number {
-    const raw = prices[item.id];
-    if (raw !== undefined) {
-      const parsed = Number(raw);
-      return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
-    }
-    return getSuggestedPrice(item);
-  }
-
-  const buildResult = useMemo(() => {
-    const priceFor = (item: StudioInventoryItem) => {
       const raw = prices[item.id];
       if (raw !== undefined) {
         const parsed = Number(raw);
         return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
       }
-      return suggestCreateListingPrice({
-        item,
-        provider: primaryProvider,
-        defaults: smartDefaults,
-      });
-    };
+      return getSuggestedPrice(item, conn?.provider ?? primaryProvider);
+    },
+    [marketplacePrices, prices, getSuggestedPrice, primaryProvider]
+  );
 
-    return buildPublishPayloads({
-      items: selectedItems,
-      connections: selectedConnections,
+  const getItemQuantity = useCallback(
+    (item: StudioInventoryItem): number => {
+      const custom = quantities[item.id];
+      if (custom !== undefined && Number.isFinite(custom)) {
+        return custom;
+      }
+      return getAvailableQuantity(item);
+    },
+    [quantities]
+  );
+
+  // Merge loaded items + cached selected items for lookups
+  const allItemsById = useMemo(() => {
+    const map = new Map<string, StudioInventoryItem>();
+    for (const item of Object.values(selectedItemsCache)) {
+      map.set(item.id, item);
+    }
+    for (const item of items) {
+      map.set(item.id, item);
+    }
+    return map;
+  }, [items, selectedItemsCache]);
+
+  const selectedItems = useMemo(() => {
+    const list: StudioInventoryItem[] = [];
+    for (const id of selectedItemIds) {
+      const item = allItemsById.get(id);
+      if (item) list.push(item);
+    }
+    return list;
+  }, [selectedItemIds, allItemsById]);
+
+  const facets = useMemo(
+    () => extractCreateInventoryFacets(items, serverFacets),
+    [items, serverFacets]
+  );
+
+  // Apply client-side refinement (exact price range, marketplace-specific status, stable numeric sort)
+  const visibleItems = useMemo(() => {
+    const filtered = filterCreateInventoryItems({
+      items,
+      filters,
       existingListings,
-      getPrice: priceFor,
-      templates,
-      templateId,
+      selectedConnectionIds,
+      getEffectivePrice: (item) => getEffectivePrice(item),
     });
+    return sortCreateInventoryItems(filtered, sort, (item) =>
+      getEffectivePrice(item)
+    );
   }, [
-    selectedItems,
-    selectedConnections,
+    items,
+    filters,
     existingListings,
-    prices,
-    primaryProvider,
-    smartDefaults,
-    templates,
-    templateId,
+    selectedConnectionIds,
+    sort,
+    getEffectivePrice,
   ]);
 
-  const totalsByCurrency = useMemo<CurrencyTotals[]>(() => {
-    const map = new Map<string, CurrencyTotals>();
-    const connectionById = new Map(
-      connections.map((conn) => [conn.id, conn] as const)
-    );
-    const itemById = new Map(items.map((item) => [item.id, item] as const));
+  const eligibleVisibleItems = useMemo(
+    () => visibleItems.filter((item) => getAvailableQuantity(item) > 0),
+    [visibleItems]
+  );
 
-    for (const payload of buildResult.payloads) {
-      const item = itemById.get(payload.inventoryItemId);
-      const conn = connectionById.get(payload.connectionId);
-      if (!item || !conn) continue;
-      const currency = (item.currency || baseCurrency || "USD").toUpperCase();
-      const entry =
-        map.get(currency) ??
-        {
-          currency,
-          value: 0,
-          fees: 0,
-          profit: 0,
-          costedCount: 0,
-          totalCount: 0,
-        };
-      const breakdown = calculateMarketplaceProfit(
-        payload.listingPrice,
-        conn.provider,
-        item.acquisition_cost
-      );
-      const qty = payload.quantity;
-      entry.value += payload.listingPrice * qty;
-      entry.fees += breakdown.estimatedFees * qty;
-      entry.totalCount += 1;
-      if (breakdown.netProfit !== null) {
-        entry.profit += breakdown.netProfit * qty;
-        entry.costedCount += 1;
-      }
-      map.set(currency, entry);
-    }
+  const allVisibleEligibleSelected =
+    eligibleVisibleItems.length > 0 &&
+    eligibleVisibleItems.every((item) => selectedItemIds.has(item.id));
 
-    return Array.from(map.values()).sort((a, b) =>
-      a.currency.localeCompare(b.currency)
-    );
-  }, [buildResult.payloads, connections, items, baseCurrency]);
+  const buildResult = useMemo(
+    () =>
+      buildPublishPayloads({
+        items: selectedItems,
+        connections: selectedConnections,
+        existingListings,
+        getPrice: getEffectivePrice,
+        getQuantity: getItemQuantity,
+        templates,
+        templateId,
+        mode: "publish",
+      }),
+    [
+      selectedItems,
+      selectedConnections,
+      existingListings,
+      getEffectivePrice,
+      getItemQuantity,
+      templates,
+      templateId,
+    ]
+  );
 
-  const displayTotals: CurrencyTotals[] =
+  const totalsByCurrency = useMemo(
+    () =>
+      calculateCreateListingTotals({
+        payloads: buildResult.payloads,
+        connections,
+        itemsById: allItemsById,
+        baseCurrency,
+      }),
+    [buildResult.payloads, connections, allItemsById, baseCurrency]
+  );
+
+  const displayTotals: CreateCurrencyTotals[] =
     totalsByCurrency.length > 0
       ? totalsByCurrency
       : [
           {
             currency: (baseCurrency || "USD").toUpperCase(),
-            value: 0,
+            revenue: 0,
             fees: 0,
+            netProceeds: 0,
             profit: 0,
             costedCount: 0,
+            missingCostCount: 0,
             totalCount: 0,
           },
         ];
 
-  function toggleItem(id: string) {
+  function handleToggleItem(item: StudioInventoryItem) {
     setFormError(null);
     setSelectedItemIds((prev) => {
       const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
+      if (next.has(item.id)) {
+        next.delete(item.id);
+      } else {
+        next.add(item.id);
+      }
       return next;
     });
-  }
-
-  function selectAllEligible() {
-    setFormError(null);
-    setSelectedItemIds((prev) => {
-      const next = new Set(prev);
-      for (const item of eligibleFilteredItems) next.add(item.id);
-      return next;
-    });
-  }
-
-  function clearSelection() {
-    setFormError(null);
-    setShowAllSelected(false);
-    setSelectedItemIds(new Set());
-  }
-
-  function toggleConnection(id: string) {
-    setFormError(null);
-    setSelectedConnectionIds((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    setSelectedItemsCache((prev) =>
+      prev[item.id] ? prev : { ...prev, [item.id]: item }
     );
   }
 
-  function removeSelectedItem(id: string) {
+  function handleSelectAllVisible() {
+    setFormError(null);
     setSelectedItemIds((prev) => {
       const next = new Set(prev);
-      next.delete(id);
+      for (const item of eligibleVisibleItems) next.add(item.id);
+      return next;
+    });
+    setSelectedItemsCache((prev) => {
+      const next = { ...prev };
+      for (const item of eligibleVisibleItems) next[item.id] = item;
       return next;
     });
   }
 
-  function handlePriceChange(id: string, value: string) {
+  function handleDeselectAllVisible() {
     setFormError(null);
-    setPrices((prev) => ({ ...prev, [id]: value }));
+    setSelectedItemIds((prev) => {
+      const next = new Set(prev);
+      for (const item of eligibleVisibleItems) next.delete(item.id);
+      return next;
+    });
   }
 
-  function resetPriceToSuggested(item: StudioInventoryItem) {
+  function handleClearSelection() {
+    setFormError(null);
+    setSelectedItemIds(new Set());
+  }
+
+  function handleRemoveItem(itemId: string) {
+    setFormError(null);
+    setSelectedItemIds((prev) => {
+      const next = new Set(prev);
+      next.delete(itemId);
+      return next;
+    });
+  }
+
+  function handlePriceChange(itemId: string, value: string) {
+    setFormError(null);
+    setPrices((prev) => ({ ...prev, [itemId]: value }));
+  }
+
+  function handleMarketplacePriceChange(
+    itemId: string,
+    connectionId: string,
+    value: string
+  ) {
+    setFormError(null);
+    setMarketplacePrices((prev) => ({
+      ...prev,
+      [mpPriceKey(itemId, connectionId)]: value,
+    }));
+  }
+
+  function handleResetMarketplacePrice(itemId: string, connectionId: string) {
+    setMarketplacePrices((prev) => {
+      const next = { ...prev };
+      delete next[mpPriceKey(itemId, connectionId)];
+      return next;
+    });
+  }
+
+  function handleResetPriceToSuggested(item: StudioInventoryItem) {
     const suggested = getSuggestedPrice(item);
     setPrices((prev) => {
       const next = { ...prev };
@@ -491,12 +848,16 @@ export function CreateListingsWorkspace({
     if (suggested <= 0) setFormError("No suggested price available.");
   }
 
-  function applySmartPricing() {
+  function handleQuantityChange(itemId: string, nextQty: number) {
+    setFormError(null);
+    setQuantities((prev) => ({ ...prev, [itemId]: nextQty }));
+  }
+
+  function applyBulkPricingRule(rule: StudioPricingRule, label?: string) {
     if (selectedItems.length === 0) {
-      setFormError("Select at least one card before applying smart pricing.");
+      setFormError("Select at least one card before applying bulk pricing.");
       return;
     }
-    const rule = toStudioPricingRule(smartDefaults);
     const next = { ...prices };
     let applied = 0;
     let skipped = 0;
@@ -525,12 +886,24 @@ export function CreateListingsWorkspace({
     setFormError(null);
     notify({
       variant: skipped > 0 ? "info" : "success",
-      title: `Smart pricing applied to ${applied} card${applied === 1 ? "" : "s"}`,
+      title: `Bulk pricing applied to ${applied} card${applied === 1 ? "" : "s"}`,
       description:
         skipped > 0
           ? `${skipped} skipped — review those prices manually.`
-          : STUDIO_PRICING_STRATEGY_LABELS[smartDefaults.strategy],
+          : label || STUDIO_PRICING_STRATEGY_LABELS[rule.strategy],
     });
+  }
+
+  function handleApplySavedSmartDefaults() {
+    applyBulkPricingRule(
+      toStudioPricingRule(smartDefaults),
+      STUDIO_PRICING_STRATEGY_LABELS[smartDefaults.strategy]
+    );
+  }
+
+  function handleClearAllFilters() {
+    setSearchInput("");
+    setFilters(DEFAULT_CREATE_LISTINGS_FILTERS);
   }
 
   async function runPublish(
@@ -543,7 +916,6 @@ export function CreateListingsWorkspace({
     setFormError(null);
     const accumulated: StudioPublishItemOutcome[] = [];
     const connectionById = new Map(connections.map((c) => [c.id, c] as const));
-    const itemById = new Map(items.map((i) => [i.id, i] as const));
 
     try {
       for (let offset = 0; offset < payloads.length; offset += CHUNK_SIZE) {
@@ -561,7 +933,7 @@ export function CreateListingsWorkspace({
             const message =
               json.error || "Marketplace publishing request failed.";
             for (const entry of chunk) {
-              const item = itemById.get(entry.inventoryItemId);
+              const item = allItemsById.get(entry.inventoryItemId);
               const conn = connectionById.get(entry.connectionId);
               accumulated.push({
                 inventoryItemId: entry.inventoryItemId,
@@ -577,7 +949,7 @@ export function CreateListingsWorkspace({
           }
         } catch {
           for (const entry of chunk) {
-            const item = itemById.get(entry.inventoryItemId);
+            const item = allItemsById.get(entry.inventoryItemId);
             const conn = connectionById.get(entry.connectionId);
             accumulated.push({
               inventoryItemId: entry.inventoryItemId,
@@ -633,70 +1005,111 @@ export function CreateListingsWorkspace({
     setReviewAttempted(true);
     setFormError(null);
 
-    if (selectedItems.length === 0) {
-      setFormError("Select at least one card.");
-      return;
-    }
     if (selectedConnections.length === 0) {
-      setFormError("Choose at least one marketplace.");
+      setFormError("Choose at least one marketplace in Step 1.");
       return;
     }
-    if (buildResult.blockers.length > 0) {
+    if (selectedItems.length === 0) {
+      setFormError("Select at least one inventory item in Step 2.");
+      return;
+    }
+
+    const modeResult =
+      mode === "publish"
+        ? buildResult
+        : buildPublishPayloads({
+            items: selectedItems,
+            connections: selectedConnections,
+            existingListings,
+            getPrice: getEffectivePrice,
+            getQuantity: getItemQuantity,
+            templates,
+            templateId,
+            mode: "draft",
+          });
+
+    if (modeResult.blockers.length > 0) {
       setFormError(
-        `Fix ${buildResult.blockers.length} issue${
-          buildResult.blockers.length === 1 ? "" : "s"
+        `Fix ${modeResult.blockers.length} issue${
+          modeResult.blockers.length === 1 ? "" : "s"
         } before ${mode === "draft" ? "saving drafts" : "publishing"}.`
       );
       return;
     }
-    if (buildResult.payloads.length === 0) {
+    if (modeResult.payloads.length === 0) {
       setFormError("No listings are ready to publish.");
       return;
     }
-    await runPublish(buildResult.payloads, mode, false);
+
+    await runPublish(modeResult.payloads, mode, false);
   }
 
-  async function retryFailed() {
+  async function handleRetryFailed() {
     const retryPayloads = buildRetryPayloads(lastPayloads, outcomes);
     if (retryPayloads.length === 0) return;
     await runPublish(retryPayloads, lastMode, true);
   }
 
-  function listedOnText(item: StudioInventoryItem): string | null {
-    if (!isItemAlreadyListed(item.id, existingListings)) return null;
-    const activeIds = getActiveListingConnectionIds(item.id, existingListings);
-    const names = connections
-      .filter((conn) => activeIds.has(conn.id))
-      .map((conn) => getProviderDisplayName(conn.provider));
-    return names.length > 0 ? names.join(", ") : "a marketplace";
-  }
+  const hasActiveFilters =
+    countActiveCreateFilters(filters) > 0 || searchInput.trim().length > 0;
 
-  const pricingSummary = STUDIO_PRICING_STRATEGY_LABELS[smartDefaults.strategy];
+  // Accurate filtered count: if client-side-only filters (price range, listing state, marketplace status)
+  // are active, show visibleItems.length; otherwise show server count when paginated.
+  const hasClientOnlyFilter =
+    filters.minPrice.trim() !== "" ||
+    filters.maxPrice.trim() !== "" ||
+    filters.listingState !== "all" ||
+    filters.marketplaceFilter !== "all";
+  const displayFilteredCount = hasClientOnlyFilter
+    ? visibleItems.length
+    : hasMore
+      ? totalServerCount
+      : visibleItems.length;
+  const displayTotalCount = Math.max(
+    totalInventoryCount,
+    totalServerCount,
+    visibleItems.length
+  );
 
-  if (loading) {
+  if (initialLoading) {
     return (
-      <div className="space-y-5">
+      <div className="space-y-4">
         <PageHeader
           title="Create Listings"
-          description="Loading your inventory and marketplaces..."
+          description="Loading your connected marketplaces and inventory..."
           breadcrumbs={[
             { label: "Listings", href: "/listings" },
             { label: "Create Listings" },
           ]}
         />
-        <div className="flex items-center justify-center gap-2 rounded-xl border bg-card py-16 text-sm text-muted-foreground">
-          <Loader2 className="h-4 w-4 animate-spin" />
-          Loading create listing workspace...
+        {/* Step 1 skeleton */}
+        <div className="rounded-xl border bg-card p-4 shadow-sm">
+          <div className="h-5 w-48 animate-pulse rounded bg-muted" />
+          <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+            {Array.from({ length: 4 }).map((_, i) => (
+              <div key={i} className="h-16 animate-pulse rounded-lg bg-muted" />
+            ))}
+          </div>
+        </div>
+        {/* Step 2 & 3 skeleton */}
+        <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_390px]">
+          <div className="rounded-xl border bg-card shadow-sm">
+            <div className="border-b p-4">
+              <div className="h-9 w-full animate-pulse rounded-lg bg-muted" />
+            </div>
+            <InventoryBrowserSkeleton viewMode="grid" />
+          </div>
+          <div className="h-80 animate-pulse rounded-xl border bg-card shadow-sm" />
         </div>
       </div>
     );
   }
 
   return (
-    <div className="space-y-5 pb-24 xl:pb-2">
+    <div className="space-y-4 pb-24 xl:pb-4">
       <PageHeader
         title="Create Listings"
-        description={`Select cards from ${businessName}, choose where to list them, review prices, and publish — all on one screen.`}
+        description={`Choose marketplaces, discover inventory from ${businessName}, review pricing, and publish cleanly.`}
         breadcrumbs={[
           { label: "Listings", href: "/listings" },
           { label: "Create Listings" },
@@ -705,7 +1118,7 @@ export function CreateListingsWorkspace({
           <Button
             variant="outline"
             size="sm"
-            className="h-9"
+            className="h-8 text-xs"
             render={<Link href="/listings" />}
             nativeButton={false}
           >
@@ -722,890 +1135,236 @@ export function CreateListingsWorkspace({
         </Alert>
       )}
 
-      <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_380px]">
-        <div className="min-w-0 space-y-5">
-          {/* STEP 1 — SELECT CARDS */}
-          <section
-            aria-labelledby="select-cards-heading"
-            className="rounded-xl border bg-card shadow-sm"
-          >
-            <div className="flex flex-col gap-3 border-b p-4 sm:p-5">
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-primary text-xs font-semibold text-primary-foreground">
-                      1
-                    </span>
-                    <h3
-                      id="select-cards-heading"
-                      className="text-base font-semibold tracking-tight"
-                    >
-                      Select Cards
-                    </h3>
-                  </div>
-                  <p className="mt-1 pl-8 text-xs text-muted-foreground">
-                    Tap a card to add it to your listings. Prices come from your
-                    saved pricing defaults and can be edited in the panel.
-                  </p>
-                </div>
-                <div className="flex flex-wrap items-center gap-2 pl-8 sm:pl-0">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="h-8"
-                    onClick={selectAllEligible}
-                    disabled={eligibleFilteredItems.length === 0}
-                  >
-                    {allEligibleSelected ? "All eligible selected" : "Select all eligible"}
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className="h-8"
-                    onClick={clearSelection}
-                    disabled={selectedItemIds.size === 0}
-                  >
-                    Clear selection
-                  </Button>
-                </div>
-              </div>
+      {/* STEP 1 — CHOOSE MARKETPLACES (Top, full-width compact horizontal layout) */}
+      <MarketplaceSelector
+        connections={connections}
+        selectedConnectionIds={selectedConnectionIds}
+        onToggleConnection={handleToggleConnection}
+        onSelectAll={handleSelectAllConnections}
+        onClearAll={handleClearAllConnections}
+      />
 
-              <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
-                <div className="relative min-w-0 flex-1">
-                  <Search
-                    className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
-                    aria-hidden="true"
-                  />
-                  <Input
-                    value={search}
-                    onChange={(e) => setSearch(e.target.value)}
-                    placeholder="Search cards by name, set, or number..."
-                    aria-label="Search cards"
-                    className="h-9 pl-9"
-                  />
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <select
-                    value={gameFilter}
-                    onChange={(e) => setGameFilter(e.target.value)}
-                    aria-label="Filter by game"
-                    className="h-9 rounded-lg border border-input bg-background px-2.5 text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30"
-                  >
-                    <option value="all">All games</option>
-                    {games.map((game) => (
-                      <option key={game} value={game}>
-                        {gameLabel(game)}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    onClick={() => setInStockOnly((v) => !v)}
-                    aria-pressed={inStockOnly}
-                    className={cn(
-                      "inline-flex h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors",
-                      inStockOnly
-                        ? "border-primary/40 bg-primary/10 text-primary"
-                        : "border-input text-muted-foreground hover:bg-muted"
-                    )}
-                  >
-                    {inStockOnly && <Check className="h-3.5 w-3.5" />}
-                    In stock
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setUnlistedOnly((v) => !v)}
-                    aria-pressed={unlistedOnly}
-                    className={cn(
-                      "inline-flex h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors",
-                      unlistedOnly
-                        ? "border-primary/40 bg-primary/10 text-primary"
-                        : "border-input text-muted-foreground hover:bg-muted"
-                    )}
-                  >
-                    {unlistedOnly && <Check className="h-3.5 w-3.5" />}
-                    Unlisted only
-                  </button>
-                </div>
-              </div>
-              <p className="text-[11px] text-muted-foreground">
-                Showing {filteredItems.length} of {items.length} card
-                {items.length === 1 ? "" : "s"}
-                {selectedItemIds.size > 0
-                  ? ` · ${selectedItemIds.size} selected`
-                  : ""}
-              </p>
-            </div>
-
-            {filteredItems.length === 0 ? (
-              <div className="flex flex-col items-center justify-center gap-2 px-4 py-12 text-center">
-                <Layers className="h-6 w-6 text-muted-foreground/60" />
-                <p className="text-sm font-medium">No cards match these filters</p>
-                <p className="max-w-sm text-xs text-muted-foreground">
-                  Try a different search, clear a filter, or add inventory
-                  first.
-                </p>
-              </div>
-            ) : (
-              <div className="grid gap-2.5 p-3 sm:grid-cols-2 sm:p-4">
-                {filteredItems.map((item) => {
-                  const selected = selectedItemIds.has(item.id);
-                  const available = getAvailableQuantity(item);
-                  const cardPrice = priceForItem(item);
-                  const listedOn = listedOnText(item);
-                  const imageUrls = resolveCreateItemImageUrls(item);
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      aria-pressed={selected}
-                      onClick={() => toggleItem(item.id)}
-                      disabled={available <= 0}
-                      className={cn(
-                        "group flex w-full items-start gap-3 rounded-xl border p-3 text-left transition-all outline-none focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-55",
-                        selected
-                          ? "border-primary bg-primary/5 shadow-sm ring-1 ring-primary/30"
-                          : "border-border bg-background hover:border-primary/40 hover:bg-muted/40"
-                      )}
-                    >
-                      <div className="relative shrink-0">
-                        <ListingCardImage
-                          urls={imageUrls}
-                          alt={item.card_name}
-                          className="h-[104px] w-[74px]"
-                        />
-                        <span
-                          aria-hidden="true"
-                          className={cn(
-                            "absolute -right-1.5 -top-1.5 flex h-5 w-5 items-center justify-center rounded-full border-2 border-card transition-colors",
-                            selected
-                              ? "border-primary bg-primary text-primary-foreground"
-                              : "border-muted-foreground/40 bg-background text-transparent group-hover:border-primary/60"
-                          )}
-                        >
-                          <Check className="h-3 w-3" />
-                        </span>
-                      </div>
-
-                      <div className="min-w-0 flex-1 space-y-1.5">
-                        <div className="flex items-start justify-between gap-2">
-                          <p className="line-clamp-2 text-sm font-semibold leading-snug">
-                            {item.card_name}
-                          </p>
-                        </div>
-                        <p className="truncate text-xs text-muted-foreground">
-                          {item.set_name || "Unknown set"}
-                          {item.card_number ? ` · #${item.card_number}` : ""}
-                        </p>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <Badge variant="secondary" className="h-5 px-1.5 text-[10px] font-medium">
-                            {formatConditionLabel(item.condition)}
-                          </Badge>
-                          <Badge variant="outline" className="h-5 px-1.5 text-[10px] font-medium">
-                            Qty {available}
-                          </Badge>
-                          {listedOn && (
-                            <Badge
-                              variant="outline"
-                              className="h-5 border-amber-500/40 bg-amber-500/10 px-1.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
-                            >
-                              Listed on {listedOn}
-                            </Badge>
-                          )}
-                          {available <= 0 && (
-                            <Badge variant="outline" className="h-5 px-1.5 text-[10px]">
-                              Out of stock
-                            </Badge>
-                          )}
-                        </div>
-                        <div className="flex items-baseline gap-1 pt-0.5">
-                          <span className="text-[11px] text-muted-foreground">
-                            {prices[item.id] !== undefined
-                              ? "Your price"
-                              : "Suggested price"}
-                          </span>
-                          <span className="text-sm font-semibold tabular-nums">
-                            {cardPrice > 0
-                              ? formatCurrencyAmount(
-                                  cardPrice,
-                                  item.currency || baseCurrency
-                                )
-                              : "Set price"}
-                          </span>
-                        </div>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </section>
-
-          {/* STEP 2 — CHOOSE MARKETPLACES */}
-          <section
-            aria-labelledby="marketplaces-heading"
-            className="rounded-xl border bg-card shadow-sm"
-          >
-            <div className="border-b p-4 sm:p-5">
-              <div className="flex items-center gap-2">
-                <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-primary text-xs font-semibold text-primary-foreground">
-                  2
-                </span>
-                <h3
-                  id="marketplaces-heading"
-                  className="text-base font-semibold tracking-tight"
-                >
-                  Choose Marketplaces
-                </h3>
-              </div>
-              <p className="mt-1 pl-8 text-xs text-muted-foreground">
-                Select one or more connected marketplaces. Every selected card
-                is listed on each selected marketplace.
-              </p>
-            </div>
-
-            {connections.length === 0 ? (
-              <div className="flex flex-col items-center justify-center gap-2 px-4 py-10 text-center">
-                <Store className="h-6 w-6 text-muted-foreground/60" />
-                <p className="text-sm font-medium">No marketplaces yet</p>
-                <p className="max-w-sm text-xs text-muted-foreground">
-                  Connect a marketplace account to start publishing listings.
-                </p>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="mt-1"
-                  render={<Link href="/marketplaces" />}
-                  nativeButton={false}
-                >
-                  Connect Account
-                </Button>
-              </div>
-            ) : (
-              <div className="grid gap-2.5 p-3 sm:grid-cols-2 sm:p-4">
-                {connections.map((conn) => {
-                  const selectable = isSelectableConnection(conn);
-                  const selected = selectedConnectionIds.includes(conn.id);
-                  const account =
-                    conn.account_identifier || conn.shop_domain || null;
-                  const providerName = createProviderLabel(conn.provider);
-
-                  if (!selectable) {
-                    return (
-                      <div
-                        key={conn.id}
-                        className="flex items-center gap-3 rounded-xl border border-dashed bg-muted/20 p-3"
-                      >
-                        <MarketplaceIcon
-                          provider={asProvider(conn.provider)}
-                          size="md"
-                        />
-                        <div className="min-w-0 flex-1">
-                          <p className="truncate text-sm font-medium">
-                            {providerName}
-                          </p>
-                          <p className="text-xs text-muted-foreground">
-                            {connectionStatusLabel(conn.status)}
-                          </p>
-                        </div>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          className="h-8 shrink-0"
-                          render={<Link href="/marketplaces" />}
-                          nativeButton={false}
-                        >
-                          Connect Account
-                        </Button>
-                      </div>
-                    );
-                  }
-
-                  return (
-                    <button
-                      key={conn.id}
-                      type="button"
-                      aria-pressed={selected}
-                      onClick={() => toggleConnection(conn.id)}
-                      className={cn(
-                        "flex w-full items-center gap-3 rounded-xl border p-3 text-left transition-all outline-none focus-visible:ring-3 focus-visible:ring-ring/50",
-                        selected
-                          ? "border-primary bg-primary/5 shadow-sm ring-1 ring-primary/30"
-                          : "border-border bg-background hover:border-primary/40 hover:bg-muted/40"
-                      )}
-                    >
-                      <MarketplaceIcon
-                        provider={asProvider(conn.provider)}
-                        size="md"
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
-                          <p className="truncate text-sm font-semibold">
-                            {providerName}
-                          </p>
-                          {conn.region && (
-                            <span className="text-[10px] font-medium text-muted-foreground">
-                              {conn.region}
-                            </span>
-                          )}
-                        </div>
-                        <p className="truncate text-xs text-muted-foreground">
-                          {conn.status === "csv_only"
-                            ? "Export as CSV / save draft"
-                            : account || connectionStatusLabel(conn.status)}
-                        </p>
-                        <div className="mt-1">
-                          <Badge
-                            variant="outline"
-                            className={cn(
-                              "h-5 px-1.5 text-[10px]",
-                              conn.status === "connected" &&
-                                "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                            )}
-                          >
-                            {connectionStatusLabel(conn.status)}
-                          </Badge>
-                        </div>
-                      </div>
-                      <span
-                        aria-hidden="true"
-                        className={cn(
-                          "flex h-5 w-5 shrink-0 items-center justify-center rounded-md border-2 transition-colors",
-                          selected
-                            ? "border-primary bg-primary text-primary-foreground"
-                            : "border-muted-foreground/40 bg-background text-transparent"
-                        )}
-                      >
-                        <Check className="h-3 w-3" />
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </section>
-        </div>
-
-        {/* STEP 3 & 4 — SUMMARY, REVIEW, PUBLISH */}
-        <aside
-          className={cn(
-            "min-w-0",
-            showAllSelected && selectedListExpandable
-              ? "xl:self-start"
-              : "xl:sticky xl:top-20 xl:self-start"
-          )}
+      {/* STEP 2 (Inventory) + STEP 3 (Review & Publish) */}
+      <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_396px]">
+        {/* STEP 2 — SELECT INVENTORY */}
+        <section
+          aria-labelledby="step-inventory-heading"
+          className="min-w-0 rounded-xl border bg-card shadow-sm"
         >
-          <section
-            aria-labelledby="selected-listings-heading"
-            className="rounded-xl border bg-card shadow-sm"
-          >
-            <div className="border-b p-4">
-              <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-primary text-xs font-semibold text-primary-foreground">
+                2
+              </span>
+              <div className="min-w-0">
                 <h3
-                  id="selected-listings-heading"
-                  className="text-base font-semibold tracking-tight"
+                  id="step-inventory-heading"
+                  className="text-sm font-semibold tracking-tight sm:text-base"
                 >
-                  Selected Listings
+                  Select Inventory
                 </h3>
-                <Badge variant="secondary" className="tabular-nums">
-                  {selectedItems.length} card
-                  {selectedItems.length === 1 ? "" : "s"}
-                </Badge>
-              </div>
-              <div className="mt-2 grid grid-cols-3 gap-2 text-center">
-                <div className="rounded-lg bg-muted/50 px-2 py-1.5">
-                  <p className="text-[10px] uppercase tracking-wide text-muted-foreground">
-                    Cards
-                  </p>
-                  <p className="text-sm font-semibold tabular-nums">
-                    {selectedItems.length}
-                  </p>
-                </div>
-                <div className="rounded-lg bg-muted/50 px-2 py-1.5">
-                  <p className="text-[10px] uppercase tracking-wide text-muted-foreground">
-                    Marketplaces
-                  </p>
-                  <p className="text-sm font-semibold tabular-nums">
-                    {selectedConnections.length}
-                  </p>
-                </div>
-                <div className="rounded-lg bg-muted/50 px-2 py-1.5">
-                  <p className="text-[10px] uppercase tracking-wide text-muted-foreground">
-                    Listings
-                  </p>
-                  <p className="text-sm font-semibold tabular-nums">
-                    {buildResult.payloads.length}
-                  </p>
-                </div>
-              </div>
-            </div>
-
-            {/* Totals */}
-            <div className="space-y-2 border-b p-4">
-              {displayTotals.map((entry) => (
-                <div key={entry.currency} className="space-y-1">
-                  {displayTotals.length > 1 && (
-                    <p className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
-                      {entry.currency}
-                    </p>
-                  )}
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                      <CircleDollarSign className="h-3.5 w-3.5" />
-                      Estimated listing value
-                    </span>
-                    <span className="font-semibold tabular-nums">
-                      {formatCurrencyAmount(entry.value, entry.currency)}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className="text-muted-foreground">Estimated fees</span>
-                    <span className="tabular-nums text-muted-foreground">
-                      −{formatCurrencyAmount(entry.fees, entry.currency)}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className="text-muted-foreground">
-                      Estimated profit
-                    </span>
-                    <span
-                      className={cn(
-                        "font-semibold tabular-nums",
-                        entry.costedCount > 0 && entry.profit >= 0
-                          ? "text-emerald-600 dark:text-emerald-400"
-                          : entry.costedCount > 0
-                            ? "text-destructive"
-                            : "text-muted-foreground"
-                      )}
-                    >
-                      {entry.costedCount > 0
-                        ? formatCurrencyAmount(entry.profit, entry.currency)
-                        : "—"}
-                    </span>
-                  </div>
-                </div>
-              ))}
-              {displayTotals.some(
-                (entry) => entry.costedCount < entry.totalCount && entry.totalCount > 0
-              ) && (
-                <p className="pt-0.5 text-[10px] text-muted-foreground">
-                  Profit includes only cards with an acquisition cost.
+                <p className="text-[11px] text-muted-foreground">
+                  Search, filter, sort, and select cards to list.
+                  {selectedItemIds.size > 0
+                    ? ` ${selectedItemIds.size} selected.`
+                    : ""}
                 </p>
-              )}
+              </div>
             </div>
 
-            {/* Issues needing attention */}
-            {(buildResult.blockers.length > 0 ||
-              buildResult.notices.length > 0 ||
-              formError) && (
-              <div className="space-y-2 border-b p-4">
-                {formError && (
-                  <div
-                    role="alert"
-                    className="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive"
-                  >
-                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                    <span>{formError}</span>
-                  </div>
-                )}
-                {buildResult.blockers.length > 0 && (
-                  <div
-                    className={cn(
-                      "rounded-lg border p-2.5",
-                      reviewAttempted
-                        ? "border-destructive/40 bg-destructive/5"
-                        : "border-amber-500/40 bg-amber-500/5"
-                    )}
-                  >
-                    <p className="flex items-center gap-1.5 text-xs font-semibold">
-                      <AlertCircle className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
-                      Needs attention
-                    </p>
-                    <ul className="mt-1.5 space-y-1.5">
-                      {buildResult.blockers.map((issue, idx) => (
-                        <li
-                          key={`${issue.itemId ?? "global"}-${idx}`}
-                          className="text-[11px] leading-snug text-muted-foreground"
-                        >
-                          {issue.itemName && (
-                            <span className="font-medium text-foreground">
-                              {issue.itemName}:{" "}
-                            </span>
-                          )}
-                          {issue.message}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-                {buildResult.notices.length > 0 && (
-                  <div className="rounded-lg border border-border bg-muted/30 p-2.5">
-                    <p className="flex items-center gap-1.5 text-xs font-semibold">
-                      <Info className="h-3.5 w-3.5 text-muted-foreground" />
-                      Already listed — will be skipped
-                    </p>
-                    <ul className="mt-1.5 space-y-1.5">
-                      {buildResult.notices.map((issue, idx) => (
-                        <li
-                          key={`${issue.itemId ?? "note"}-${idx}`}
-                          className="text-[11px] leading-snug text-muted-foreground"
-                        >
-                          {issue.itemName && (
-                            <span className="font-medium text-foreground">
-                              {issue.itemName}:{" "}
-                            </span>
-                          )}
-                          {issue.message}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Primary action */}
-            <div className="space-y-2 border-b p-4">
+            <div className="flex flex-wrap items-center gap-1.5">
               <Button
                 type="button"
-                className="h-10 w-full text-sm font-semibold"
-                onClick={() => void handlePrimaryAction("publish")}
-                disabled={submitting !== null}
+                variant="outline"
+                size="sm"
+                className="h-7.5 px-2.5 text-xs"
+                onClick={
+                  allVisibleEligibleSelected
+                    ? handleDeselectAllVisible
+                    : handleSelectAllVisible
+                }
+                disabled={eligibleVisibleItems.length === 0}
               >
-                {submitting === "publish" ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <ChevronRight className="h-4 w-4" />
-                )}
-                Review &amp; Publish
-                {buildResult.payloads.length > 0 &&
-                  submitting === null && (
-                    <span className="ml-1 rounded bg-primary-foreground/20 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums">
-                      {buildResult.payloads.length}
-                    </span>
-                  )}
+                {allVisibleEligibleSelected
+                  ? "Deselect visible"
+                  : `Select visible (${eligibleVisibleItems.length})`}
               </Button>
-              <div className="flex items-center justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={() => void handlePrimaryAction("draft")}
-                  disabled={submitting !== null}
-                  className="text-[11px] text-muted-foreground hover:text-foreground hover:underline disabled:opacity-50"
-                >
-                  {submitting === "draft" ? "Saving drafts..." : "Save as drafts"}
-                </button>
-                <span className="text-[10px] text-muted-foreground">
-                  Prices and fees are estimates.
-                </span>
-              </div>
-            </div>
-
-            {/* Selected cards + inline price editing */}
-            <div className="border-b p-4">
-              {selectedItems.length === 0 ? (
-                <p className="rounded-lg border border-dashed px-3 py-5 text-center text-xs text-muted-foreground">
-                  No cards selected yet. Pick cards on the left to get started.
-                </p>
-              ) : (
-                <div className="space-y-2.5">
-                  {visibleSelectedItems.map((item) => {
-                    const price = priceForItem(item);
-                    const suggested = getSuggestedPrice(item);
-                    const currency = item.currency || baseCurrency;
-                    const hasCustomPrice =
-                      prices[item.id] !== undefined &&
-                      Math.abs(price - suggested) > 0.001;
-                    const priceInvalid = price <= 0;
-                    return (
-                      <div
-                        key={item.id}
-                        className="flex items-center gap-2.5 rounded-lg border bg-background p-2"
-                      >
-                        <ListingCardImage
-                          urls={resolveCreateItemImageUrls(item)}
-                          alt={item.card_name}
-                          className="h-14 w-10 shrink-0"
-                        />
-                        <div className="min-w-0 flex-1">
-                          <p className="truncate text-xs font-semibold leading-tight">
-                            {item.card_name}
-                          </p>
-                          <p className="truncate text-[10px] text-muted-foreground">
-                            {item.set_name || "Unknown set"}
-                            {item.card_number ? ` · #${item.card_number}` : ""}
-                          </p>
-                          <div className="mt-1 flex items-center gap-1">
-                            <span className="text-[10px] text-muted-foreground">
-                              {currency}
-                            </span>
-                            <Input
-                              type="number"
-                              inputMode="decimal"
-                              min={0}
-                              step={0.01}
-                              value={
-                                prices[item.id] !== undefined
-                                  ? prices[item.id]
-                                  : suggested > 0
-                                    ? suggested.toFixed(2)
-                                    : ""
-                              }
-                              onChange={(e) =>
-                                handlePriceChange(item.id, e.target.value)
-                              }
-                              aria-label={`Listing price for ${item.card_name}`}
-                              aria-invalid={priceInvalid}
-                              placeholder="0.00"
-                              className="h-7 w-20 px-1.5 text-right text-xs tabular-nums"
-                            />
-                          </div>
-                          {hasCustomPrice && suggested > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => resetPriceToSuggested(item)}
-                              className="mt-0.5 text-[10px] text-primary hover:underline"
-                            >
-                              Use suggested{" "}
-                              {formatCurrencyAmount(suggested, currency)}
-                            </button>
-                          )}
-                          {priceInvalid && (
-                            <p className="mt-0.5 text-[10px] font-medium text-destructive">
-                              Enter a price above 0.
-                            </p>
-                          )}
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => removeSelectedItem(item.id)}
-                          aria-label={`Remove ${item.card_name}`}
-                          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                        >
-                          <X className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    );
-                  })}
-                  {selectedListExpandable && (
-                    <button
-                      type="button"
-                      onClick={() => setShowAllSelected((v) => !v)}
-                      className="w-full rounded-lg border border-dashed px-2.5 py-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                    >
-                      {showAllSelected
-                        ? "Show fewer selected cards"
-                        : `Show all ${selectedItems.length} selected cards`}
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-
-            {/* Advanced pricing (optional, out of the primary flow) */}
-            <div className="border-b px-4 py-3">
-              <button
+              <Button
                 type="button"
-                onClick={() => setShowAdvanced((v) => !v)}
-                aria-expanded={showAdvanced}
-                className="flex w-full items-center justify-between gap-2 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+                variant="ghost"
+                size="sm"
+                className="h-7.5 px-2 text-xs"
+                onClick={handleClearSelection}
+                disabled={selectedItemIds.size === 0}
               >
-                <span className="inline-flex items-center gap-1.5">
-                  <SlidersHorizontal className="h-3.5 w-3.5" />
-                  Advanced pricing
-                </span>
-                <ChevronDown
-                  className={cn(
-                    "h-3.5 w-3.5 transition-transform",
-                    showAdvanced && "rotate-180"
-                  )}
-                />
-              </button>
-              {showAdvanced && (
-                <div className="mt-3 space-y-3 rounded-lg border bg-muted/30 p-3">
-                  <div className="space-y-1">
-                    <label
-                      htmlFor="listing-template-select"
-                      className="text-[11px] font-medium text-muted-foreground"
-                    >
-                      Listing template
-                    </label>
-                    <select
-                      id="listing-template-select"
-                      value={templateId}
-                      onChange={(e) => setTemplateId(e.target.value)}
-                      className="h-8 w-full rounded-lg border border-input bg-background px-2 text-xs outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30"
-                    >
-                      <option value="auto">Auto — best match per card</option>
-                      {templates.map((tpl) => (
-                        <option key={tpl.id} value={tpl.id}>
-                          {tpl.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="space-y-2">
-                    <div className="flex items-start gap-1.5 text-[11px] text-muted-foreground">
-                      <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" />
-                      <span>
-                        Saved default:{" "}
-                        <span className="font-medium text-foreground">
-                          {pricingSummary}
-                        </span>
-                        {smartDefaults.strategy !== "match_market" &&
-                        smartDefaults.strategy !== "profit_margin"
-                          ? ` (${smartDefaults.adjustmentValue > 0 ? "+" : ""}${smartDefaults.adjustmentValue}${
-                              smartDefaults.strategy.includes("percent")
-                                ? "%"
-                                : ""
-                            })`
-                          : ""}
-                        {smartDefaults.roundToCents !== "none"
-                          ? ` · rounds to .${smartDefaults.roundToCents}`
-                          : ""}
-                      </span>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        className="h-7 text-xs"
-                        onClick={applySmartPricing}
-                        disabled={selectedItems.length === 0}
-                      >
-                        Apply smart pricing
-                      </Button>
-                      <Link
-                        href="/listings/settings/smart-pricing"
-                        className="text-[11px] text-primary hover:underline"
-                      >
-                        Pricing settings
-                      </Link>
-                      <Link
-                        href="/listings/settings/templates"
-                        className="text-[11px] text-primary hover:underline"
-                      >
-                        Templates
-                      </Link>
-                    </div>
-                  </div>
-                </div>
-              )}
+                Clear ({selectedItemIds.size})
+              </Button>
             </div>
+          </div>
 
-            {/* Publish outcomes */}
-            {outcomes.length > 0 && (
-              <div className="space-y-2 border-t p-4">
-                {(() => {
-                  const summary = summarizePublishOutcomes(outcomes);
-                  return (
-                    <>
-                      <div className="flex items-center justify-between gap-2">
-                        <p className="text-xs font-semibold">Publish results</p>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {summary.published > 0 && (
-                            <Badge className="h-5 bg-emerald-600 px-1.5 text-[10px] text-white">
-                              {summary.published} published
-                            </Badge>
-                          )}
-                          {summary.drafts > 0 && (
-                            <Badge variant="secondary" className="h-5 px-1.5 text-[10px]">
-                              {summary.drafts} draft
-                              {summary.drafts === 1 ? "" : "s"}
-                            </Badge>
-                          )}
-                          {summary.failed > 0 && (
-                            <Badge variant="destructive" className="h-5 px-1.5 text-[10px]">
-                              {summary.failed} failed
-                            </Badge>
-                          )}
-                          {summary.skippedDuplicates > 0 && (
-                            <Badge variant="outline" className="h-5 px-1.5 text-[10px]">
-                              {summary.skippedDuplicates} skipped
-                            </Badge>
-                          )}
-                        </div>
-                      </div>
-                      <ul className="space-y-1.5">
-                        {outcomes.map((outcome, idx) => (
-                          <li
-                            key={`${outcome.connectionId}-${outcome.inventoryItemId}-${idx}`}
-                            className="flex items-start gap-2 rounded-lg border bg-background p-2 text-[11px]"
-                          >
-                            {outcome.status === "failed" ? (
-                              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-destructive" />
-                            ) : outcome.status === "skipped_duplicate" ? (
-                              <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                            ) : (
-                              <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                            )}
-                            <div className="min-w-0 flex-1">
-                              <p className="truncate font-medium">
-                                {outcome.cardName}{" "}
-                                <span className="font-normal text-muted-foreground">
-                                  · {getProviderDisplayName(outcome.provider)}
-                                </span>
-                              </p>
-                              {outcome.error && (
-                                <p className="mt-0.5 break-words text-muted-foreground">
-                                  {outcome.error}
-                                </p>
-                              )}
-                            </div>
-                          </li>
-                        ))}
-                      </ul>
-                      {summary.failed > 0 && submitting === null && (
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          className="h-8 w-full"
-                          onClick={() => void retryFailed()}
-                        >
-                          <RefreshCw className="h-3.5 w-3.5" />
-                          Retry failed listings
-                        </Button>
-                      )}
-                    </>
-                  );
-                })()}
-              </div>
-            )}
-          </section>
+          <InventoryFilterBar
+            searchInput={searchInput}
+            onSearchInputChange={setSearchInput}
+            filters={filters}
+            onFiltersChange={setFilters}
+            onClearAllFilters={handleClearAllFilters}
+            sort={sort}
+            onSortChange={setSort}
+            viewMode={viewMode}
+            onViewModeChange={setViewMode}
+            facets={facets}
+            connections={connections}
+            selectedConnectionIds={selectedConnectionIds}
+            filteredCount={displayFilteredCount}
+            totalCount={displayTotalCount}
+            searching={searching}
+          />
+
+          <InventoryBrowser
+            items={visibleItems}
+            viewMode={viewMode}
+            loading={searching}
+            loadingMore={loadingMore}
+            hasMore={hasMore}
+            onLoadMore={() => void handleLoadMore()}
+            selectedItemIds={selectedItemIds}
+            onToggleItem={handleToggleItem}
+            onSelectAllVisible={handleSelectAllVisible}
+            onDeselectAllVisible={handleDeselectAllVisible}
+            allVisibleEligibleSelected={allVisibleEligibleSelected}
+            hasActiveFilters={hasActiveFilters}
+            onResetFilters={handleClearAllFilters}
+            connections={connections}
+            existingListings={existingListings}
+            getEffectivePrice={(item) => getEffectivePrice(item)}
+            hasCustomPrice={(itemId) => prices[itemId] !== undefined}
+            baseCurrency={baseCurrency}
+          />
+        </section>
+
+        {/* STEP 3 — REVIEW & PUBLISH (Sticky on desktop, collapsible on tablet/mobile) */}
+        <aside className="min-w-0 xl:sticky xl:top-20 xl:self-start">
+          {/* Desktop panel (always expanded) */}
+          <div className="hidden xl:block">
+            <SelectedListingsPanel
+              selectedItems={selectedItems}
+              selectedConnections={selectedConnections}
+              allConnections={connections}
+              buildResult={buildResult}
+              displayTotals={displayTotals}
+              baseCurrency={baseCurrency}
+              prices={prices}
+              marketplacePrices={marketplacePrices}
+              quantities={quantities}
+              onPriceChange={handlePriceChange}
+              onMarketplacePriceChange={handleMarketplacePriceChange}
+              onResetMarketplacePrice={handleResetMarketplacePrice}
+              onResetPriceToSuggested={handleResetPriceToSuggested}
+              onQuantityChange={handleQuantityChange}
+              onRemoveItem={handleRemoveItem}
+              getSuggestedPrice={getSuggestedPrice}
+              getEffectivePrice={getEffectivePrice}
+              templates={templates}
+              templateId={templateId}
+              onTemplateChange={setTemplateId}
+              smartDefaults={smartDefaults}
+              onApplyBulkPricingRule={(rule) => applyBulkPricingRule(rule)}
+              onApplySavedSmartDefaults={handleApplySavedSmartDefaults}
+              submitting={submitting}
+              formError={formError}
+              reviewAttempted={reviewAttempted}
+              onPublish={(mode) => void handlePrimaryAction(mode)}
+              outcomes={outcomes}
+              onRetryFailed={() => void handleRetryFailed()}
+              collapsible={false}
+            />
+          </div>
+
+          {/* Tablet / Mobile panel (collapsible) */}
+          <div className="xl:hidden">
+            <SelectedListingsPanel
+              selectedItems={selectedItems}
+              selectedConnections={selectedConnections}
+              allConnections={connections}
+              buildResult={buildResult}
+              displayTotals={displayTotals}
+              baseCurrency={baseCurrency}
+              prices={prices}
+              marketplacePrices={marketplacePrices}
+              quantities={quantities}
+              onPriceChange={handlePriceChange}
+              onMarketplacePriceChange={handleMarketplacePriceChange}
+              onResetMarketplacePrice={handleResetMarketplacePrice}
+              onResetPriceToSuggested={handleResetPriceToSuggested}
+              onQuantityChange={handleQuantityChange}
+              onRemoveItem={handleRemoveItem}
+              getSuggestedPrice={getSuggestedPrice}
+              getEffectivePrice={getEffectivePrice}
+              templates={templates}
+              templateId={templateId}
+              onTemplateChange={setTemplateId}
+              smartDefaults={smartDefaults}
+              onApplyBulkPricingRule={(rule) => applyBulkPricingRule(rule)}
+              onApplySavedSmartDefaults={handleApplySavedSmartDefaults}
+              submitting={submitting}
+              formError={formError}
+              reviewAttempted={reviewAttempted}
+              onPublish={(mode) => void handlePrimaryAction(mode)}
+              outcomes={outcomes}
+              onRetryFailed={() => void handleRetryFailed()}
+              collapsible={true}
+              defaultExpanded={true}
+            />
+          </div>
         </aside>
       </div>
 
-      {/* Persistent mobile action bar */}
-      <div className="fixed inset-x-0 bottom-0 z-40 border-t bg-background/95 px-4 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] backdrop-blur xl:hidden">
+      {/* Persistent mobile & tablet sticky bottom Review & Publish action bar */}
+      <div className="fixed inset-x-0 bottom-0 z-40 border-t bg-background/95 px-4 py-2.5 pb-[calc(0.625rem+env(safe-area-inset-bottom))] backdrop-blur xl:hidden">
         <div className="mx-auto flex max-w-5xl items-center justify-between gap-3">
           <div className="min-w-0 text-xs">
-            <p className="truncate font-semibold">
+            <p className="truncate font-semibold tabular-nums">
               {selectedItems.length} card{selectedItems.length === 1 ? "" : "s"}{" "}
               · {buildResult.payloads.length} listing
               {buildResult.payloads.length === 1 ? "" : "s"}
             </p>
             <p className="truncate text-[11px] text-muted-foreground">
               {selectedConnections.length === 0
-                ? "Choose a marketplace"
+                ? "Choose a marketplace in Step 1"
                 : selectedConnections
-                    .map((c) => createProviderLabel(c.provider))
+                    .map((c) => getConnectionDisplayTitle(c, connections))
                     .join(", ")}
             </p>
           </div>
-          <Button
-            type="button"
-            className="h-9 shrink-0 font-semibold"
-            onClick={() => void handlePrimaryAction("publish")}
-            disabled={submitting !== null}
-          >
-            {submitting === "publish" && (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            )}
-            Review &amp; Publish
-          </Button>
+          <div className="flex shrink-0 items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-9 text-xs"
+              onClick={() => {
+                document
+                  .getElementById("review-publish-panel")
+                  ?.scrollIntoView({ behavior: "smooth", block: "start" });
+              }}
+            >
+              Review
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              className="h-9 gap-1 font-semibold"
+              onClick={() => void handlePrimaryAction("publish")}
+              disabled={submitting !== null}
+            >
+              {submitting === "publish" ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5" />
+              )}
+              Publish
+            </Button>
+          </div>
         </div>
       </div>
     </div>

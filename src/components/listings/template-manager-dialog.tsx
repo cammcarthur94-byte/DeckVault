@@ -7,10 +7,11 @@ import {
   STUDIO_PRICING_STRATEGY_LABELS,
   type StudioPricingStrategy,
 } from "@/lib/listings/pricing";
-import type {
-  SavedListingTemplate,
-  StudioImagePreference,
-  StudioListingType,
+import {
+  isBuiltinTemplate,
+  type SavedListingTemplate,
+  type StudioImagePreference,
+  type StudioListingType,
 } from "@/lib/listings/templates";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -159,7 +160,7 @@ export function TemplateManagerDialog({
     }
   }
 
-  const customTemplates = templates.filter((t) => !t.isDefault);
+  const customTemplates = templates.filter((t) => !isBuiltinTemplate(t));
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>

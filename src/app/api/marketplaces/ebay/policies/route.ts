@@ -14,6 +14,16 @@ const syncPoliciesSchema = z.object({
   marketplaceIds: z.array(z.string().min(2)).min(1).max(10).optional(),
 });
 
+const setDefaultPoliciesSchema = z.object({
+  action: z.literal("set_defaults"),
+  connectionId: z.string().uuid(),
+  marketplaceId: z.string().min(2),
+  shippingPolicyId: z.string().trim().min(1),
+  returnPolicyId: z.string().trim().min(1),
+  paymentPolicyId: z.string().trim().min(1),
+  merchantLocationKey: z.string().trim().optional(),
+});
+
 const mutatePolicySchema = z.object({
   action: z.enum(["create", "update"]),
   connectionId: z.string().uuid(),
@@ -139,6 +149,98 @@ export async function POST(request: Request) {
     return NextResponse.json({
       ...result,
       policies: refreshed ?? [],
+    });
+  }
+
+  if (body?.action === "set_defaults") {
+    const parsed = setDefaultPoliciesSchema.safeParse(body);
+    if (!parsed.success) {
+      return NextResponse.json(
+        {
+          error: "All three eBay policy IDs (shipping, return, payment) are required.",
+          issues: parsed.error.flatten(),
+        },
+        { status: 400 }
+      );
+    }
+
+    const mpInfo = getEbayMarketplaceInfo(parsed.data.marketplaceId);
+    const [{ data: conn }, { data: cached }] = await Promise.all([
+      supabase
+        .from("marketplace_connections")
+        .select("id, policies")
+        .eq("id", parsed.data.connectionId)
+        .eq("business_id", tenant.activeBusiness.id)
+        .maybeSingle(),
+      supabase
+        .from("ebay_business_policies")
+        .select("policy_type, policy_id, marketplace_id")
+        .eq("connection_id", parsed.data.connectionId)
+        .eq("business_id", tenant.activeBusiness.id)
+        .eq("marketplace_id", mpInfo.marketplaceId),
+    ]);
+
+    if (!conn) {
+      return NextResponse.json(
+        { error: "eBay connection not found." },
+        { status: 404 }
+      );
+    }
+
+    const mpPolicies = cached ?? [];
+    if (mpPolicies.length > 0) {
+      const validShipping = mpPolicies.some(
+        (p) =>
+          p.policy_type === "fulfillment" &&
+          p.policy_id === parsed.data.shippingPolicyId
+      );
+      const validReturn = mpPolicies.some(
+        (p) =>
+          p.policy_type === "return" &&
+          p.policy_id === parsed.data.returnPolicyId
+      );
+      const validPayment = mpPolicies.some(
+        (p) =>
+          p.policy_type === "payment" &&
+          p.policy_id === parsed.data.paymentPolicyId
+      );
+      if (!validShipping || !validReturn || !validPayment) {
+        return NextResponse.json(
+          {
+            error: `One or more selected policies do not belong to ${mpInfo.marketplaceId} for this eBay account. Sync policies first and select valid ${mpInfo.marketplaceId} policies.`,
+            sellerHubPoliciesUrl: mpInfo.sellerHubPoliciesUrl,
+          },
+          { status: 422 }
+        );
+      }
+    }
+
+    const prevPolicies =
+      (conn.policies as Record<string, unknown> | null) ?? {};
+    const nextPolicies = {
+      ...prevPolicies,
+      shippingPolicyId: parsed.data.shippingPolicyId,
+      returnPolicyId: parsed.data.returnPolicyId,
+      paymentPolicyId: parsed.data.paymentPolicyId,
+      ...(parsed.data.merchantLocationKey
+        ? { merchantLocationKey: parsed.data.merchantLocationKey }
+        : {}),
+    };
+
+    const { error: updErr } = await supabase
+      .from("marketplace_connections")
+      .update({ policies: nextPolicies, last_error: null })
+      .eq("id", conn.id)
+      .eq("business_id", tenant.activeBusiness.id);
+
+    if (updErr) {
+      return NextResponse.json({ error: updErr.message }, { status: 500 });
+    }
+
+    return NextResponse.json({
+      ok: true,
+      marketplaceId: mpInfo.marketplaceId,
+      policies: nextPolicies,
     });
   }
 

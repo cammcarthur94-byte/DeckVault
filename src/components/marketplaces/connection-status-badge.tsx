@@ -1,10 +1,66 @@
 import { cn } from "@/lib/utils";
 import type { MarketplaceConnectionRecord } from "@/lib/marketplaces/types";
+import type { MarketplaceHealthStatus } from "@/lib/marketplaces/diagnostics";
 
 interface StatusConfig {
   label: string;
   dotClass: string;
   pillClass: string;
+}
+
+const HEALTH_STATUS_MAP: Record<MarketplaceHealthStatus, StatusConfig> = {
+  connected: {
+    label: "Connected",
+    dotClass: "bg-emerald-500",
+    pillClass:
+      "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+  },
+  configuration_required: {
+    label: "Configuration Required",
+    dotClass: "bg-amber-500",
+    pillClass:
+      "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+  },
+  syncing: {
+    label: "Syncing",
+    dotClass: "bg-sky-500 animate-pulse",
+    pillClass:
+      "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300",
+  },
+  needs_attention: {
+    label: "Needs Attention",
+    dotClass: "bg-destructive",
+    pillClass:
+      "border-destructive/30 bg-destructive/10 text-destructive",
+  },
+  disconnected: {
+    label: "Disconnected",
+    dotClass: "bg-muted-foreground/50",
+    pillClass:
+      "border-border bg-muted/60 text-muted-foreground",
+  },
+};
+
+export function MarketplaceHealthBadge({
+  healthStatus,
+  className,
+}: {
+  healthStatus: MarketplaceHealthStatus;
+  className?: string;
+}) {
+  const cfg = HEALTH_STATUS_MAP[healthStatus] ?? HEALTH_STATUS_MAP.disconnected;
+  return (
+    <span
+      className={cn(
+        "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium leading-none",
+        cfg.pillClass,
+        className
+      )}
+    >
+      <span className={cn("h-1.5 w-1.5 rounded-full", cfg.dotClass)} />
+      {cfg.label}
+    </span>
+  );
 }
 
 const STATUS_MAP: Record<MarketplaceConnectionRecord["status"], StatusConfig> = {

@@ -10,6 +10,10 @@ import {
   type MarketplaceDuplicateFinding,
 } from "@/lib/inventory/marketplace-duplicates";
 import { normalizePlainText } from "@/lib/inventory/attributes";
+import type {
+  ConsolidatedMarketplaceIssue,
+  DiagnosticFixAction,
+} from "@/lib/marketplaces/diagnostics";
 
 /**
  * Pure Inventory Cleanup / Inventory Health report builder.
@@ -20,6 +24,7 @@ import { normalizePlainText } from "@/lib/inventory/attributes";
 
 export type CleanupCategoryId =
   | "duplicates"
+  | "marketplace_duplicates"
   | "missing_details"
   | "unassigned_locations"
   | "marketplace_conflicts"
@@ -57,7 +62,11 @@ export interface CleanupAffectedItem {
   cardName: string;
   setName: string | null;
   cardNumber: string | null;
+  rarity: string | null;
+  finish: string | null;
+  language: string | null;
   quantity: number;
+  locationId: string | null;
   location: string;
   acquisitionCost: number | null;
   currency: string | null;
@@ -85,6 +94,7 @@ export interface InventoryCleanupReport {
     notCompatible: number;
   };
   duplicateFindings: MarketplaceDuplicateFinding[];
+  consolidatedMarketplaceIssues: ConsolidatedMarketplaceIssue[];
 }
 
 export interface BuildInventoryCleanupInput {
@@ -177,6 +187,7 @@ export function buildInventoryCleanupReport(
 
   const reasons: Record<CleanupCategoryId, Map<string, string[]>> = {
     duplicates: new Map(),
+    marketplace_duplicates: new Map(),
     missing_details: new Map(),
     unassigned_locations: new Map(),
     marketplace_conflicts: new Map(),
@@ -292,18 +303,260 @@ export function buildInventoryCleanupReport(
     }
   }
 
-  // Duplicate marketplace listings
+  // Duplicate marketplace listings (dedicated category)
   for (const finding of duplicateFindings) {
     const provider = (finding.provider || "marketplace").toUpperCase();
     for (const itemId of finding.inventoryItemIds) {
       if (!recordsById.has(itemId)) continue;
       addReason(
-        "marketplace_conflicts",
+        "marketplace_duplicates",
         itemId,
         `Duplicate listing (${provider}): ${finding.title}`
       );
     }
   }
+
+  // Group repeated marketplace errors by root cause + connection so users see
+  // actionable consolidated issues instead of repetitive per-row messages.
+  const issueMap = new Map<string, ConsolidatedMarketplaceIssue>();
+  const addConsolidatedIssue = (params: {
+    groupKey: string;
+    code: ConsolidatedMarketplaceIssue["code"];
+    severity: "critical" | "warning";
+    title: string;
+    marketplace: string;
+    accountLabel: string;
+    connectionId: string | null;
+    card?: { itemId: string; sku: string; cardName: string };
+    problemDescription: string;
+    recommendedResolution: string;
+    lastAttemptedSync?: string | null;
+    fixAction?: DiagnosticFixAction;
+    fixLabel: string;
+    href: string;
+  }) => {
+    const existing = issueMap.get(params.groupKey);
+    if (!existing) {
+      issueMap.set(params.groupKey, {
+        id: params.groupKey,
+        code: params.code,
+        severity: params.severity,
+        title: params.title,
+        marketplace: params.marketplace,
+        accountLabel: params.accountLabel,
+        connectionId: params.connectionId,
+        affectedCount: params.card ? 1 : 0,
+        affectedCards: params.card ? [params.card] : [],
+        problemDescription: params.problemDescription,
+        recommendedResolution: params.recommendedResolution,
+        lastAttemptedSync: params.lastAttemptedSync ?? null,
+        fixAction: params.fixAction,
+        fixLabel: params.fixLabel,
+        href: params.href,
+      });
+      return;
+    }
+    if (
+      params.card &&
+      !existing.affectedCards.some((c) => c.itemId === params.card!.itemId)
+    ) {
+      existing.affectedCards.push(params.card);
+      existing.affectedCount = existing.affectedCards.length;
+    }
+  };
+
+  for (const listing of listings) {
+    const status = normalizePlainText(listing.status);
+    if (status === "ended") continue;
+    const record = recordsById.get(listing.inventory_item_id);
+    if (!record) continue;
+    const providerRaw = (listing.provider || "marketplace").toLowerCase();
+    const marketplace =
+      providerRaw === "ebay"
+        ? "eBay"
+        : providerRaw === "shopify"
+          ? "Shopify"
+          : providerRaw.toUpperCase();
+    const accountLabel =
+      listing.shop_domain ||
+      listing.account_identifier ||
+      `${marketplace} account`;
+    const connId = listing.connection_id || null;
+    const cardRef = {
+      itemId: record.id,
+      sku: record.sku,
+      cardName: record.card_name,
+    };
+    const lastError = (listing.last_error || "").trim();
+    const lowerErr = lastError.toLowerCase();
+
+    if (lastError) {
+      if (lowerErr.includes("inventory item mapping")) {
+        addConsolidatedIssue({
+          groupKey: `${connId ?? providerRaw}:shopify_mapping_missing`,
+          code: "shopify_mapping_missing",
+          severity: "critical",
+          title: "Shopify Inventory Mapping Missing",
+          marketplace,
+          accountLabel,
+          connectionId: connId,
+          card: cardRef,
+          problemDescription:
+            "One or more Shopify listings are missing their verified product variant or inventory item IDs, preventing stock sync.",
+          recommendedResolution:
+            "Repair Connection to retrieve verified Shopify product, variant, and inventory item IDs via Admin GraphQL.",
+          fixAction: "repair_shopify_mappings",
+          fixLabel: "Repair Connection",
+          href: "/marketplaces",
+        });
+      } else if (
+        lowerErr.includes("policy") &&
+        (lowerErr.includes("ebay") || providerRaw === "ebay")
+      ) {
+        addConsolidatedIssue({
+          groupKey: `${connId ?? providerRaw}:ebay_policies_missing`,
+          code: "ebay_policies_missing",
+          severity: "critical",
+          title: "eBay Policies Not Configured",
+          marketplace: "eBay",
+          accountLabel,
+          connectionId: connId,
+          card: cardRef,
+          problemDescription: short(lastError, 180),
+          recommendedResolution:
+            "Sync eBay business policies for your marketplace (e.g. EBAY_CA) and select default Shipping, Return, and Payment policies.",
+          fixAction: "sync_ebay_policies",
+          fixLabel: "Configure Policies",
+          href: "/marketplaces",
+        });
+      } else if (lowerErr.includes("location is not configured")) {
+        addConsolidatedIssue({
+          groupKey: `${connId ?? providerRaw}:shopify_location_missing`,
+          code: "shopify_location_missing",
+          severity: "critical",
+          title: "Shopify Location Not Configured",
+          marketplace,
+          accountLabel,
+          connectionId: connId,
+          card: cardRef,
+          problemDescription: short(lastError, 180),
+          recommendedResolution:
+            "Sync Shopify locations and select a default fulfillment location in Marketplaces.",
+          fixAction: "refresh_locations",
+          fixLabel: "Sync Locations",
+          href: "/marketplaces",
+        });
+      } else {
+        addConsolidatedIssue({
+          groupKey: `${connId ?? providerRaw}:sync_failure:${short(lowerErr, 60)}`,
+          code: "sync_failure",
+          severity: "critical",
+          title: `${marketplace} Synchronization Error`,
+          marketplace,
+          accountLabel,
+          connectionId: connId,
+          card: cardRef,
+          problemDescription: short(lastError, 180),
+          recommendedResolution:
+            "Verify connection health and retry synchronization.",
+          fixAction:
+            providerRaw === "shopify" ? "sync_inventory" : "retry_failed_sync",
+          fixLabel: "Retry Sync",
+          href: "/marketplaces",
+        });
+      }
+    }
+
+    if (status === "active") {
+      const available = Math.max(
+        0,
+        Math.floor(Number(record.quantity ?? 0)) -
+          Math.floor(Number(record.reserved_quantity ?? 0))
+      );
+      const listed = Math.max(0, Math.floor(Number(listing.quantity ?? 0)));
+      if (listed > available) {
+        addConsolidatedIssue({
+          groupKey: `${connId ?? providerRaw}:oversell_risk`,
+          code: "oversell_risk",
+          severity: "critical",
+          title: "Oversell Risk — Listed Qty Exceeds Stock",
+          marketplace,
+          accountLabel,
+          connectionId: connId,
+          card: cardRef,
+          problemDescription:
+            "Active marketplace quantity is higher than DeckLedger available stock.",
+          recommendedResolution:
+            "Synchronize inventory to lower marketplace quantities to available stock.",
+          fixAction:
+            providerRaw === "shopify" ? "sync_inventory" : "retry_failed_sync",
+          fixLabel: "Sync Inventory",
+          href: "/inventory",
+        });
+      } else if (listed !== available) {
+        addConsolidatedIssue({
+          groupKey: `${connId ?? providerRaw}:quantity_mismatch`,
+          code: "quantity_mismatch",
+          severity: "warning",
+          title: "Inventory Quantity Mismatch",
+          marketplace,
+          accountLabel,
+          connectionId: connId,
+          card: cardRef,
+          problemDescription:
+            "Listed quantity on the marketplace does not match DeckLedger available stock.",
+          recommendedResolution:
+            "Verify mappings and synchronize inventory quantities from DeckLedger.",
+          fixAction:
+            providerRaw === "shopify" ? "sync_inventory" : "retry_failed_sync",
+          fixLabel: "Review Inventory",
+          href: "/inventory",
+        });
+      }
+    }
+  }
+
+  for (const finding of duplicateFindings) {
+    const providerRaw = (finding.provider || "marketplace").toLowerCase();
+    const marketplace =
+      providerRaw === "ebay"
+        ? "eBay"
+        : providerRaw === "shopify"
+          ? "Shopify"
+          : providerRaw.toUpperCase();
+    const accountLabel = finding.accountLabel || `${marketplace} account`;
+    const isDbPointer = finding.kind === "shared_external_listing";
+    for (const itemId of finding.inventoryItemIds) {
+      const rec = recordsById.get(itemId);
+      if (!rec) continue;
+      addConsolidatedIssue({
+        groupKey: `${finding.connectionId}:${isDbPointer ? "duplicate_db_records" : "duplicate_active_listings"}`,
+        code: isDbPointer ? "duplicate_db_records" : "duplicate_active_listings",
+        severity: finding.severity,
+        title: isDbPointer
+          ? "Duplicate Database Records for One Listing"
+          : "Duplicate Active Listings Detected",
+        marketplace,
+        accountLabel,
+        connectionId: finding.connectionId,
+        card: { itemId: rec.id, sku: rec.sku, cardName: rec.card_name },
+        problemDescription: finding.detail,
+        recommendedResolution: isDbPointer
+          ? "Safely reconcile duplicate local database rows while preserving the live marketplace listing."
+          : "Compare the duplicate listings side by side, choose one to keep, and archive the unwanted listing.",
+        fixAction: isDbPointer ? "reconcile_db_duplicates" : undefined,
+        fixLabel: isDbPointer ? "Reconcile Duplicates" : "Resolve Duplicates",
+        href: "/inventory/cleanup?category=marketplace_duplicates",
+      });
+    }
+  }
+
+  const consolidatedMarketplaceIssues = Array.from(issueMap.values()).sort(
+    (a, b) =>
+      (a.severity === b.severity ? 0 : a.severity === "critical" ? -1 : 1) ||
+      b.affectedCount - a.affectedCount ||
+      a.title.localeCompare(b.title)
+  );
 
   const affected = {} as Record<CleanupCategoryId, CleanupAffectedItem[]>;
   (Object.keys(reasons) as CleanupCategoryId[]).forEach((category) => {
@@ -323,7 +576,11 @@ export function buildInventoryCleanupReport(
         cardName: record.card_name,
         setName: record.set_name ?? null,
         cardNumber: record.card_number ?? null,
+        rarity: record.rarity ?? null,
+        finish: record.finish ?? null,
+        language: record.language ?? null,
         quantity: Math.max(0, Math.floor(Number(record.quantity ?? 0))),
+        locationId: record.location_id ?? null,
         location: locationLabel(record),
         acquisitionCost: cost !== null && Number.isFinite(cost) ? cost : null,
         currency: record.currency ?? null,
@@ -349,6 +606,14 @@ export function buildInventoryCleanupReport(
       unit: "group",
     },
     {
+      id: "marketplace_duplicates",
+      label: "Duplicate Listings",
+      description:
+        "Multiple active listings exist for the same inventory item on one marketplace account. Compare them and keep one.",
+      count: duplicateFindings.length,
+      unit: "group",
+    },
+    {
       id: "missing_details",
       label: "Missing Details",
       description:
@@ -367,7 +632,7 @@ export function buildInventoryCleanupReport(
       id: "marketplace_conflicts",
       label: "Marketplace Conflicts",
       description:
-        "Listing errors, duplicate listings, oversell risks, and quantity mismatches.",
+        "Listing errors, oversell risks, and quantity mismatches.",
       count: affected.marketplace_conflicts.length,
       unit: "item",
     },
@@ -427,7 +692,7 @@ export function buildInventoryCleanupReport(
       label: "Duplicate Marketplace Listings",
       count: duplicateFindings.length,
       description: "Duplicate listings on one marketplace",
-      href: "/inventory/cleanup?category=marketplace_conflicts",
+      href: "/inventory/cleanup?category=marketplace_duplicates",
       tone: duplicateFindings.length > 0 ? "danger" : "default",
     },
     {
@@ -451,5 +716,6 @@ export function buildInventoryCleanupReport(
       notCompatible: duplicateStats.notCompatibleGroups,
     },
     duplicateFindings,
+    consolidatedMarketplaceIssues,
   };
 }

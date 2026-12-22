@@ -189,6 +189,145 @@ export interface InventoryItemForPublish {
   image_url?: string | null;
 }
 
+export interface EbayPolicyCompatibilityCheck {
+  valid: boolean;
+  marketplaceId: string;
+  sellerHubPoliciesUrl: string;
+  missingTypes: Array<"fulfillment" | "return" | "payment">;
+  incompatibleTypes: Array<"fulfillment" | "return" | "payment">;
+  missingMerchantLocation: boolean;
+  availableByType: {
+    fulfillment: number;
+    return: number;
+    payment: number;
+  };
+  errorMessage: string | null;
+}
+
+/**
+ * Validates that an eBay connection's configured shipping, return, and payment
+ * policies exist and are compatible with the target marketplace (e.g. EBAY_CA).
+ * Never invents policy IDs.
+ */
+export function validateEbayConnectionPolicies(params: {
+  connection: Pick<MarketplaceConnectionRecord, "region" | "policies">;
+  profile?: Pick<
+    EbaySellingProfileRecord,
+    | "marketplace_id"
+    | "fulfillment_policy_id"
+    | "return_policy_id"
+    | "payment_policy_id"
+    | "merchant_location_key"
+  > | null;
+  marketplaceId?: string | null;
+  cachedPolicies: readonly EbayBusinessPolicyRecord[];
+}): EbayPolicyCompatibilityCheck {
+  const mpInfo = getEbayMarketplaceInfo(
+    params.marketplaceId ||
+      params.profile?.marketplace_id ||
+      params.connection.region
+  );
+
+  const fulfillmentId =
+    params.profile?.fulfillment_policy_id ||
+    params.connection.policies?.shippingPolicyId ||
+    null;
+  const returnId =
+    params.profile?.return_policy_id ||
+    params.connection.policies?.returnPolicyId ||
+    null;
+  const paymentId =
+    params.profile?.payment_policy_id ||
+    params.connection.policies?.paymentPolicyId ||
+    null;
+  const merchantLocationKey =
+    params.profile?.merchant_location_key ||
+    params.connection.policies?.merchantLocationKey ||
+    null;
+
+  const mpPolicies = params.cachedPolicies.filter(
+    (p) => p.marketplace_id === mpInfo.marketplaceId
+  );
+  const fulfillmentList = mpPolicies.filter((p) => p.policy_type === "fulfillment");
+  const returnList = mpPolicies.filter((p) => p.policy_type === "return");
+  const paymentList = mpPolicies.filter((p) => p.policy_type === "payment");
+
+  const missingTypes: Array<"fulfillment" | "return" | "payment"> = [];
+  const incompatibleTypes: Array<"fulfillment" | "return" | "payment"> = [];
+
+  if (!fulfillmentId) {
+    missingTypes.push("fulfillment");
+  } else if (
+    mpPolicies.length > 0 &&
+    !fulfillmentList.some((p) => p.policy_id === fulfillmentId)
+  ) {
+    incompatibleTypes.push("fulfillment");
+  }
+
+  if (!returnId) {
+    missingTypes.push("return");
+  } else if (
+    mpPolicies.length > 0 &&
+    !returnList.some((p) => p.policy_id === returnId)
+  ) {
+    incompatibleTypes.push("return");
+  }
+
+  if (!paymentId) {
+    missingTypes.push("payment");
+  } else if (
+    mpPolicies.length > 0 &&
+    !paymentList.some((p) => p.policy_id === paymentId)
+  ) {
+    incompatibleTypes.push("payment");
+  }
+
+  const missingMerchantLocation = !merchantLocationKey;
+  const valid =
+    missingTypes.length === 0 &&
+    incompatibleTypes.length === 0 &&
+    !missingMerchantLocation;
+
+  const parts: string[] = [];
+  if (missingTypes.length > 0) {
+    const labels = missingTypes.map((t) =>
+      t === "fulfillment" ? "Shipping" : t === "return" ? "Return" : "Payment"
+    );
+    parts.push(
+      `Missing ${labels.join(", ")} policy ID(s) for ${mpInfo.marketplaceId}`
+    );
+  }
+  if (incompatibleTypes.length > 0) {
+    const labels = incompatibleTypes.map((t) =>
+      t === "fulfillment" ? "Shipping" : t === "return" ? "Return" : "Payment"
+    );
+    parts.push(
+      `Selected ${labels.join(", ")} policy ID(s) are not valid for ${mpInfo.marketplaceId}`
+    );
+  }
+  if (missingMerchantLocation) {
+    parts.push("Missing eBay merchant inventory location key");
+  }
+
+  return {
+    valid,
+    marketplaceId: mpInfo.marketplaceId,
+    sellerHubPoliciesUrl: mpInfo.sellerHubPoliciesUrl,
+    missingTypes,
+    incompatibleTypes,
+    missingMerchantLocation,
+    availableByType: {
+      fulfillment: fulfillmentList.length,
+      return: returnList.length,
+      payment: paymentList.length,
+    },
+    errorMessage:
+      parts.length > 0
+        ? `${parts.join(". ")}. Configure policies in Marketplaces → eBay Settings or eBay Seller Hub.`
+        : null,
+  };
+}
+
 export type EbayPublishMode = "publish" | "stage_offer" | "seller_hub_draft";
 
 export function validateEbayListingBatch(params: {
@@ -837,6 +976,18 @@ export async function publishSingleEbayListingRow(
       selling_profile_id?: string | null;
     };
     inventoryItem: InventoryItemForPublish | null;
+    contentOverride?: {
+      title?: string;
+      description?: string;
+      descriptionHtml?: string;
+      categoryId?: string;
+      itemSpecifics?: Array<{ name: string; value: string }>;
+      conditionDescription?: string;
+      shippingPolicyId?: string;
+      returnPolicyId?: string;
+      paymentPolicyId?: string;
+      listingFormat?: "fixed_price" | "auction" | "storefront";
+    };
     fetchImpl?: FetchLike;
   }
 ): Promise<{
@@ -885,34 +1036,51 @@ export async function publishSingleEbayListingRow(
       params.connection.region
   );
 
-  const fulfillmentId =
+  const override = params.contentOverride;
+  const fulfillmentId = (
+    override?.shippingPolicyId?.trim() ||
     typedProfile?.fulfillment_policy_id ||
-    params.connection.policies?.shippingPolicyId ||
-    null;
-  const returnId =
+    params.connection.policies?.shippingPolicyId
+  )!;
+  const returnId = (
+    override?.returnPolicyId?.trim() ||
     typedProfile?.return_policy_id ||
-    params.connection.policies?.returnPolicyId ||
-    null;
-  const paymentId =
+    params.connection.policies?.returnPolicyId
+  )!;
+  const paymentId = (
+    override?.paymentPolicyId?.trim() ||
     typedProfile?.payment_policy_id ||
-    params.connection.policies?.paymentPolicyId ||
-    null;
-  const merchantLocationKey =
+    params.connection.policies?.paymentPolicyId
+  )!;
+  const merchantLocationKey = (
     typedProfile?.merchant_location_key ||
-    params.connection.policies?.merchantLocationKey ||
-    null;
+    params.connection.policies?.merchantLocationKey
+  )!;
 
-  if (!fulfillmentId || !returnId || !paymentId) {
-    return {
-      ok: false,
-      error: `Configure eBay Shipping, Return, and Payment Policy IDs for ${mpInfo.marketplaceId} in Marketplaces before publishing.`,
-    };
-  }
-  if (!merchantLocationKey) {
+  // Template policy IDs may intentionally differ from the selling profile.
+  // Validate the effective values that will actually be sent to eBay.
+  const effectiveProfile = {
+    ...(typedProfile ?? {}),
+    fulfillment_policy_id: fulfillmentId || "",
+    return_policy_id: returnId || "",
+    payment_policy_id: paymentId || "",
+    merchant_location_key: merchantLocationKey || "",
+    ...(typedProfile ? {} : { marketplace_id: mpInfo.marketplaceId }),
+  } as unknown as EbaySellingProfileRecord;
+
+  const policyCheck = validateEbayConnectionPolicies({
+    connection: params.connection,
+    profile: effectiveProfile,
+    marketplaceId: mpInfo.marketplaceId,
+    cachedPolicies: (cachedPolicies as EbayBusinessPolicyRecord[] | null) ?? [],
+  });
+
+  if (!policyCheck.valid) {
     return {
       ok: false,
       error:
-        "Configure an eBay merchant inventory location key in Marketplaces before publishing.",
+        policyCheck.errorMessage ||
+        `Configure eBay Shipping, Return, and Payment Policy IDs for ${mpInfo.marketplaceId} in Marketplaces before publishing.`,
     };
   }
 
@@ -920,11 +1088,16 @@ export async function publishSingleEbayListingRow(
   const condInfo = mapConditionToEbayInventoryCondition(
     inv?.condition || "near_mint"
   );
+  const categoryOverride = override?.categoryId?.trim();
   const categoryId =
+    (categoryOverride && /^\d+$/.test(categoryOverride)
+      ? categoryOverride
+      : null) ||
     typedProfile?.listing_category_id ||
     getEbayCategoryId(inv?.game_slug || "pokemon");
+  const title = override?.title?.trim() || params.listing.title;
 
-  const description = inv
+  const baseDescription = inv
     ? generateEbayListingDescription({
         sku: params.listing.sku,
         cardName: inv.card_name,
@@ -940,10 +1113,14 @@ export async function publishSingleEbayListingRow(
         currency: mpInfo.currency,
       })
     : params.listing.title;
+  const description =
+    override?.descriptionHtml?.trim() ||
+    override?.description?.trim() ||
+    baseDescription;
 
   const aspects: Record<string, string[]> = {
     Game: [getEbayGameAspectName(inv?.game_slug || "pokemon")],
-    "Card Name": [inv?.card_name || params.listing.title],
+    "Card Name": [inv?.card_name || title],
     Condition: [condInfo.descriptorLabel],
   };
   if (inv?.set_name) aspects["Set"] = [inv.set_name];
@@ -951,18 +1128,26 @@ export async function publishSingleEbayListingRow(
   if (inv?.rarity) aspects["Rarity"] = [inv.rarity];
   if (inv?.finish) aspects["Finish"] = [inv.finish];
   if (inv?.language) aspects["Language"] = [inv.language.toUpperCase()];
+  for (const specific of override?.itemSpecifics ?? []) {
+    const name = specific.name?.trim();
+    const value = specific.value?.trim();
+    if (name && value) aspects[name] = [value];
+  }
 
   // 1. Upsert Inventory Item with latest title/price/qty/image
   const invRes = await upsertEbayInventoryItem({
     accessToken: tokenRes.accessToken,
     marketplaceId: mpInfo.marketplaceId,
     sku: params.listing.sku,
-    title: params.listing.title,
+    title,
     description,
     quantity: params.listing.quantity,
     condition: condInfo.condition,
     aspects,
     imageUrls: inv?.image_url ? [inv.image_url] : undefined,
+    ...(override?.conditionDescription?.trim()
+      ? { conditionDescription: override.conditionDescription.trim() }
+      : {}),
     fetchImpl: params.fetchImpl,
   });
   if (!invRes.ok) {
@@ -978,6 +1163,8 @@ export async function publishSingleEbayListingRow(
     existingOfferId: params.listing.external_offer_id ?? null,
     sku: params.listing.sku,
     marketplaceId: mpInfo.marketplaceId,
+    format:
+      override?.listingFormat === "auction" ? "AUCTION" : "FIXED_PRICE",
     availableQuantity: params.listing.quantity,
     categoryId,
     listingDescription: description,
@@ -1012,8 +1199,6 @@ export async function publishSingleEbayListingRow(
       error: `eBay Publish error: ${pubRes.error?.message || "Unknown"}`,
     };
   }
-
-  void cachedPolicies;
 
   return {
     ok: true,

@@ -13,6 +13,7 @@ import {
   RefreshCw,
   Search,
   Settings2,
+  Stethoscope,
   Trash2,
   Unplug,
 } from "lucide-react";
@@ -41,9 +42,11 @@ import { MarketplaceIntegrationPanel } from "@/components/marketplaces/marketpla
 import { MarketplaceManagementView } from "@/components/marketplaces/marketplace-management-view";
 import {
   ConnectionStatusBadge,
+  MarketplaceHealthBadge,
   formatFullDateTime,
   formatRelativeSync,
 } from "@/components/marketplaces/connection-status-badge";
+import { ConnectionDiagnosticsDialog } from "@/components/marketplaces/connection-diagnostics-dialog";
 import { RemoveConnectionDialog } from "@/components/marketplaces/remove-connection-dialog";
 import { PageHeader } from "@/components/shared/page-header";
 import { Button } from "@/components/ui/button";
@@ -159,6 +162,7 @@ interface ConnectionTileCardProps {
   busy: boolean;
   reconnectHref: string | null;
   onManage: () => void;
+  onDiagnostics: () => void;
   onRefresh?: () => void;
   onDisconnect: () => void;
   onRequestRemove: () => void;
@@ -170,6 +174,7 @@ function ConnectionTileCard({
   busy,
   reconnectHref,
   onManage,
+  onDiagnostics,
   onRefresh,
   onDisconnect,
   onRequestRemove,
@@ -197,6 +202,25 @@ function ConnectionTileCard({
       connection.provider === "woocommerce") &&
     connection.status === "connected";
   const csvHref = `/api/listings/export?provider=${connection.provider}`;
+
+  const missingEbayPolicies =
+    connection.provider === "ebay" &&
+    connection.status === "connected" &&
+    (!connection.policies?.shippingPolicyId ||
+      !connection.policies?.returnPolicyId ||
+      !connection.policies?.paymentPolicyId);
+  const missingShopifyLocation =
+    connection.provider === "shopify" &&
+    connection.status === "connected" &&
+    !(
+      typeof (connection.settings as Record<string, unknown> | null)
+        ?.defaultLocationId === "string" &&
+      Boolean(
+        (connection.settings as Record<string, unknown> | null)
+          ?.defaultLocationId
+      )
+    );
+  const configRequired = missingEbayPolicies || missingShopifyLocation;
 
   const subtitle =
     connection.provider === "shopify" && connection.shop_domain
@@ -230,7 +254,13 @@ function ConnectionTileCard({
                 >
                   {displayName}
                 </button>
-                <ConnectionStatusBadge status={connection.status} />
+                {configRequired ? (
+                  <MarketplaceHealthBadge healthStatus="configuration_required" />
+                ) : connection.status === "error" ? (
+                  <MarketplaceHealthBadge healthStatus="needs_attention" />
+                ) : (
+                  <ConnectionStatusBadge status={connection.status} />
+                )}
               </div>
               <p className="mt-0.5 truncate text-xs text-muted-foreground">
                 {subtitle}
@@ -250,6 +280,10 @@ function ConnectionTileCard({
               <DropdownMenuItem onClick={onManage}>
                 <Settings2 className="h-3.5 w-3.5" />
                 Manage settings
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={onDiagnostics}>
+                <Stethoscope className="h-3.5 w-3.5" />
+                Run diagnostics
               </DropdownMenuItem>
               {canRefresh && onRefresh && (
                 <DropdownMenuItem onClick={onRefresh}>
@@ -385,6 +419,17 @@ function ConnectionTileCard({
               Reconnect
             </Button>
           ) : null}
+
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            disabled={busy}
+            onClick={onDiagnostics}
+          >
+            <Stethoscope className="mr-1 h-3 w-3" />
+            Run Diagnostics
+          </Button>
 
           <Button
             type="button"
@@ -532,6 +577,8 @@ export function MarketplacesWorkspace({
 }: MarketplacesWorkspaceProps) {
   const [connections, setConnections] =
     useState<MarketplaceConnectionRecord[]>(initialConnections);
+  const [diagnosticsTarget, setDiagnosticsTarget] =
+    useState<MarketplaceConnectionRecord | null>(null);
   const [selectedEbayRegion, setSelectedEbayRegion] = useState("US");
   const [shopifyDomainInput, setShopifyDomainInput] = useState("");
   const [squareTokenInput, setSquareTokenInput] = useState("");
@@ -1108,6 +1155,7 @@ export function MarketplacesWorkspace({
                   wixOAuthReady
                 )}
                 onManage={() => setManagingConnectionId(conn.id)}
+                onDiagnostics={() => setDiagnosticsTarget(conn)}
                 onRefresh={() => handleRefreshConnection(conn)}
                 onDisconnect={() => handleDisconnect(conn)}
                 onRequestRemove={() => setRemoveTarget(conn)}
@@ -1234,6 +1282,26 @@ export function MarketplacesWorkspace({
       </section>
 
       {/* Connect eBay Dialog */}
+      <ConnectionDiagnosticsDialog
+        connectionId={diagnosticsTarget?.id ?? null}
+        connectionName={
+          diagnosticsTarget
+            ? getConnectionDisplayName(
+                diagnosticsTarget,
+                registryByProvider.get(diagnosticsTarget.provider)?.name ??
+                  diagnosticsTarget.provider
+              )
+            : ""
+        }
+        open={Boolean(diagnosticsTarget)}
+        onOpenChange={(open) => {
+          if (!open) setDiagnosticsTarget(null);
+        }}
+        onRepaired={() => {
+          void refreshConnections();
+        }}
+      />
+
       <Dialog
         open={connectModal === "ebay"}
         onOpenChange={(open) => !open && setConnectModal(null)}

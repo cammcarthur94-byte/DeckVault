@@ -2,11 +2,22 @@ import { describe, expect, it } from "vitest";
 import {
   buildPublishPayloads,
   buildRetryPayloads,
+  calculateCreateListingTotals,
+  compareCollectorNumbers,
+  countActiveCreateFilters,
+  deduplicateMarketplaceConnections,
+  DEFAULT_CREATE_LISTINGS_FILTERS,
+  extractCreateInventoryFacets,
+  filterCreateInventoryItems,
   getActiveListingConnectionIds,
+  getConnectionDisplayTitle,
   isItemAlreadyListed,
+  matchesCreateSearch,
   resolveCreateItemImageUrls,
+  sortCreateInventoryItems,
   suggestCreateListingPrice,
   summarizePublishOutcomes,
+  validateMarketplaceConnectionForPublish,
 } from "@/lib/listings/create-workflow";
 import type {
   ExistingListingRef,
@@ -340,5 +351,326 @@ describe("Create Listings publish outcomes and retry", () => {
     const retry = buildRetryPayloads(payloads, outcomes);
     expect(retry).toHaveLength(1);
     expect(retry[0].inventoryItemId).toBe("item-2");
+  });
+});
+
+describe("Marketplace deduplication and multi-account support", () => {
+  it("deduplicates identical marketplace connections while keeping distinct accounts", () => {
+    const ebayStoreA: StudioMarketplaceConnection = {
+      id: "conn-ebay-a",
+      provider: "ebay",
+      region: "US",
+      status: "connected",
+      account_identifier: "store-alpha",
+      policies: {
+        shippingPolicyId: "s1",
+        returnPolicyId: "r1",
+        paymentPolicyId: "p1",
+      },
+    };
+    const ebayStoreADup: StudioMarketplaceConnection = {
+      id: "conn-ebay-a-dup",
+      provider: "ebay",
+      region: "US",
+      status: "disconnected",
+      account_identifier: "STORE-ALPHA",
+    };
+    const ebayStoreB: StudioMarketplaceConnection = {
+      id: "conn-ebay-b",
+      provider: "ebay",
+      region: "US",
+      status: "connected",
+      account_identifier: "store-beta",
+    };
+    const ebayPlaceholder: StudioMarketplaceConnection = {
+      id: "conn-ebay-empty",
+      provider: "ebay",
+      region: "US",
+      status: "disconnected",
+      account_identifier: null,
+    };
+
+    const result = deduplicateMarketplaceConnections([
+      ebayStoreADup,
+      ebayStoreA,
+      ebayStoreA, // exact ID dup
+      ebayStoreB,
+      ebayPlaceholder,
+    ]);
+
+    expect(result.map((c) => c.id)).toEqual(["conn-ebay-a", "conn-ebay-b"]);
+    expect(getConnectionDisplayTitle(ebayStoreA, result)).toBe(
+      "eBay (store-alpha)"
+    );
+    expect(getConnectionDisplayTitle(ebayStoreB, result)).toBe(
+      "eBay (store-beta)"
+    );
+  });
+
+  it("preserves legitimate listings across different accounts of the same marketplace", () => {
+    const item = makeItem();
+    const ebayA: StudioMarketplaceConnection = {
+      id: "conn-ebay-a",
+      provider: "ebay",
+      region: "US",
+      status: "connected",
+      account_identifier: "store-alpha",
+    };
+    const ebayB: StudioMarketplaceConnection = {
+      id: "conn-ebay-b",
+      provider: "ebay",
+      region: "US",
+      status: "connected",
+      account_identifier: "store-beta",
+    };
+    const existing: ExistingListingRef[] = [
+      {
+        id: "l-1",
+        connection_id: ebayA.id,
+        inventory_item_id: item.id,
+        status: "active",
+        external_listing_id: "ext-1",
+        listing_price: 14,
+        quantity: 1,
+      },
+    ];
+
+    const result = buildPublishPayloads({
+      items: [item],
+      connections: [ebayA, ebayB],
+      existingListings: existing,
+      getPrice: () => 14,
+      templates: [...BUILTIN_STUDIO_TEMPLATES],
+      templateId: "auto",
+    });
+
+    expect(result.blockers).toHaveLength(0);
+    expect(result.payloads).toHaveLength(1);
+    expect(result.payloads[0].connectionId).toBe(ebayB.id);
+    expect(result.notices[0].message).toContain("eBay (store-alpha)");
+  });
+});
+
+describe("Advanced search, filtering, and sorting", () => {
+  const now = Date.parse("2026-12-22T12:00:00Z");
+  const catalogItems: StudioInventoryItem[] = [
+    makeItem({
+      id: "i-1",
+      card_name: "Charizard ex",
+      set_name: "Obsidian Flames",
+      card_number: "125/197",
+      sku: "DL-POK-125",
+      game_slug: "pokemon",
+      rarity: "Double Rare",
+      finish: "holofoil",
+      language: "en",
+      condition: "near_mint",
+      quantity: 3,
+      reserved_quantity: 1,
+      estimated_market_value: 25,
+      location_id: "loc-1",
+      location_name: "Binder A",
+      created_at: "2026-12-22T08:00:00Z",
+    }),
+    makeItem({
+      id: "i-2",
+      card_name: "Black Lotus",
+      set_name: "Alpha",
+      card_number: "2/295",
+      sku: "DL-MTG-002",
+      game_slug: "mtg",
+      rarity: "Rare",
+      finish: "non_foil",
+      language: "en",
+      condition: "lightly_played",
+      quantity: 1,
+      reserved_quantity: 0,
+      estimated_market_value: 500,
+      location_id: "loc-2",
+      location_name: "Vault",
+      created_at: "2026-12-10T08:00:00Z",
+    }),
+    makeItem({
+      id: "i-3",
+      card_name: "Pikachu",
+      set_name: "Obsidian Flames",
+      card_number: "10/197",
+      sku: "DL-POK-010",
+      game_slug: "pokemon",
+      rarity: "Common",
+      finish: "reverse_holo",
+      language: "ja",
+      condition: "near_mint",
+      quantity: 5,
+      reserved_quantity: 0,
+      estimated_market_value: 2.5,
+      location_id: null,
+      created_at: "2026-11-01T08:00:00Z",
+    }),
+  ];
+
+  it("matches partial, case-insensitive, multi-token searches across all 8 fields", () => {
+    expect(matchesCreateSearch(catalogItems[0], "charizard")).toBe(true);
+    expect(matchesCreateSearch(catalogItems[0], "OBSIDIAN 125")).toBe(true);
+    expect(matchesCreateSearch(catalogItems[0], "dl-pok-125")).toBe(true);
+    expect(matchesCreateSearch(catalogItems[0], "holofoil")).toBe(true);
+    expect(matchesCreateSearch(catalogItems[2], "pokemon ja reverse")).toBe(true);
+    expect(matchesCreateSearch(catalogItems[1], "magic vault")).toBe(false);
+    expect(matchesCreateSearch(catalogItems[1], "magic rare")).toBe(true);
+  });
+
+  it("combines multiple filters accurately and counts active filters", () => {
+    const filters = {
+      ...DEFAULT_CREATE_LISTINGS_FILTERS,
+      games: ["pokemon"],
+      sets: ["Obsidian Flames"],
+      minPrice: "5",
+      maxPrice: "50",
+      locationIds: ["loc-1"],
+      dateAdded: "7d" as const,
+    };
+
+    expect(countActiveCreateFilters(filters)).toBe(6);
+
+    const filtered = filterCreateInventoryItems({
+      items: catalogItems,
+      filters,
+      existingListings: [],
+      selectedConnectionIds: [EBAY.id],
+      getEffectivePrice: (item) => Number(item.estimated_market_value ?? 0),
+      nowMs: now,
+    });
+
+    expect(filtered.map((i) => i.id)).toEqual(["i-1"]);
+
+    const facets = extractCreateInventoryFacets(catalogItems);
+    expect(facets.games).toEqual(["mtg", "pokemon"]);
+    expect(facets.sets).toEqual(["Alpha", "Obsidian Flames"]);
+    expect(facets.hasUnassignedLocation).toBe(true);
+  });
+
+  it("sorts accurately with numerical collector numbers and stable tie-breaks", () => {
+    expect(compareCollectorNumbers("2/197", "10/197")).toBeLessThan(0);
+    expect(compareCollectorNumbers("10/197", "125/197")).toBeLessThan(0);
+
+    const byCollector = sortCreateInventoryItems(
+      catalogItems,
+      "collector_number",
+      (i) => Number(i.estimated_market_value ?? 0)
+    );
+    expect(byCollector.map((i) => i.id)).toEqual(["i-2", "i-3", "i-1"]);
+
+    const byPriceDesc = sortCreateInventoryItems(
+      catalogItems,
+      "price_desc",
+      (i) => Number(i.estimated_market_value ?? 0)
+    );
+    expect(byPriceDesc.map((i) => i.id)).toEqual(["i-2", "i-1", "i-3"]);
+
+    const byQtyDesc = sortCreateInventoryItems(
+      catalogItems,
+      "qty_desc",
+      (i) => Number(i.estimated_market_value ?? 0)
+    );
+    expect(byQtyDesc.map((i) => i.id)).toEqual(["i-3", "i-1", "i-2"]);
+
+    const byRarity = sortCreateInventoryItems(
+      catalogItems,
+      "rarity",
+      (i) => Number(i.estimated_market_value ?? 0)
+    );
+    expect(byRarity.map((i) => i.id)).toEqual(["i-1", "i-2", "i-3"]);
+  });
+});
+
+describe("Quantity validation, policy validation, and revenue vs profit totals", () => {
+  it("validates custom quantities against available stock and supports per-marketplace pricing", () => {
+    const item = makeItem({ quantity: 3, reserved_quantity: 1 }); // 2 available
+
+    const overQty = buildPublishPayloads({
+      items: [item],
+      connections: [EBAY],
+      existingListings: [],
+      getPrice: () => 20,
+      getQuantity: () => 3,
+      templates: [...BUILTIN_STUDIO_TEMPLATES],
+      templateId: "auto",
+    });
+    expect(overQty.payloads).toHaveLength(0);
+    expect(overQty.blockers.some((b) => /exceeds available/i.test(b.message))).toBe(true);
+
+    const validCustom = buildPublishPayloads({
+      items: [item],
+      connections: [EBAY, SHOPIFY],
+      existingListings: [],
+      getPrice: (_item, conn) => (conn?.id === SHOPIFY.id ? 18 : 20),
+      getQuantity: () => 1,
+      templates: [...BUILTIN_STUDIO_TEMPLATES],
+      templateId: "auto",
+    });
+    expect(validCustom.blockers).toHaveLength(0);
+    expect(validCustom.payloads).toHaveLength(2);
+    expect(validCustom.payloads[0]).toMatchObject({
+      connectionId: EBAY.id,
+      listingPrice: 20,
+      quantity: 1,
+    });
+    expect(validCustom.payloads[1]).toMatchObject({
+      connectionId: SHOPIFY.id,
+      listingPrice: 18,
+      quantity: 1,
+    });
+  });
+
+  it("blocks live publish when eBay policies are missing but allows drafts", () => {
+    const ebayMissingPolicies: StudioMarketplaceConnection = {
+      ...EBAY,
+      policies: {},
+    };
+    expect(
+      validateMarketplaceConnectionForPublish(ebayMissingPolicies, "publish").valid
+    ).toBe(false);
+    expect(
+      validateMarketplaceConnectionForPublish(ebayMissingPolicies, "draft").valid
+    ).toBe(true);
+  });
+
+  it("distinguishes revenue from profit and never assumes profit when cost is missing", () => {
+    const withCost = makeItem({ id: "c-1", acquisition_cost: 5 });
+    const withoutCost = makeItem({ id: "c-2", acquisition_cost: null });
+
+    const totals = calculateCreateListingTotals({
+      payloads: [
+        {
+          inventoryItemId: "c-1",
+          connectionId: EBAY.id,
+          title: "Card 1",
+          listingPrice: 20,
+          quantity: 1,
+        },
+        {
+          inventoryItemId: "c-2",
+          connectionId: EBAY.id,
+          title: "Card 2",
+          listingPrice: 30,
+          quantity: 1,
+        },
+      ],
+      connections: [EBAY],
+      itemsById: new Map([
+        ["c-1", withCost],
+        ["c-2", withoutCost],
+      ]),
+      baseCurrency: "USD",
+    });
+
+    expect(totals).toHaveLength(1);
+    expect(totals[0].revenue).toBe(50);
+    expect(totals[0].fees).toBeGreaterThan(0);
+    expect(totals[0].netProceeds).toBeCloseTo(50 - totals[0].fees, 2);
+    expect(totals[0].costedCount).toBe(1);
+    expect(totals[0].missingCostCount).toBe(1);
+    // Profit only reflects c-1 (20 - fees_c1 - 5), NOT c-2!
+    expect(totals[0].profit).toBeLessThan(15);
   });
 });

@@ -110,6 +110,7 @@ export async function ebayApiRequest<T>(
         const headers: Record<string, string> = {
           Authorization: `Bearer ${options.accessToken}`,
           Accept: "application/json",
+          "Accept-Language": mp.contentLanguage,
           "Content-Language": mp.contentLanguage,
         };
         if (options.marketplaceId) {
@@ -640,6 +641,7 @@ export async function upsertEbayInventoryItem(params: {
   condition: string;
   aspects: Record<string, string[]>;
   imageUrls?: string[];
+  conditionDescription?: string;
   fetchImpl?: FetchLike;
 }): Promise<EbayApiResult<Record<string, unknown>>> {
   return ebayApiRequest<Record<string, unknown>>(
@@ -655,6 +657,9 @@ export async function upsertEbayInventoryItem(params: {
           },
         },
         condition: params.condition,
+        ...(params.conditionDescription
+          ? { conditionDescription: params.conditionDescription }
+          : {}),
         product: {
           title: params.title,
           description: params.description,
@@ -912,6 +917,114 @@ export async function updateEbayOfferQuantity(params: {
     ok: true,
     status: putRes.status,
     data: { offerId: params.offerId, availableQuantity: safeQty },
+  };
+}
+
+/**
+ * Price-only update for an existing eBay offer. Preserves quantity and all other
+ * writable offer fields; never creates a new offer or listing.
+ */
+export async function updateEbayOfferPrice(params: {
+  accessToken: string;
+  marketplaceId: string;
+  offerId: string;
+  price: number;
+  currency?: string;
+  fetchImpl?: FetchLike;
+}): Promise<EbayApiResult<{ offerId: string; price: number; currency: string }>> {
+  const safePrice = Number(params.price);
+  if (!Number.isFinite(safePrice) || safePrice <= 0) {
+    return {
+      ok: false,
+      status: 400,
+      error: { status: 400, message: "Price must be a positive number." },
+    };
+  }
+  if (!params.offerId) {
+    return {
+      ok: false,
+      status: 400,
+      error: { status: 400, message: "eBay offer ID is required to update a listing price." },
+    };
+  }
+
+  const offerRes = await fetchEbayOffer({
+    accessToken: params.accessToken,
+    marketplaceId: params.marketplaceId,
+    offerId: params.offerId,
+    fetchImpl: params.fetchImpl,
+  });
+  if (!offerRes.ok || !offerRes.data) {
+    return {
+      ok: false,
+      status: offerRes.status,
+      error: offerRes.error ?? {
+        status: offerRes.status,
+        message: "Could not load eBay offer before updating price.",
+      },
+    };
+  }
+
+  const writableKeys = [
+    "sku",
+    "marketplaceId",
+    "format",
+    "categoryId",
+    "listingDescription",
+    "listingPolicies",
+    "pricingSummary",
+    "merchantLocationKey",
+    "listingDuration",
+    "quantityLimitPerBuyer",
+    "storeCategoryNames",
+    "tax",
+    "listingStartDate",
+    "listingStrategy",
+    "includeCatalogProductDetails",
+    "lotSize",
+  ];
+  const body: Record<string, unknown> = { availableQuantity: offerRes.data.availableQuantity };
+  const existingPricing =
+    offerRes.data.pricingSummary && typeof offerRes.data.pricingSummary === "object"
+      ? (offerRes.data.pricingSummary as Record<string, unknown>)
+      : {};
+  for (const key of writableKeys) {
+    if (offerRes.data[key] !== undefined) body[key] = offerRes.data[key];
+  }
+  const currency =
+    params.currency ||
+    (typeof (existingPricing.price as Record<string, unknown> | undefined)?.currency === "string"
+      ? String((existingPricing.price as Record<string, unknown>).currency)
+      : "USD");
+  body.pricingSummary = {
+    ...existingPricing,
+    price: { value: safePrice.toFixed(2), currency },
+  };
+
+  const putRes = await ebayApiRequest<Record<string, unknown>>(
+    `/sell/inventory/v1/offer/${encodeURIComponent(params.offerId)}`,
+    {
+      method: "PUT",
+      accessToken: params.accessToken,
+      marketplaceId: params.marketplaceId,
+      body,
+      fetchImpl: params.fetchImpl,
+    }
+  );
+  if (!putRes.ok) {
+    return {
+      ok: false,
+      status: putRes.status,
+      error: putRes.error ?? {
+        status: putRes.status,
+        message: "eBay did not confirm the price update.",
+      },
+    };
+  }
+  return {
+    ok: true,
+    status: putRes.status,
+    data: { offerId: params.offerId, price: safePrice, currency },
   };
 }
 

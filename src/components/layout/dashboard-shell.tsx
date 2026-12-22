@@ -1,9 +1,10 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
+  ChevronDown,
   ChevronRight,
   Layers,
   LogOut,
@@ -16,14 +17,20 @@ import {
 } from "lucide-react";
 import {
   NAV_SECTION_LABELS,
+  NAV_SECTION_ORDER,
   SIDEBAR_NAVIGATION,
+  findActiveNavItem,
+  type NavBadgeKey,
   type NavSection,
 } from "@/lib/config/navigation";
 import type { TenantContext } from "@/types/database";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
+import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import { cn } from "@/lib/utils";
 import { NavIcon } from "@/components/layout/nav-icon";
 import { BusinessSwitcher } from "@/components/layout/business-switcher";
+import { GlobalSearch } from "@/components/layout/global-search";
+import { QuickCreateMenu } from "@/components/layout/quick-create-menu";
 import { useTheme } from "@/components/shared/theme-provider";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -51,23 +58,56 @@ interface DashboardShellProps {
   children: React.ReactNode;
 }
 
-const SECTION_ORDER: NavSection[] = [
-  "overview",
-  "intake",
-  "inventory",
-  "commerce",
-  "workspace",
-];
+type BadgeCounts = Record<NavBadgeKey, number>;
+
+const ZERO_BADGES: BadgeCounts = {
+  scans: 0,
+  listings: 0,
+  cleanup: 0,
+  orders: 0,
+  marketplaces: 0,
+};
+
+const SECTION_STORAGE_KEY = "deckledger-sidebar-sections-v1";
+
+function readCollapsedSections(): Record<string, boolean> {
+  if (typeof window === "undefined") return {};
+  try {
+    const parsed = JSON.parse(
+      window.localStorage.getItem(SECTION_STORAGE_KEY) || "{}"
+    );
+    return parsed && typeof parsed === "object"
+      ? (parsed as Record<string, boolean>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function persistCollapsedSections(value: Record<string, boolean>) {
+  if (typeof window === "undefined") return;
+  window.localStorage.setItem(SECTION_STORAGE_KEY, JSON.stringify(value));
+}
+
+function formatBadgeCount(count: number): string {
+  return count > 99 ? "99+" : String(count);
+}
 
 function SidebarContent({
   tenant,
-  pathname,
+  activeItemId,
+  badges,
+  collapsedSections,
+  onToggleSection,
   collapsed = false,
   onToggleCollapse,
   onNavigate,
 }: {
   tenant: TenantContext;
-  pathname: string;
+  activeItemId: string | null;
+  badges: BadgeCounts;
+  collapsedSections: Record<string, boolean>;
+  onToggleSection: (section: NavSection) => void;
   collapsed?: boolean;
   onToggleCollapse?: () => void;
   onNavigate?: () => void;
@@ -128,58 +168,151 @@ function SidebarContent({
         </div>
       )}
 
-      {/* Grouped Navigation */}
+      {/* Grouped, collapsible navigation */}
       <nav
         aria-label="Primary navigation"
         className={cn(
-          "flex-1 overflow-y-auto py-3 space-y-4",
+          "flex-1 overflow-y-auto py-2.5 space-y-2",
           collapsed ? "px-2" : "px-2.5"
         )}
       >
-        {SECTION_ORDER.map((section) => {
+        {NAV_SECTION_ORDER.map((section, sectionIndex) => {
           const items = SIDEBAR_NAVIGATION.filter(
             (item) => item.section === section
           );
+          const storedOpen = !collapsedSections[section];
+          const sectionOpen = collapsed ? true : storedOpen;
+          const sectionHasBadge = items.some((item) => {
+            if (!item.badgeKey) return false;
+            return (badges[item.badgeKey] ?? 0) > 0;
+          });
+          const sectionHasActive = items.some(
+            (item) => item.id === activeItemId
+          );
           return (
-            <div key={section} className="space-y-0.5">
-              {!collapsed && (
-                <p className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/80">
-                  {NAV_SECTION_LABELS[section]}
-                </p>
+            <div
+              key={section}
+              className={cn(
+                collapsed && sectionIndex > 0 && "border-t border-sidebar-border pt-2"
               )}
-              {items.map((item) => {
-                const isActive =
-                  pathname === item.href ||
-                  pathname.startsWith(`${item.href}/`);
-                return (
-                  <Link
-                    key={item.id}
-                    href={item.href}
-                    title={collapsed ? item.label : undefined}
-                    onClick={onNavigate}
+            >
+              {!collapsed && (
+                <button
+                  type="button"
+                  onClick={() => onToggleSection(section)}
+                  aria-expanded={sectionOpen}
+                  aria-controls={`nav-section-${section}`}
+                  title={
+                    !sectionOpen && sectionHasActive
+                      ? `${NAV_SECTION_LABELS[section]} (current page in this section)`
+                      : undefined
+                  }
+                  className={cn(
+                    "group/section flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
+                    sectionHasActive
+                      ? "text-foreground"
+                      : "text-muted-foreground/80"
+                  )}
+                >
+                  <span className="flex items-center gap-1.5">
+                    {NAV_SECTION_LABELS[section]}
+                    {!sectionOpen && (sectionHasActive || sectionHasBadge) && (
+                      <span
+                        className={cn(
+                          "h-1.5 w-1.5 rounded-full",
+                          sectionHasActive ? "bg-primary" : "bg-amber-500"
+                        )}
+                        aria-hidden="true"
+                      />
+                    )}
+                  </span>
+                  <ChevronDown
                     className={cn(
-                      "group flex items-center rounded-md text-[13px] font-medium transition-colors",
-                      collapsed
-                        ? "justify-center p-2"
-                        : "gap-2.5 px-2.5 py-1.5",
-                      isActive
-                        ? "bg-primary text-primary-foreground shadow-2xs"
-                        : "text-muted-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+                      "h-3 w-3 transition-transform duration-200 ease-out",
+                      sectionOpen ? "rotate-0" : "-rotate-90"
                     )}
-                  >
-                    <NavIcon
-                      name={item.icon}
-                      className={cn(
-                        "h-4 w-4 shrink-0 transition-transform duration-150",
-                        !isActive && "group-hover:scale-105"
-                      )}
-                    />
-                    {!collapsed && (
-                      <span className="truncate">{item.label}</span>
-                    )}
-                  </Link>
-                );
-              })}
+                  />
+                </button>
+              )}
+
+              <div
+                id={`nav-section-${section}`}
+                className={cn(
+                  "grid transition-[grid-template-rows,opacity] duration-200 ease-out",
+                  sectionOpen
+                    ? "grid-rows-[1fr] opacity-100"
+                    : "grid-rows-[0fr] opacity-0"
+                )}
+              >
+                <div className="overflow-hidden">
+                  <div className="space-y-0.5 pt-0.5">
+                    {items.map((item) => {
+                      const isActive = activeItemId === item.id;
+                      const badgeCount = item.badgeKey
+                        ? badges[item.badgeKey] ?? 0
+                        : 0;
+                      return (
+                        <Link
+                          key={item.id}
+                          href={item.href}
+                          title={
+                            collapsed
+                              ? `${item.label}${badgeCount > 0 ? ` (${badgeCount}${item.badgeTitle ? ` ${item.badgeTitle}` : ""})` : ""}`
+                              : undefined
+                          }
+                          onClick={onNavigate}
+                          tabIndex={sectionOpen ? undefined : -1}
+                          aria-hidden={sectionOpen ? undefined : true}
+                          aria-current={isActive ? "page" : undefined}
+                          className={cn(
+                            "group relative flex items-center rounded-md text-[13px] font-medium transition-all duration-150",
+                            collapsed
+                              ? "justify-center p-2"
+                              : "gap-2.5 px-2.5 py-1.5",
+                            isActive
+                              ? "bg-primary text-primary-foreground shadow-2xs"
+                              : "text-muted-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+                          )}
+                        >
+                          <NavIcon
+                            name={item.icon}
+                            className={cn(
+                              "h-4 w-4 shrink-0 transition-transform duration-150",
+                              !isActive && "group-hover:scale-105"
+                            )}
+                          />
+                          {!collapsed && (
+                            <span className="truncate">{item.label}</span>
+                          )}
+                          {badgeCount > 0 && !collapsed && (
+                            <span
+                              className={cn(
+                                "ml-auto min-w-5 rounded-full px-1.5 py-0.5 text-center text-[10px] font-semibold leading-none tabular-nums",
+                                isActive
+                                  ? "bg-primary-foreground/20 text-primary-foreground"
+                                  : "bg-amber-500/15 text-amber-800 dark:text-amber-200"
+                              )}
+                              title={`${badgeCount} ${item.badgeTitle ?? ""}`}
+                            >
+                              {formatBadgeCount(badgeCount)}
+                              <span className="sr-only">
+                                {" "}
+                                {item.badgeTitle}
+                              </span>
+                            </span>
+                          )}
+                          {badgeCount > 0 && collapsed && (
+                            <span
+                              className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-amber-500"
+                              title={`${badgeCount} ${item.badgeTitle ?? ""}`}
+                            />
+                          )}
+                        </Link>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
             </div>
           );
         })}
@@ -208,10 +341,54 @@ export function DashboardShell({ tenant, children }: DashboardShellProps) {
   const router = useRouter();
   const { resolvedTheme, toggleTheme } = useTheme();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [badges, setBadges] = useState<BadgeCounts>(ZERO_BADGES);
+  const [collapsedSections, setCollapsedSections] = useState<
+    Record<string, boolean>
+  >(() => readCollapsedSections());
   const [collapsed, setCollapsed] = useState(() => {
     if (typeof window === "undefined") return false;
     return window.localStorage.getItem("deckledger-sidebar-collapsed") === "true";
   });
+
+  const activeNav = findActiveNavItem(pathname);
+  const activeItemId = activeNav?.id ?? null;
+  const canMutate = canMutateOperationalData(tenant.activeRole);
+  const lastPathnameRef = useRef(pathname);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/navigation/badges", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json) => {
+        if (cancelled || !json?.badges) return;
+        setBadges({ ...ZERO_BADGES, ...json.badges });
+      })
+      .catch(() => null);
+    return () => {
+      cancelled = true;
+    };
+  }, [pathname, tenant.activeBusiness?.id]);
+
+  // Open the target section when navigating to a new page inside a collapsed
+  // section. Skip the initial mount so saved collapse preferences survive a
+  // reload, even when the current page lives in a collapsed section.
+  useEffect(() => {
+    const previous = lastPathnameRef.current;
+    lastPathnameRef.current = pathname;
+    if (previous === pathname) return;
+    const section = findActiveNavItem(pathname)?.section;
+    if (!section) return;
+    const timer = setTimeout(() => {
+      setCollapsedSections((prev) => {
+        if (!prev[section]) return prev;
+        const next = { ...prev };
+        delete next[section];
+        persistCollapsedSections(next);
+        return next;
+      });
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [pathname]);
 
   function handleToggleCollapse() {
     setCollapsed((prev) => {
@@ -221,9 +398,18 @@ export function DashboardShell({ tenant, children }: DashboardShellProps) {
     });
   }
 
-  const currentNav = SIDEBAR_NAVIGATION.find(
-    (item) => pathname === item.href || pathname.startsWith(`${item.href}/`)
-  );
+  function handleToggleSection(section: NavSection) {
+    setCollapsedSections((prev) => {
+      const next = { ...prev };
+      if (next[section]) {
+        delete next[section];
+      } else {
+        next[section] = true;
+      }
+      persistCollapsedSections(next);
+      return next;
+    });
+  }
 
   const initials = tenant.user?.fullName
     ? tenant.user.fullName
@@ -254,7 +440,10 @@ export function DashboardShell({ tenant, children }: DashboardShellProps) {
       >
         <SidebarContent
           tenant={tenant}
-          pathname={pathname}
+          activeItemId={activeItemId}
+          badges={badges}
+          collapsedSections={collapsedSections}
+          onToggleSection={handleToggleSection}
           collapsed={collapsed}
           onToggleCollapse={handleToggleCollapse}
         />
@@ -276,13 +465,16 @@ export function DashboardShell({ tenant, children }: DashboardShellProps) {
               >
                 <Menu className="h-4 w-4" />
               </SheetTrigger>
-              <SheetContent side="left" className="w-64 p-0">
+              <SheetContent side="left" className="w-72 p-0">
                 <SheetHeader className="sr-only">
                   <SheetTitle>Navigation</SheetTitle>
                 </SheetHeader>
                 <SidebarContent
                   tenant={tenant}
-                  pathname={pathname}
+                  activeItemId={activeItemId}
+                  badges={badges}
+                  collapsedSections={collapsedSections}
+                  onToggleSection={handleToggleSection}
                   onNavigate={() => setMobileOpen(false)}
                 />
               </SheetContent>
@@ -299,13 +491,16 @@ export function DashboardShell({ tenant, children }: DashboardShellProps) {
                 </>
               )}
               <h1 className="truncate font-semibold tracking-tight text-foreground">
-                {currentNav?.label ?? "DeckLedger"}
+                {activeNav?.label ?? "DeckLedger"}
               </h1>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            {pathname !== "/scanning" && (
+          <div className="flex items-center gap-1.5 sm:gap-2">
+            <GlobalSearch canMutate={canMutate} />
+            <QuickCreateMenu canMutate={canMutate} />
+
+            {pathname !== "/scanning" && pathname !== "/dashboard" && (
               <Button
                 size="sm"
                 className="hidden sm:inline-flex h-8 text-xs"

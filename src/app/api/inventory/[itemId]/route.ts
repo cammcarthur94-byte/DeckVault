@@ -36,6 +36,12 @@ const patchInventorySchema = z.object({
     ])
     .optional(),
   notes: z.string().max(240).optional(),
+  card_name: z.string().trim().min(1).max(160).optional(),
+  set_name: z.string().trim().max(160).optional(),
+  card_number: z.string().trim().max(40).optional(),
+  rarity: z.string().trim().max(80).optional(),
+  finish: z.string().trim().max(60).optional(),
+  language: z.string().trim().max(12).optional(),
 });
 
 export async function GET(

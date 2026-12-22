@@ -64,15 +64,10 @@ async function CleanupContent({ category }: { category?: string }) {
   }
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-3">
       <PageHeader
         title="Inventory Cleanup"
-        description={`${tenant.activeBusiness.name} · Work through duplicates, missing details, unassigned locations, marketplace conflicts, and missing costs.`}
-        breadcrumbs={[
-          { label: "Dashboard", href: "/dashboard" },
-          { label: "Inventory", href: "/inventory" },
-          { label: "Cleanup" },
-        ]}
+        description={`${tenant.activeBusiness.name} · Resolve duplicates, missing details, locations, marketplace conflicts, and costs in place.`}
       />
       <InventoryCleanupView report={report} initialCategory={category ?? null} />
     </div>

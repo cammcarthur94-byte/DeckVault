@@ -1,5 +1,6 @@
 export type SiftConditionField =
   | "market_value"
+  | "card_name"
   | "game"
   | "rarity"
   | "set"
@@ -8,7 +9,8 @@ export type SiftConditionField =
   | "is_holo_or_reverse"
   | "condition"
   | "edition"
-  | "confidence";
+  | "confidence"
+  | "inventory_quantity";
 
 export type SiftOperator =
   | "eq"
@@ -17,13 +19,28 @@ export type SiftOperator =
   | "gte"
   | "lt"
   | "lte"
-  | "contains";
+  | "contains"
+  | "in"
+  | "not_in"
+  | "between";
 
 export interface SiftCondition {
   field: SiftConditionField;
   operator: SiftOperator;
   value: string | number | boolean;
+  /** Extra values used by `in` / `not_in` operators. */
+  values?: Array<string | number>;
+  /** Upper bound used by the `between` operator (inclusive). */
+  valueTo?: number;
 }
+
+export interface SiftConditionGroup {
+  kind: "group";
+  logic: "AND" | "OR";
+  conditions: SiftConditionNode[];
+}
+
+export type SiftConditionNode = SiftCondition | SiftConditionGroup;
 
 export type SiftActionType =
   | "keep"
@@ -39,17 +56,21 @@ export interface SiftAction {
   value?: string | null;
 }
 
-export interface SiftRuleRecord {
-  id: string;
-  business_id?: string;
+export interface SiftRuleDraft {
+  id?: string;
   name: string;
   description: string | null;
   is_active: boolean;
   is_template: boolean;
   priority: number;
   logic_operator: "AND" | "OR";
-  conditions: SiftCondition[];
+  conditions: SiftConditionNode[];
   actions: SiftAction[];
+}
+
+export interface SiftRuleRecord extends SiftRuleDraft {
+  id: string;
+  business_id?: string;
   created_at?: string;
   updated_at?: string;
 }
@@ -68,6 +89,14 @@ export interface SiftTargetCard {
   edition: string | null;
   marketValue: number | null;
   confidenceScore: number | null;
+  inventoryQuantity?: number | null;
+}
+
+export interface SiftMatchedRule {
+  ruleId: string;
+  ruleName: string;
+  priority: number;
+  actions: SiftAction[];
 }
 
 export interface SiftEvaluationResult {
@@ -77,6 +106,10 @@ export interface SiftEvaluationResult {
   outcomeAction: SiftActionType;
   actionValue: string | null;
   allActions: SiftAction[];
+  /** Every active rule whose conditions matched this card, in priority order. */
+  matchedRules?: SiftMatchedRule[];
+  /** Metadata actions collected from all matching rules (first match wins per action type). */
+  accumulatedActions?: SiftAction[];
   safeguardTriggered: boolean;
   safeguardReason: string | null;
   isOverridden: boolean;
@@ -89,6 +122,7 @@ export interface SiftConflict {
   ruleBId: string;
   ruleBName: string;
   reason: string;
+  severity?: "error" | "warning";
 }
 
 export interface SiftSummary {
@@ -97,6 +131,89 @@ export interface SiftSummary {
   safeguardedCount: number;
   overriddenCount: number;
   unmatchedCount: number;
+}
+
+export interface SiftRuleSetVersion {
+  id: string;
+  createdAt: string;
+  label: string;
+  rules: SiftRuleDraft[];
+}
+
+export interface SiftRuleSet {
+  id: string;
+  name: string;
+  description: string;
+  isEnabled: boolean;
+  isTemplate: boolean;
+  assignedWorkflows: string[];
+  ruleIds: string[];
+  versions: SiftRuleSetVersion[];
+}
+
+export interface SiftRuleSetManifest {
+  activeSetId: string;
+  sets: SiftRuleSet[];
+}
+
+export interface SiftOption {
+  value: string;
+  label: string;
+}
+
+export interface SiftCatalogOptions {
+  games: SiftOption[];
+  sets: string[];
+  rarities: string[];
+  raritiesByGame: Record<string, string[]>;
+  finishes: string[];
+  languages: SiftOption[];
+  conditions: SiftOption[];
+  editions: string[];
+  cardNames: string[];
+  locations: SiftOption[];
+  categories: string[];
+}
+
+export interface SiftSimulationSample {
+  status?: string;
+  cardName?: string | null;
+  gameSlug?: string | null;
+  setName?: string | null;
+  rarity?: string | null;
+  language?: string | null;
+  finish?: string | null;
+  condition?: string | null;
+  edition?: string | null;
+  marketValue?: number | null;
+  confidenceScore?: number | null;
+  inventoryQuantity?: number | null;
+}
+
+export interface SiftSimulationRuleStat {
+  ruleId: string;
+  ruleName: string;
+  priority: number;
+  matchedCount: number;
+  isActive: boolean;
+  outcome: string;
+}
+
+export interface SiftSimulationResponse {
+  scope: string;
+  sourceLabel: string;
+  totalCards: number;
+  truncated: boolean;
+  summary: SiftSummary;
+  uncertainCount: number;
+  missingPriceCount: number;
+  missingDataCount: number;
+  conflicts: SiftConflict[];
+  perRule: SiftSimulationRuleStat[];
+  results: Array<{
+    card: SiftTargetCard;
+    evaluation: SiftEvaluationResult;
+  }>;
 }
 
 export const SIFT_ACTION_LABELS: Record<SiftActionType, string> = {
@@ -109,8 +226,33 @@ export const SIFT_ACTION_LABELS: Record<SiftActionType, string> = {
   assign_priority: "Assign Priority",
 };
 
+export const SIFT_TERMINAL_ACTIONS: readonly SiftActionType[] = [
+  "keep",
+  "flag_for_review",
+  "mark_as_bulk",
+];
+
+export const SIFT_METADATA_ACTIONS: readonly SiftActionType[] = [
+  "assign_location",
+  "assign_category",
+  "exclude_from_listing",
+  "assign_priority",
+];
+
+export const SIFT_DESTRUCTIVE_ACTIONS: readonly SiftActionType[] = [
+  "mark_as_bulk",
+  "exclude_from_listing",
+];
+
+export const SIFT_ACTIONS_WITH_VALUE: readonly SiftActionType[] = [
+  "assign_location",
+  "assign_category",
+  "assign_priority",
+];
+
 export const SIFT_FIELD_LABELS: Record<SiftConditionField, string> = {
   market_value: "Market Value ($)",
+  card_name: "Card Name",
   game: "Card Game",
   rarity: "Card Rarity",
   set: "Card Set",
@@ -120,4 +262,12 @@ export const SIFT_FIELD_LABELS: Record<SiftConditionField, string> = {
   condition: "Card Condition",
   edition: "Edition",
   confidence: "Recognition Confidence (0-1)",
+  inventory_quantity: "Inventory Quantity",
 };
+
+export const SIFT_WORKFLOW_OPTIONS: readonly SiftOption[] = [
+  { value: "desktop_scan", label: "Desktop Scan Batch" },
+  { value: "mobile_qr", label: "Mobile QR Scanning" },
+  { value: "bulk_intake", label: "Bulk Intake" },
+  { value: "marketplace_prep", label: "Marketplace Listing Preparation" },
+];

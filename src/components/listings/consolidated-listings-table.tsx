@@ -68,18 +68,14 @@ import type {
   MarketplaceAccountStatus,
 } from "@/lib/listings/inventory-groups";
 import { cn } from "@/lib/utils";
+import type { IssueConnectionOption } from "@/components/listings/listing-issue-sheet";
 
 type FeeEstimate = ReturnType<typeof calculateMarketplaceEstimatedFees>;
 
 interface ConsolidatedListingsTableProps {
   groups: InventoryGroup[];
   allGroupCount: number;
-  connections: Array<{
-    id: string;
-    provider: string;
-    account_identifier?: string | null;
-    shop_domain?: string | null;
-  }>;
+  connections: IssueConnectionOption[];
   conflicts: InventoryConflictSnapshot[];
   visibleColumns: ListingColumnId[];
   feeEstimateById: Map<string, FeeEstimate>;
@@ -100,6 +96,7 @@ interface ConsolidatedListingsTableProps {
     quantity: number
   ) => Promise<void>;
   onSyncItem: (inventoryItemId: string) => Promise<void>;
+  onOpenIssue: (group: InventoryGroup) => void;
 }
 
 const GROUP_STATUS_LABEL: Record<InventoryGroupStatus, string> = {
@@ -130,12 +127,6 @@ const PUBLICATION_STATUS_LABEL: Record<InventoryPublicationStatus, string> = {
   ended: "Ended",
 };
 
-const AVAILABILITY_LABEL = {
-  available: "In Stock",
-  sold_out: "Sold Out",
-  out_of_stock: "Out of Stock",
-} as const;
-
 function statusBadgeClass(status: InventoryGroupStatus): string {
   switch (status) {
     case "active":
@@ -162,19 +153,6 @@ function accountDotClass(status: MarketplaceAccountStatus): string {
       return "bg-destructive";
     default:
       return "bg-muted-foreground/60";
-  }
-}
-
-function accountBadgeBorderClass(status: MarketplaceAccountStatus): string {
-  switch (status) {
-    case "active":
-      return "border-emerald-500/25 hover:border-emerald-500/50";
-    case "syncing":
-      return "border-blue-500/30 bg-blue-500/[0.04] hover:border-blue-500/60";
-    case "needs_attention":
-      return "border-destructive/40 bg-destructive/[0.05] hover:border-destructive/70";
-    default:
-      return "border-border hover:border-muted-foreground/40";
   }
 }
 
@@ -213,7 +191,9 @@ function resolvePublicationUrl(
         ? meta.handle
         : typeof meta.productHandle === "string"
           ? meta.productHandle
-          : null;
+          : typeof meta.shopifyHandle === "string"
+            ? meta.shopifyHandle
+            : null;
     const conn = unwrapSingle(listing.connection);
     const domain =
       conn?.shop_domain ||
@@ -487,7 +467,22 @@ function ExpandedMarketplacePanel({
         <div className="flex items-start gap-2 rounded-lg border border-destructive/35 bg-destructive/5 px-3 py-2 text-xs text-destructive">
           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
           <div className="space-y-0.5">
-            {openConflicts.map((conflict) => (
+            {Array.from(
+              new Map(
+                openConflicts.map((conflict) => [
+                  `${String(conflict.conflict_type)}::${
+                    String(
+                      (conflict.details as Record<string, unknown> | null)
+                        ?.message ||
+                        (conflict.details as Record<string, unknown> | null)
+                          ?.error ||
+                        ""
+                    )
+                  }`,
+                  conflict,
+                ])
+              ).values()
+            ).map((conflict) => (
               <p key={String(conflict.id)}>
                 <span className="font-semibold">
                   {String(conflict.conflict_type).replace(/_/g, " ")}:
@@ -727,6 +722,7 @@ export function ConsolidatedListingsTable({
   onOpenBreakdown,
   onInventoryQuantitySave,
   onSyncItem,
+  onOpenIssue,
 }: ConsolidatedListingsTableProps) {
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
   const [inspectedAccount, setInspectedAccount] = useState<{
@@ -750,32 +746,33 @@ export function ConsolidatedListingsTable({
     groups.length > 0 &&
     groups.every((g) => selectedIds.has(g.inventoryItemId));
 
-  function primaryAction(group: InventoryGroup) {
-    const syncing = syncingItemIds.has(group.inventoryItemId);
-    // Only show Retry Sync for actual synchronization failures
-    if (group.hasSyncFailure) {
-      return (
-        <Button
-          size="xs"
-          variant="destructive"
-          disabled={busy || syncing}
-          onClick={() => void onSyncItem(group.inventoryItemId)}
-        >
-          {syncing ? (
-            <Loader2 className="mr-1 h-3 w-3 animate-spin" />
-          ) : (
-            <RotateCcw className="mr-1 h-3 w-3" />
-          )}
-          Retry Sync
-        </Button>
-      );
+  function handleRowClick(
+    event: React.MouseEvent<HTMLElement>,
+    group: InventoryGroup
+  ) {
+    const target = event.target as HTMLElement | null;
+    if (
+      target?.closest(
+        "button,a,input,select,textarea,label,[role='menuitem'],[role='menu']"
+      )
+    ) {
+      return;
     }
-    if (group.status === "needs_attention") {
+    if (window.getSelection()?.toString()) return;
+    toggleExpanded(group.inventoryItemId);
+  }
+
+  function primaryAction(group: InventoryGroup) {
+    if (
+      group.status === "needs_attention" ||
+      group.status === "sync_failed" ||
+      group.hasSyncFailure
+    ) {
       return (
         <Button
           size="xs"
           variant="destructive"
-          onClick={() => toggleExpanded(group.inventoryItemId)}
+          onClick={() => onOpenIssue(group)}
         >
           Fix Issue
         </Button>
@@ -855,28 +852,31 @@ export function ConsolidatedListingsTable({
               setInspectedAccount({ group, account });
             }}
             className={cn(
-              "inline-flex items-center gap-1.5 rounded-full border bg-background px-2 py-0.5 text-[11px] font-medium transition-colors hover:bg-accent",
-              accountBadgeBorderClass(account.status)
+              "inline-flex items-center gap-1 rounded-md border border-transparent bg-muted/40 px-1.5 py-0.5 text-[11px] font-medium transition-colors hover:border-border hover:bg-accent",
+              account.status === "needs_attention" &&
+                "bg-destructive/5 text-destructive"
             )}
-            title={`${account.displayLabel}${account.accountName && !account.displayLabel.includes(account.accountName) ? ` (${account.accountName})` : ""} — ${ACCOUNT_STATUS_LABEL[account.status]}`}
+            title={`${account.displayLabel}${account.accountName && !account.displayLabel.includes(account.accountName) ? ` (${account.accountName})` : ""} — ${ACCOUNT_STATUS_LABEL[account.status]}${account.listingCount > 1 ? `. ${account.listingCount} listings on this account. Click to view them.` : ". Click to view this listing."}`}
           >
             <MarketplaceIcon
               provider={asProvider(account.provider)}
               size="sm"
               className="h-3.5 w-3.5 rounded-sm shadow-none ring-0"
             />
-            <span className="max-w-[130px] truncate">{account.displayLabel}</span>
+            <span className="max-w-[90px] truncate">
+              {getProviderDisplayName(account.provider)}
+            </span>
+            {account.listingCount > 1 && (
+              <span className="text-[10px] text-muted-foreground tabular-nums">
+                ×{account.listingCount}
+              </span>
+            )}
             <span
               className={cn(
                 "h-1.5 w-1.5 shrink-0 rounded-full",
                 accountDotClass(account.status)
               )}
             />
-            {account.listingCount > 1 && (
-              <span className="rounded bg-muted px-1 text-[10px] text-muted-foreground tabular-nums">
-                ×{account.listingCount}
-              </span>
-            )}
           </button>
         ))}
         {overflow > 0 && (
@@ -895,23 +895,63 @@ export function ConsolidatedListingsTable({
     );
   }
 
+  function groupIssueReason(group: InventoryGroup): string | null {
+    if (group.hasOversellRisk) return "Oversell Risk";
+    const syncErrors = group.publications
+      .map((pub) => (pub.syncError || "").trim())
+      .filter(Boolean);
+    if (syncErrors.length > 0) {
+      for (const raw of syncErrors) {
+        const lower = raw.toLowerCase();
+        if (lower.includes("policy") || lower.includes("policies")) {
+          return "eBay Setup Required";
+        }
+        if (lower.includes("inventory item mapping")) {
+          return "Shopify Mapping Missing";
+        }
+        if (lower.includes("location")) {
+          return "Shopify Location Required";
+        }
+        if (lower.includes("already in progress")) {
+          return "Publish In Progress";
+        }
+        if (
+          lower.includes("credentials") ||
+          lower.includes("reconnect") ||
+          lower.includes("unauthorized") ||
+          lower.includes("token")
+        ) {
+          return "Reconnect Marketplace";
+        }
+      }
+      return "Sync Needs Attention";
+    }
+    if (group.hasSyncFailure) return "Sync Failed";
+    if (group.openConflictTypes.includes("sync_failure")) {
+      return "Sync Failure";
+    }
+    return null;
+  }
+
   function renderStatusCell(group: InventoryGroup) {
+    const issueReason = groupIssueReason(group);
+    const isAttention =
+      group.status === "needs_attention" ||
+      group.status === "sync_failed" ||
+      Boolean(issueReason);
     return (
-      <div className="flex flex-col items-start gap-0.5">
-        <Badge
-          variant="outline"
-          className={cn("text-[11px] font-medium", statusBadgeClass(group.status))}
-        >
-          {(group.status === "needs_attention" ||
-            group.status === "sync_failed") && (
-            <AlertTriangle className="mr-1 h-3 w-3" />
-          )}
-          {GROUP_STATUS_LABEL[group.status]}
-        </Badge>
-        <span className="text-[10px] text-muted-foreground">
-          {AVAILABILITY_LABEL[group.availabilityStatus]}
-        </span>
-      </div>
+      <Badge
+        variant="outline"
+        className={cn(
+          "max-w-full whitespace-nowrap text-[11px] font-medium",
+          statusBadgeClass(group.status)
+        )}
+        title={issueReason ?? GROUP_STATUS_LABEL[group.status]}
+      >
+        {isAttention && <AlertTriangle className="mr-1 h-3 w-3 shrink-0" />}
+        {issueReason ??
+          (isAttention ? "Needs Attention" : GROUP_STATUS_LABEL[group.status])}
+      </Badge>
     );
   }
 
@@ -993,7 +1033,7 @@ export function ConsolidatedListingsTable({
     <>
       {/* Desktop Table */}
       <div className="hidden overflow-x-auto rounded-xl border bg-card shadow-xs lg:block">
-        <table className="w-full min-w-[880px] text-sm">
+        <table className="w-full min-w-[760px] text-sm">
           <thead className="border-b bg-muted/40 text-xs text-muted-foreground">
             <tr>
               <th className="w-10 px-3 py-2.5 text-left">
@@ -1006,17 +1046,17 @@ export function ConsolidatedListingsTable({
                 />
               </th>
               {hasColumn("card") && (
-                <th className="min-w-[260px] px-3 py-2.5 text-left font-medium">
+                <th className="min-w-[220px] px-3 py-2.5 text-left font-medium">
                   Card
                 </th>
               )}
               {hasColumn("quantity") && (
-                <th className="w-[100px] px-3 py-2.5 text-left font-medium">
+                <th className="w-[84px] px-3 py-2.5 text-left font-medium">
                   Available
                 </th>
               )}
               {hasColumn("marketplace") && (
-                <th className="min-w-[220px] px-3 py-2.5 text-left font-medium">
+                <th className="min-w-[170px] px-3 py-2.5 text-left font-medium">
                   Marketplaces
                 </th>
               )}
@@ -1057,12 +1097,12 @@ export function ConsolidatedListingsTable({
                 <th className="px-3 py-2.5 text-left font-medium">Template</th>
               )}
               {hasColumn("status") && (
-                <th className="w-[140px] px-3 py-2.5 text-left font-medium">
+                <th className="w-[128px] px-3 py-2.5 text-left font-medium">
                   Status
                 </th>
               )}
               {hasColumn("actions") && (
-                <th className="w-[145px] px-3 py-2.5 text-right font-medium">
+                <th className="w-[120px] px-3 py-2.5 text-right font-medium">
                   Actions
                 </th>
               )}
@@ -1140,8 +1180,9 @@ export function ConsolidatedListingsTable({
                 return (
                   <Fragment key={group.inventoryItemId}>
                     <tr
+                      onClick={(e) => handleRowClick(e, group)}
                       className={cn(
-                        "border-b align-middle transition-colors hover:bg-muted/25",
+                        "cursor-pointer border-b align-middle transition-colors hover:bg-muted/25",
                         expanded && "bg-muted/20",
                         selected && "bg-primary/[0.03]",
                         group.hasOversellRisk && "bg-destructive/[0.03]"
@@ -1474,8 +1515,9 @@ export function ConsolidatedListingsTable({
             return (
               <div
                 key={group.inventoryItemId}
+                onClick={(e) => handleRowClick(e, group)}
                 className={cn(
-                  "rounded-xl border bg-card p-3 shadow-xs",
+                  "cursor-pointer rounded-xl border bg-card p-3 shadow-xs",
                   group.hasOversellRisk && "border-destructive/40"
                 )}
               >
@@ -1592,7 +1634,26 @@ export function ConsolidatedListingsTable({
                   {inspectedAccount.group.inventory.card_name} ·{" "}
                   {inspectedAccount.account.listingCount} listing
                   {inspectedAccount.account.listingCount === 1 ? "" : "s"} in
-                  this connected account
+                  this connected account.{" "}
+                  {(() => {
+                    const pubs = inspectedAccount.account.publications;
+                    const distinct = new Set(
+                      pubs.map((pub) => {
+                        const row = pub.listing as unknown as ListingRow & {
+                          external_product_id?: string | null;
+                        };
+                        return (
+                          row.external_listing_id ||
+                          row.external_product_id ||
+                          pub.listingId
+                        );
+                      })
+                    ).size;
+                    const duplicates = pubs.length - distinct;
+                    return duplicates > 0
+                      ? `${distinct} distinct external listing${distinct === 1 ? "" : "s"} and ${duplicates} duplicate record${duplicates === 1 ? "" : "s"} for the same listing.`
+                      : "Each row is a separate external listing.";
+                  })()}
                 </DialogDescription>
               </DialogHeader>
 

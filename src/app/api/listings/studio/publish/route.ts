@@ -28,7 +28,36 @@ const studioPublishItemSchema = z.object({
   title: z.string().trim().min(2).max(255),
   listingPrice: z.number().positive("Listing price must be greater than $0.00"),
   quantity: z.number().int().min(1).max(10000),
+  templateId: z.string().trim().max(80).optional(),
   templateName: z.string().trim().max(160).optional(),
+  description: z.string().max(5000).optional(),
+  descriptionHtml: z.string().max(30000).optional(),
+  productType: z.string().trim().max(160).optional(),
+  vendor: z.string().trim().max(160).optional(),
+  tags: z.array(z.string().trim().min(1).max(80)).max(80).optional(),
+  seoTitle: z.string().trim().max(300).optional(),
+  seoDescription: z.string().trim().max(500).optional(),
+  categoryHint: z.string().trim().max(120).optional(),
+  itemSpecifics: z
+    .array(
+      z.object({
+        name: z.string().trim().min(1).max(80),
+        value: z.string().trim().min(1).max(300),
+      })
+    )
+    .max(30)
+    .optional(),
+  conditionDescription: z.string().trim().max(500).optional(),
+  shippingPolicyId: z.string().trim().max(160).optional(),
+  returnPolicyId: z.string().trim().max(160).optional(),
+  paymentPolicyId: z.string().trim().max(160).optional(),
+  listingFormat: z.enum(["fixed_price", "auction", "storefront"]).optional(),
+  productStatus: z.enum(["active", "draft"]).optional(),
+  collections: z.array(z.string().trim().min(1).max(80)).max(40).optional(),
+  inventoryTracking: z.boolean().optional(),
+  // Explicit user confirmation is required to create an additional listing
+  // when the same inventory item is already active on this account.
+  allowAdditionalListing: z.boolean().optional(),
 });
 
 const studioPublishBatchSchema = z.object({
@@ -84,33 +113,79 @@ export async function POST(request: Request) {
     new Set(parsed.data.items.map((i) => i.connectionId))
   );
 
-  const [{ data: invRows }, { data: connRows }, { data: existingRows }] =
-    await Promise.all([
-      supabase
-        .from("inventory_items")
-        .select("*, card_catalog:card_catalog(image_url)")
-        .eq("business_id", businessId)
-        .in("id", invIds),
-      supabase
-        .from("marketplace_connections")
-        .select("*")
-        .eq("business_id", businessId)
-        .in("id", connIds),
-      supabase
-        .from("marketplace_listings")
-        .select(
-          "id, connection_id, inventory_item_id, status, external_listing_id, metadata"
-        )
-        .eq("business_id", businessId)
-        .in("inventory_item_id", invIds)
-        .in("connection_id", connIds),
-    ]);
+  const [
+    { data: invRows },
+    { data: connRows },
+    { data: existingRows },
+    { data: activeItemRows },
+  ] = await Promise.all([
+    supabase
+      .from("inventory_items")
+      .select("*, card_catalog:card_catalog(image_url)")
+      .eq("business_id", businessId)
+      .in("id", invIds),
+    supabase
+      .from("marketplace_connections")
+      .select("*")
+      .eq("business_id", businessId)
+      .in("id", connIds),
+    supabase
+      .from("marketplace_listings")
+      .select(
+        "id, connection_id, inventory_item_id, status, external_listing_id, metadata"
+      )
+      .eq("business_id", businessId)
+      .in("inventory_item_id", invIds)
+      .in("connection_id", connIds),
+    // All active listings for these items across every connected account, so
+    // shared stock is not allocated twice across marketplaces.
+    supabase
+      .from("marketplace_listings")
+      .select(
+        "id, connection_id, inventory_item_id, quantity, status, external_listing_id"
+      )
+      .eq("business_id", businessId)
+      .in("inventory_item_id", invIds)
+      .eq("status", "active"),
+  ]);
+  const activeListingsByItem = new Map<
+    string,
+    Array<{ id: string; connection_id: string; quantity: number }>
+  >();
+  for (const row of activeItemRows ?? []) {
+    const id = String(row.inventory_item_id ?? "");
+    if (!id) continue;
+    const list = activeListingsByItem.get(id) ?? [];
+    list.push({
+      id: String(row.id),
+      connection_id: String(row.connection_id),
+      quantity: Math.max(0, Math.floor(Number(row.quantity ?? 0) || 0)),
+    });
+    activeListingsByItem.set(id, list);
+  }
+  const batchAllocatedByItem = new Map<string, number>();
 
   const invMap = new Map((invRows ?? []).map((r) => [r.id, r]));
   const connMap = new Map((connRows ?? []).map((c) => [c.id, c]));
-  const existingMap = new Map(
-    (existingRows ?? []).map((l) => [`${l.connection_id}:${l.inventory_item_id}`, l])
-  );
+  // Prefer active/publishing rows with external IDs if duplicate DB rows exist
+  const existingMap = new Map<
+    string,
+    NonNullable<typeof existingRows>[number]
+  >();
+  for (const row of existingRows ?? []) {
+    const key = `${row.connection_id}:${row.inventory_item_id}`;
+    const prev = existingMap.get(key);
+    if (!prev) {
+      existingMap.set(key, row);
+      continue;
+    }
+    const rank = (r: NonNullable<typeof existingRows>[number]) =>
+      (r.status === "active" ? 100 : r.status === "publishing" ? 80 : 10) +
+      (r.external_listing_id ? 20 : 0);
+    if (rank(row) > rank(prev)) {
+      existingMap.set(key, row);
+    }
+  }
 
   // Cache remaining listing limits per connection in this batch
   const remainingByConn = new Map<string, number | null>();
@@ -127,6 +202,7 @@ export async function POST(request: Request) {
   }
 
   const results: StudioPublishItemOutcome[] = [];
+  const processedKeys = new Set<string>();
 
   for (const entry of parsed.data.items) {
     const inv = invMap.get(entry.inventoryItemId);
@@ -182,10 +258,11 @@ export async function POST(request: Request) {
       continue;
     }
 
-    // Duplicate prevention: never double-publish an already active listing on retry
+    // Duplicate prevention: never double-publish an already active, publishing,
+    // or already-processed (in this batch) inventory item/account pair.
     const dupKey = `${conn.id}:${inv.id}`;
-    const existing = existingMap.get(dupKey);
-    if (existing && existing.status === "active") {
+    if (processedKeys.has(dupKey)) {
+      const prev = existingMap.get(dupKey);
       results.push({
         inventoryItemId: inv.id,
         connectionId: conn.id,
@@ -193,12 +270,83 @@ export async function POST(request: Request) {
         cardName: inv.card_name,
         sku: inv.sku,
         status: "skipped_duplicate",
-        listingId: existing.id,
-        externalListingId: existing.external_listing_id,
-        error: "Already live on this marketplace (duplicate prevented).",
+        listingId: prev?.id ?? null,
+        externalListingId: prev?.external_listing_id ?? null,
+        error: "Duplicate publish request in this batch skipped.",
         retryable: false,
       });
       continue;
+    }
+    processedKeys.add(dupKey);
+    const existing = existingMap.get(dupKey);
+    const allowAdditionalListing = entry.allowAdditionalListing === true;
+    if (
+      existing &&
+      (existing.status === "active" || existing.status === "publishing")
+    ) {
+      if (!allowAdditionalListing) {
+        results.push({
+          inventoryItemId: inv.id,
+          connectionId: conn.id,
+          provider: conn.provider,
+          cardName: inv.card_name,
+          sku: inv.sku,
+          status: "skipped_duplicate",
+          listingId: existing.id,
+          externalListingId: existing.external_listing_id,
+          error: "Already live on this marketplace (duplicate prevented).",
+          retryable: false,
+        });
+        continue;
+      }
+      if (existing.status === "publishing") {
+        results.push({
+          inventoryItemId: inv.id,
+          connectionId: conn.id,
+          provider: conn.provider,
+          cardName: inv.card_name,
+          sku: inv.sku,
+          status: "failed",
+          error:
+            "A publish request for this listing is already in progress. Wait and retry.",
+          retryable: true,
+        });
+        continue;
+      }
+    }
+
+    // Shared-stock guard for live listings: do not advertise stock that is
+    // already allocated to other active listings for this inventory item.
+    const isLivePublish =
+      parsed.data.mode === "publish" && conn.status === "connected";
+    if (isLivePublish) {
+      const activeForItem = activeListingsByItem.get(inv.id) ?? [];
+      const allocatedToOthers = activeForItem
+        .filter((row) =>
+          allowAdditionalListing ? true : row.connection_id !== conn.id
+        )
+        .reduce((sum, row) => sum + row.quantity, 0);
+      const batchAllocated = batchAllocatedByItem.get(inv.id) ?? 0;
+      const unallocated = Math.max(
+        0,
+        available - allocatedToOthers - batchAllocated
+      );
+      if (entry.quantity > unallocated) {
+        results.push({
+          inventoryItemId: inv.id,
+          connectionId: conn.id,
+          provider: conn.provider,
+          cardName: inv.card_name,
+          sku: inv.sku,
+          status: "failed",
+          error:
+            unallocated <= 0
+              ? `All ${available} available unit${available === 1 ? " is" : "s are"} already advertised by active listings. Reduce an existing listing quantity or add stock before publishing another listing.`
+              : `Requested qty (${entry.quantity}) exceeds unallocated stock (${unallocated}). Other active listings already advertise ${allocatedToOthers + batchAllocated} of ${available} available.`,
+          retryable: false,
+        });
+        continue;
+      }
     }
 
     // Enforce listing limits
@@ -243,15 +391,41 @@ export async function POST(request: Request) {
     const resolvedImage = inv.image_url ?? catRef?.image_url ?? null;
     const currency = inv.currency || tenant.activeBusiness.base_currency || "USD";
 
-    // Upsert/create local marketplace_listings row idempotently
-    let listingId: string | null = existing?.id ?? null;
+    // Upsert/create local marketplace_listings row idempotently. When the
+    // user explicitly confirms an additional listing, keep the existing active
+    // row intact and stage a separate new listing row.
+    const creatingAdditional =
+      allowAdditionalListing && existing?.status === "active";
+    let listingId: string | null = creatingAdditional
+      ? null
+      : existing?.id ?? null;
     const previousMeta =
       existing && existing.metadata && typeof existing.metadata === "object"
         ? (existing.metadata as Record<string, unknown>)
         : {};
-    const nextMeta = entry.templateName
-      ? { ...previousMeta, listingTemplateName: entry.templateName }
-      : previousMeta;
+    const nextMeta = {
+      ...previousMeta,
+      ...(entry.templateId ? { listingTemplateId: entry.templateId } : {}),
+      ...(entry.templateName
+        ? { listingTemplateName: entry.templateName }
+        : {}),
+      ...(entry.description
+        ? { listingDescription: entry.description.slice(0, 5000) }
+        : {}),
+      ...(entry.itemSpecifics && entry.itemSpecifics.length > 0
+        ? { listingItemSpecifics: entry.itemSpecifics }
+        : {}),
+      ...(entry.collections && entry.collections.length > 0
+        ? { listingCollections: entry.collections }
+        : {}),
+      ...(creatingAdditional
+        ? {
+            additionalListingConfirmed: true,
+            additionalListingOf: existing?.id ?? null,
+            additionalListingConfirmedAt: new Date().toISOString(),
+          }
+        : {}),
+    };
 
     if (listingId) {
       await supabase
@@ -262,7 +436,7 @@ export async function POST(request: Request) {
           quantity: entry.quantity,
           currency,
           last_error: null,
-          ...(entry.templateName ? { metadata: nextMeta } : {}),
+          metadata: nextMeta,
         })
         .eq("id", listingId)
         .eq("business_id", businessId);
@@ -281,7 +455,7 @@ export async function POST(request: Request) {
           status: "draft",
           metadata: nextMeta,
         })
-        .select("id")
+        .select("id, connection_id, inventory_item_id, status, external_listing_id, metadata")
         .single();
 
       if (createErr || !created) {
@@ -298,6 +472,7 @@ export async function POST(request: Request) {
         continue;
       }
       listingId = created.id;
+      existingMap.set(dupKey, created);
     }
 
     // Draft-only mode OR CSV-only/disconnected marketplace: stage draft cleanly
@@ -361,6 +536,16 @@ export async function POST(request: Request) {
           currency,
           image_url: resolvedImage,
         };
+        const hasTemplateContent = Boolean(
+          entry.description ||
+            entry.descriptionHtml ||
+            entry.categoryHint ||
+            entry.itemSpecifics?.length ||
+            entry.conditionDescription ||
+            entry.shippingPolicyId ||
+            entry.returnPolicyId ||
+            entry.paymentPolicyId
+        );
         const out = await publishSingleEbayListingRow(supabase, {
           businessId,
           connection: conn as MarketplaceConnectionRecord,
@@ -376,6 +561,21 @@ export async function POST(request: Request) {
             marketplace_id: null,
           },
           inventoryItem: invForPublish,
+          ...(hasTemplateContent
+            ? {
+                contentOverride: {
+                  title: entry.title.slice(0, 80),
+                  descriptionHtml: entry.descriptionHtml,
+                  description: entry.description,
+                  categoryId: entry.categoryHint,
+                  itemSpecifics: entry.itemSpecifics,
+                  conditionDescription: entry.conditionDescription,
+                  shippingPolicyId: entry.shippingPolicyId,
+                  returnPolicyId: entry.returnPolicyId,
+                  paymentPolicyId: entry.paymentPolicyId,
+                },
+              }
+            : {}),
         });
         ok = out.ok;
         extId = out.listingId ?? out.offerId ?? null;
@@ -387,12 +587,27 @@ export async function POST(request: Request) {
           conn.id,
           inv.id,
           {
-            status: "ACTIVE",
+            status: entry.productStatus === "draft" ? "DRAFT" : "ACTIVE",
             overridePrice: entry.listingPrice,
+            existingListingId: listingId,
+            allowAdditionalListing: creatingAdditional,
+            contentOverride: {
+              title: entry.title,
+              descriptionHtml: entry.descriptionHtml,
+              description: entry.description,
+              seoTitle: entry.seoTitle,
+              seoDescription: entry.seoDescription,
+              productType: entry.productType,
+              vendor: entry.vendor,
+              tags: entry.tags,
+            },
           }
         );
         ok = out.ok;
         extId = out.shopifyProductId ?? null;
+        if (out.listingId) {
+          listingId = out.listingId;
+        }
         errMsg = out.error ?? null;
       } else if (conn.provider === "square") {
         const card: DeckLedgerCardForSquare = {
@@ -521,16 +736,20 @@ export async function POST(request: Request) {
       }
 
       if (ok) {
-        await supabase
-          .from("marketplace_listings")
-          .update({
-            status: "active",
-            external_listing_id: extId,
-            last_synced_at: new Date().toISOString(),
-            last_error: null,
-          })
-          .eq("id", listingId)
-          .eq("business_id", businessId);
+        // Shopify workflow already persisted canonical external_product_id,
+        // external_variant_id, and metadata.shopifyInventoryItemId onto listingId.
+        if (conn.provider !== "shopify") {
+          await supabase
+            .from("marketplace_listings")
+            .update({
+              status: "active",
+              external_listing_id: extId,
+              last_synced_at: new Date().toISOString(),
+              last_error: null,
+            })
+            .eq("id", listingId)
+            .eq("business_id", businessId);
+        }
 
         await supabase
           .from("inventory_items")
@@ -541,6 +760,18 @@ export async function POST(request: Request) {
         if (rem !== null && rem !== undefined) {
           remainingByConn.set(conn.id, rem - 1);
         }
+        batchAllocatedByItem.set(
+          inv.id,
+          (batchAllocatedByItem.get(inv.id) ?? 0) + entry.quantity
+        );
+        activeListingsByItem.set(inv.id, [
+          ...(activeListingsByItem.get(inv.id) ?? []),
+          {
+            id: String(listingId ?? ""),
+            connection_id: conn.id,
+            quantity: entry.quantity,
+          },
+        ]);
 
         results.push({
           inventoryItemId: inv.id,

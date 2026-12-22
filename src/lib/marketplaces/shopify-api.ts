@@ -625,6 +625,246 @@ export async function fetchShopifyProducts(
   return { ok: true, data: res.data.products.nodes };
 }
 
+export interface ShopifyProductMappingResult {
+  productId: string;
+  handle: string;
+  status: string;
+  variantId: string | null;
+  inventoryItemId: string | null;
+  sku: string | null;
+  tracked: boolean;
+  inventoryQuantity: number | null;
+  locationIds: string[];
+}
+
+/**
+ * Fetches authoritative Shopify product, variant, inventory item, and location
+ * mappings for an existing Shopify product GID without mutating anything.
+ */
+export async function fetchShopifyProductMapping(
+  shopDomain: string,
+  accessToken: string,
+  productId: string,
+  preferredSku?: string | null,
+  fetchImpl?: FetchLike
+): Promise<ShopifyApiResult<ShopifyProductMappingResult | null>> {
+  const res = await shopifyGraphql<{
+    product: {
+      id: string;
+      handle: string;
+      status: string;
+      variants?: {
+        nodes?: Array<{
+          id: string;
+          sku: string | null;
+          inventoryQuantity?: number | null;
+          inventoryItem?: {
+            id: string;
+            tracked: boolean;
+            inventoryLevels?: {
+              nodes?: Array<{
+                location?: { id: string } | null;
+              }>;
+            } | null;
+          } | null;
+        }>;
+      };
+    } | null;
+  }>(
+    shopDomain,
+    accessToken,
+    `query InspectShopifyProductMapping($id: ID!) {
+      product(id: $id) {
+        id
+        handle
+        status
+        variants(first: 25) {
+          nodes {
+            id
+            sku
+            inventoryQuantity
+            inventoryItem {
+              id
+              tracked
+              inventoryLevels(first: 10) {
+                nodes {
+                  location { id }
+                }
+              }
+            }
+          }
+        }
+      }
+    }`,
+    { id: productId },
+    fetchImpl
+  );
+
+  if (!res.ok) {
+    return { ok: false, error: res.error };
+  }
+  const prod = res.data?.product;
+  if (!prod) {
+    return { ok: true, data: null };
+  }
+
+  const variants = prod.variants?.nodes ?? [];
+  const normSku = (preferredSku || "").trim().toLowerCase();
+  const matchedVariant =
+    (normSku
+      ? variants.find((v) => (v.sku || "").trim().toLowerCase() === normSku)
+      : null) ??
+    (variants.length === 1 ? variants[0] : null);
+
+  if (!matchedVariant) {
+    return {
+      ok: true,
+      data: {
+        productId: prod.id,
+        handle: prod.handle,
+        status: prod.status,
+        variantId: null,
+        inventoryItemId: null,
+        sku: null,
+        tracked: false,
+        inventoryQuantity: null,
+        locationIds: [],
+      },
+    };
+  }
+
+  const locationIds = (
+    matchedVariant.inventoryItem?.inventoryLevels?.nodes ?? []
+  )
+    .map((node) => node.location?.id)
+    .filter((id): id is string => Boolean(id));
+
+  return {
+    ok: true,
+    data: {
+      productId: prod.id,
+      handle: prod.handle,
+      status: prod.status,
+      variantId: matchedVariant.id,
+      inventoryItemId: matchedVariant.inventoryItem?.id ?? null,
+      sku: matchedVariant.sku ?? null,
+      tracked: Boolean(matchedVariant.inventoryItem?.tracked),
+      inventoryQuantity:
+        typeof matchedVariant.inventoryQuantity === "number"
+          ? matchedVariant.inventoryQuantity
+          : null,
+      locationIds,
+    },
+  };
+}
+
+/**
+ * Looks up an existing Shopify product variant by exact SKU.
+ * Returns a match ONLY when a single unambiguous exact-SKU variant exists.
+ * Never guesses when multiple variants share a SKU or no exact match is found.
+ */
+export async function findShopifyProductBySku(
+  shopDomain: string,
+  accessToken: string,
+  sku: string,
+  fetchImpl?: FetchLike
+): Promise<
+  ShopifyApiResult<{
+    match: ShopifyProductMappingResult | null;
+    ambiguousCount: number;
+  }>
+> {
+  const trimmedSku = sku.trim();
+  if (!trimmedSku) {
+    return { ok: true, data: { match: null, ambiguousCount: 0 } };
+  }
+  const escaped = trimmedSku.replace(/["\\]/g, "");
+  const res = await shopifyGraphql<{
+    productVariants: {
+      nodes: Array<{
+        id: string;
+        sku: string | null;
+        inventoryQuantity?: number | null;
+        product?: { id: string; handle: string; status: string } | null;
+        inventoryItem?: {
+          id: string;
+          tracked: boolean;
+          inventoryLevels?: {
+            nodes?: Array<{ location?: { id: string } | null }>;
+          } | null;
+        } | null;
+      }>;
+    };
+  }>(
+    shopDomain,
+    accessToken,
+    `query FindVariantByExactSku($query: String!) {
+      productVariants(first: 10, query: $query) {
+        nodes {
+          id
+          sku
+          inventoryQuantity
+          product { id handle status }
+          inventoryItem {
+            id
+            tracked
+            inventoryLevels(first: 10) {
+              nodes {
+                location { id }
+              }
+            }
+          }
+        }
+      }
+    }`,
+    { query: `sku:"${escaped}"` },
+    fetchImpl
+  );
+
+  if (!res.ok || !res.data?.productVariants) {
+    return { ok: false, error: res.error };
+  }
+
+  const exactMatches = res.data.productVariants.nodes.filter(
+    (node) =>
+      (node.sku || "").trim().toLowerCase() === trimmedSku.toLowerCase() &&
+      Boolean(node.product?.id)
+  );
+
+  if (exactMatches.length === 0) {
+    return { ok: true, data: { match: null, ambiguousCount: 0 } };
+  }
+  if (exactMatches.length > 1) {
+    return { ok: true, data: { match: null, ambiguousCount: exactMatches.length } };
+  }
+
+  const found = exactMatches[0];
+  const locationIds = (found.inventoryItem?.inventoryLevels?.nodes ?? [])
+    .map((n) => n.location?.id)
+    .filter((id): id is string => Boolean(id));
+
+  return {
+    ok: true,
+    data: {
+      ambiguousCount: 1,
+      match: {
+        productId: found.product!.id,
+        handle: found.product!.handle,
+        status: found.product!.status,
+        variantId: found.id,
+        inventoryItemId: found.inventoryItem?.id ?? null,
+        sku: found.sku ?? null,
+        tracked: Boolean(found.inventoryItem?.tracked),
+        inventoryQuantity:
+          typeof found.inventoryQuantity === "number"
+            ? found.inventoryQuantity
+            : null,
+        locationIds,
+      },
+    },
+  };
+}
+
 export async function createShopifyCardProduct(
   shopDomain: string,
   accessToken: string,
@@ -1014,6 +1254,146 @@ export async function updateShopifyCardProduct(
       inventoryItemId: resolvedInventoryItemId,
       handle: updRes.data.productUpdate.product.handle,
       status: updRes.data.productUpdate.product.status,
+    },
+  };
+}
+
+/**
+ * Price-only update for an existing Shopify product variant.
+ * Never creates products, changes inventory quantities, or rewrites content.
+ */
+export async function updateShopifyVariantPrice(
+  shopDomain: string,
+  accessToken: string,
+  input: { productId: string; variantId: string; price: number; currency?: string },
+  fetchImpl?: FetchLike
+): Promise<ShopifyApiResult<{ productId: string; variantId: string; price: string }>> {
+  const price = Number(input.price);
+  if (!Number.isFinite(price) || price <= 0) {
+    return {
+      ok: false,
+      error: {
+        status: 400,
+        code: "INVALID_PRICE",
+        message: "Price must be a positive number.",
+        retryable: false,
+      },
+    };
+  }
+  if (!input.productId || !input.variantId) {
+    return {
+      ok: false,
+      error: {
+        status: 400,
+        code: "MISSING_SHOPIFY_IDS",
+        message: "Shopify product and variant IDs are required to update an existing listing price.",
+        retryable: false,
+      },
+    };
+  }
+
+  const priceString = price.toFixed(2);
+  const res = await shopifyGraphql<{
+    productVariantsBulkUpdate: {
+      productVariants: Array<{ id: string; price: string }>;
+      userErrors: Array<{ field?: string[]; message: string }>;
+    };
+  }>(
+    shopDomain,
+    accessToken,
+    `mutation UpdateVariantPrice($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
+      productVariantsBulkUpdate(productId: $productId, variants: $variants) {
+        productVariants { id price }
+        userErrors { field message }
+      }
+    }`,
+    {
+      productId: input.productId,
+      variants: [{ id: input.variantId, price: priceString }],
+    },
+    fetchImpl
+  );
+
+  if (!res.ok || !res.data?.productVariantsBulkUpdate) {
+    return { ok: false, error: res.error };
+  }
+  const errs = res.data.productVariantsBulkUpdate.userErrors ?? [];
+  const updated = res.data.productVariantsBulkUpdate.productVariants?.[0];
+  if (errs.length > 0 || !updated) {
+    return {
+      ok: false,
+      error: {
+        status: 422,
+        code: "SHOPIFY_PRICE_UPDATE_ERROR",
+        message:
+          errs.map((e) => e.message).join("; ") ||
+          "Shopify did not confirm the variant price update.",
+        retryable: false,
+      },
+    };
+  }
+
+  return {
+    ok: true,
+    data: { productId: input.productId, variantId: updated.id, price: updated.price },
+  };
+}
+
+/**
+ * Archives a Shopify product so it is no longer purchasable while preserving
+ * the product record, orders, and analytics. Never hard-deletes a product.
+ */
+export async function archiveShopifyProduct(
+  shopDomain: string,
+  accessToken: string,
+  productId: string,
+  fetchImpl?: FetchLike
+): Promise<ShopifyApiResult<{ productId: string; status: string }>> {
+  const res = await shopifyGraphql<{
+    productUpdate: {
+      product: { id: string; status: string } | null;
+      userErrors: Array<{ field?: string[]; message: string }>;
+    };
+  }>(
+    shopDomain,
+    accessToken,
+    `mutation ArchiveCardProduct($product: ProductUpdateInput!) {
+      productUpdate(product: $product) {
+        product { id status }
+        userErrors { field message }
+      }
+    }`,
+    {
+      product: {
+        id: productId,
+        status: "ARCHIVED",
+      },
+    },
+    fetchImpl
+  );
+
+  if (!res.ok || !res.data?.productUpdate) {
+    return { ok: false, error: res.error };
+  }
+  const errs = res.data.productUpdate.userErrors ?? [];
+  if (errs.length > 0 || !res.data.productUpdate.product) {
+    return {
+      ok: false,
+      error: {
+        status: 422,
+        code: "SHOPIFY_PRODUCT_ARCHIVE_ERROR",
+        message:
+          errs.map((e) => e.message).join("; ") ||
+          "Shopify did not confirm the product archive.",
+        retryable: false,
+      },
+    };
+  }
+  return {
+    ok: true,
+    data: {
+      productId: res.data.productUpdate.product.id,
+      status: res.data.productUpdate.product.status,
     },
   };
 }

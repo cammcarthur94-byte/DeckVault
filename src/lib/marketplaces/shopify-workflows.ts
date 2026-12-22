@@ -1,4 +1,5 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { allocateSharedListingStock } from "@/lib/inventory/listing-allocation";
 import { normalizeShopifyOrder } from "@/lib/inventory/order-events";
 import { processMarketplaceOrder } from "@/lib/inventory/order-processing";
 import { decryptMarketplaceToken } from "@/lib/marketplaces/crypto";
@@ -6,14 +7,17 @@ import { saveEncryptedCredentials } from "@/lib/marketplaces/credentials";
 import {
   buildShopifyCardProductPayload,
   type DeckLedgerCardForShopify,
+  type ShopifyCardProductPayload,
 } from "@/lib/marketplaces/shopify";
 import type { CustomListingTemplateOverrides } from "@/lib/marketplaces/listing-templates";
 import {
   createShopifyCardProduct,
   fetchShopifyLocations,
   fetchShopifyOrders,
+  fetchShopifyProductMapping,
   fetchShopifyPublications,
   fetchShopifyShopInfo,
+  findShopifyProductBySku,
   publishShopifyProductToPublications,
   refreshShopifyAccessToken,
   setShopifyInventoryQuantity,
@@ -22,6 +26,52 @@ import {
   type ShopifyLocation,
   type ShopifyPublication,
 } from "@/lib/marketplaces/shopify-api";
+
+function plainTextToShopifyHtml(text: string): string {
+  const escaped = text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+  return `<p>${escaped.replace(/\r?\n/g, "<br />")}</p>`;
+}
+
+function applyShopifyContentOverride(
+  payload: ShopifyCardProductPayload,
+  override?: {
+    title?: string;
+    description?: string;
+    descriptionHtml?: string;
+    seoTitle?: string;
+    seoDescription?: string;
+    productType?: string;
+    vendor?: string;
+    tags?: string[];
+  }
+): ShopifyCardProductPayload {
+  if (!override) return payload;
+  const title = override.title?.trim();
+  const descriptionHtml =
+    override.descriptionHtml?.trim() ||
+    (override.description?.trim()
+      ? plainTextToShopifyHtml(override.description.trim())
+      : "");
+  return {
+    ...payload,
+    ...(title ? { title } : {}),
+    ...(descriptionHtml ? { descriptionHtml } : {}),
+    ...(override.seoTitle?.trim() ? { seoTitle: override.seoTitle.trim() } : {}),
+    ...(override.seoDescription?.trim()
+      ? { seoDescription: override.seoDescription.trim() }
+      : {}),
+    ...(override.productType?.trim()
+      ? { productType: override.productType.trim() }
+      : {}),
+    ...(override.vendor?.trim() ? { vendor: override.vendor.trim() } : {}),
+    ...(override.tags && override.tags.length > 0
+      ? { tags: override.tags.map((t) => t.trim()).filter(Boolean) }
+      : {}),
+  };
+}
 
 function isPublicationsScopeError(
   error?: { code?: string; message?: string } | null
@@ -323,6 +373,18 @@ export async function publishInventoryItemToShopify(
     status?: "ACTIVE" | "DRAFT";
     overridePrice?: number | null;
     locationId?: string | null;
+    existingListingId?: string | null;
+    allowAdditionalListing?: boolean;
+    contentOverride?: {
+      title?: string;
+      description?: string;
+      descriptionHtml?: string;
+      seoTitle?: string;
+      seoDescription?: string;
+      productType?: string;
+      vendor?: string;
+      tags?: string[];
+    };
   } = {},
   fetchImpl?: FetchLike
 ): Promise<{
@@ -382,33 +444,246 @@ export async function publishInventoryItemToShopify(
     (settings.listingTemplate as CustomListingTemplateOverrides | undefined) ??
     null;
 
-  const payload = buildShopifyCardProductPayload(
-    {
-      ...(item as DeckLedgerCardForShopify),
-      image_url: resolvedImageUrl,
-    },
-    options.overridePrice,
-    templateOverrides
+  const payload = applyShopifyContentOverride(
+    buildShopifyCardProductPayload(
+      {
+        ...(item as DeckLedgerCardForShopify),
+        image_url: resolvedImageUrl,
+      },
+      options.overridePrice,
+      templateOverrides
+    ),
+    options.contentOverride
   );
 
-  // Deduplication check: check marketplace_listings OR existing Shopify GID on inventory_items
-  const { data: existingListing } = await supabase
+  // Deduplication check: query all rows for this exact (connection_id, inventory_item_id)
+  // without .maybeSingle() so pre-existing duplicate rows never cause null fallback.
+  const { data: existingRows } = await supabase
     .from("marketplace_listings")
     .select(
-      "id, external_listing_id, external_product_id, external_variant_id, metadata"
+      "id, status, external_listing_id, external_product_id, external_variant_id, metadata, updated_at"
     )
     .eq("business_id", businessId)
     .eq("inventory_item_id", inventoryItemId)
     .eq("connection_id", connectionId)
-    .maybeSingle();
+    .neq("status", "ended")
+    .order("updated_at", { ascending: false })
+    .limit(10);
 
-  const existingShopifyProductId =
-    existingListing?.external_product_id ||
-    existingListing?.external_listing_id ||
-    (typeof item.marketplace_listing_id === "string" &&
-    item.marketplace_listing_id.startsWith("gid://shopify/Product/")
-      ? item.marketplace_listing_id
+  const candidates = existingRows ?? [];
+  let claimedByUs = false;
+  const rowWithShopifyId =
+    candidates.find(
+      (r) =>
+        (typeof r.external_product_id === "string" &&
+          r.external_product_id.startsWith("gid://shopify/Product/")) ||
+        (typeof r.external_listing_id === "string" &&
+          r.external_listing_id.startsWith("gid://shopify/Product/"))
+    ) ?? null;
+
+  const canonicalExisting =
+    rowWithShopifyId ??
+    (options.existingListingId
+      ? candidates.find((r) => r.id === options.existingListingId) ?? null
+      : null) ??
+    candidates[0] ??
+    null;
+
+  // An intentional additional listing must not reuse or overwrite the existing
+  // canonical row. It gets its own claim row only when the caller explicitly
+  // confirmed it (never on a normal publish/retry).
+  let existingListing = options.allowAdditionalListing
+    ? null
+    : canonicalExisting;
+
+  // Idempotent publish claim: if no local row exists yet (for example a direct
+  // publish call), claim one before touching Shopify. A database uniqueness
+  // guard on (connection_id, inventory_item_id) makes concurrent publishes
+  // converge on one row instead of creating duplicate Shopify products/rows.
+  if (!existingListing) {
+    const { data: claimed, error: claimErr } = await supabase
+      .from("marketplace_listings")
+      .insert({
+        business_id: businessId,
+        inventory_item_id: inventoryItemId,
+        connection_id: connectionId,
+        marketplace_id: "SHOPIFY",
+        sku: payload.sku,
+        title: payload.title,
+        listing_price: Number(payload.price),
+        currency:
+          (ctx.connection.currency as string | null) || item.currency || "USD",
+        quantity: payload.availableQuantity,
+        status: "publishing",
+        metadata: options.allowAdditionalListing
+          ? {
+              additionalListingConfirmed: true,
+              additionalListingOf: canonicalExisting?.id ?? null,
+              additionalListingConfirmedAt: new Date().toISOString(),
+            }
+          : {},
+      })
+      .select(
+        "id, status, external_listing_id, external_product_id, external_variant_id, metadata, updated_at"
+      )
+      .single();
+    if (claimed) {
+      existingListing = claimed;
+      claimedByUs = true;
+    } else if (claimErr) {
+      // Another request won the race (unique violation) — re-read the winner.
+      const { data: racedRows } = await supabase
+        .from("marketplace_listings")
+        .select(
+          "id, status, external_listing_id, external_product_id, external_variant_id, metadata, updated_at"
+        )
+        .eq("business_id", businessId)
+        .eq("inventory_item_id", inventoryItemId)
+        .eq("connection_id", connectionId)
+        .neq("status", "ended")
+        .order("updated_at", { ascending: false })
+        .limit(10);
+      const raced = racedRows ?? [];
+      if (options.allowAdditionalListing) {
+        const racedAdditional = raced.filter(
+          (r) =>
+            r.metadata &&
+            typeof r.metadata === "object" &&
+            (r.metadata as Record<string, unknown>).additionalListingConfirmed ===
+              true
+        );
+        existingListing =
+          racedAdditional.find(
+            (r) =>
+              (typeof r.external_product_id === "string" &&
+                r.external_product_id.startsWith("gid://shopify/Product/")) ||
+              (typeof r.external_listing_id === "string" &&
+                r.external_listing_id.startsWith("gid://shopify/Product/"))
+          ) ??
+          racedAdditional[0] ??
+          null;
+        if (!existingListing) {
+          return {
+            ok: false,
+            error:
+              "Another publish request for this listing is already in progress. Wait a moment and retry.",
+          };
+        }
+      } else {
+        existingListing =
+          raced.find(
+            (r) =>
+              (typeof r.external_product_id === "string" &&
+                r.external_product_id.startsWith("gid://shopify/Product/")) ||
+              (typeof r.external_listing_id === "string" &&
+                r.external_listing_id.startsWith("gid://shopify/Product/"))
+          ) ??
+          raced[0] ??
+          null;
+      }
+    }
+  }
+
+  // Concurrency guard: only one publish may create/update the external product
+  // for an unlinked placeholder row at a time. A second request reuses a
+  // verified product if one already landed, otherwise asks the user to retry.
+  if (
+    !claimedByUs &&
+    existingListing &&
+    !existingListing.external_product_id &&
+    !existingListing.external_listing_id
+  ) {
+    const currentStatus = (existingListing.status || "").toLowerCase();
+    const updatedMs = Date.parse(existingListing.updated_at || "");
+    const stalePublishing =
+      currentStatus === "publishing" &&
+      Number.isFinite(updatedMs) &&
+      Date.now() - updatedMs > 5 * 60 * 1000;
+    if (currentStatus === "publishing" && !stalePublishing) {
+      return {
+        ok: false,
+        listingId: existingListing.id,
+        error:
+          "A publish request for this listing is already in progress. Wait a moment and retry.",
+      };
+    }
+    let claimQuery = supabase
+      .from("marketplace_listings")
+      .update({ status: "publishing", last_error: null })
+      .eq("id", existingListing.id)
+      .eq("business_id", businessId);
+    if (stalePublishing) {
+      claimQuery = claimQuery
+        .eq("status", "publishing")
+        .lt("updated_at", new Date(Date.now() - 5 * 60 * 1000).toISOString());
+    } else {
+      claimQuery = claimQuery.in("status", ["draft", "error", "ended"]);
+    }
+    const { data: claimedRows } = await claimQuery.select("id");
+    if (claimedRows && claimedRows.length > 0) {
+      claimedByUs = true;
+    } else {
+      const { data: freshRows } = await supabase
+        .from("marketplace_listings")
+        .select(
+          "id, status, external_listing_id, external_product_id, external_variant_id, metadata, updated_at"
+        )
+        .eq("business_id", businessId)
+        .eq("inventory_item_id", inventoryItemId)
+        .eq("connection_id", connectionId)
+        .neq("status", "ended")
+        .order("updated_at", { ascending: false })
+        .limit(10);
+      const freshWithProduct = (freshRows ?? []).find(
+        (r) =>
+          (typeof r.external_product_id === "string" &&
+            r.external_product_id.startsWith("gid://shopify/Product/")) ||
+          (typeof r.external_listing_id === "string" &&
+            r.external_listing_id.startsWith("gid://shopify/Product/"))
+      );
+      if (freshWithProduct) {
+        existingListing = freshWithProduct;
+      } else {
+        return {
+          ok: false,
+          listingId: existingListing.id,
+          error:
+            "A publish request for this listing is already in progress. Wait a moment and retry.",
+        };
+      }
+    }
+  }
+
+  // Resolve Shopify Product GID strictly scoped to this Shopify connection.
+  // Never inherit item.marketplace_listing_id from another Shopify store!
+  let existingShopifyProductId =
+    (typeof existingListing?.external_product_id === "string" &&
+    existingListing.external_product_id.startsWith("gid://shopify/Product/")
+      ? existingListing.external_product_id
+      : null) ||
+    (typeof existingListing?.external_listing_id === "string" &&
+    existingListing.external_listing_id.startsWith("gid://shopify/Product/")
+      ? existingListing.external_listing_id
       : null);
+
+  let discoveredVariantId: string | null = null;
+  let discoveredInvItemId: string | null = null;
+
+  // Idempotent guard: before creating a brand-new Shopify product, check if an
+  // exact-SKU variant already exists on THIS Shopify store.
+  if (!existingShopifyProductId && payload.sku) {
+    const skuLookup = await findShopifyProductBySku(
+      ctx.shopDomain,
+      ctx.accessToken,
+      payload.sku,
+      fetchImpl
+    );
+    if (skuLookup.ok && skuLookup.data?.match) {
+      existingShopifyProductId = skuLookup.data.match.productId;
+      discoveredVariantId = skuLookup.data.match.variantId;
+      discoveredInvItemId = skuLookup.data.match.inventoryItemId;
+    }
+  }
 
   const nowIso = new Date().toISOString();
 
@@ -417,13 +692,15 @@ export async function publishInventoryItemToShopify(
       (existingListing?.metadata as Record<string, unknown> | null) ?? {};
     const existingVariantId =
       existingListing?.external_variant_id ||
+      discoveredVariantId ||
       (typeof syncMeta.shopifyVariantId === "string"
         ? syncMeta.shopifyVariantId
         : null);
     const existingInvItemId =
-      typeof syncMeta.shopifyInventoryItemId === "string"
+      discoveredInvItemId ||
+      (typeof syncMeta.shopifyInventoryItemId === "string"
         ? syncMeta.shopifyInventoryItemId
-        : null;
+        : null);
 
     const upd = await updateShopifyCardProduct(
       ctx.shopDomain,
@@ -513,6 +790,7 @@ export async function publishInventoryItemToShopify(
       await supabase
         .from("marketplace_listings")
         .update({
+          marketplace_id: "SHOPIFY",
           external_listing_id: upd.data.productId,
           external_product_id: upd.data.productId,
           external_variant_id: upd.data.variantId,
@@ -524,31 +802,66 @@ export async function publishInventoryItemToShopify(
           last_error: null,
           metadata: updatedMeta,
         })
-        .eq("id", existingListing.id);
+        .eq("id", existingListing.id)
+        .eq("business_id", businessId);
     } else {
-      const { data: insertedBackfill } = await supabase
+      // Re-check for a local row created while the Shopify update was in flight.
+      const { data: lateRows } = await supabase
         .from("marketplace_listings")
-        .insert({
-          business_id: businessId,
-          inventory_item_id: inventoryItemId,
-          connection_id: connectionId,
-          marketplace_id: "SHOPIFY",
-          external_listing_id: upd.data.productId,
-          external_product_id: upd.data.productId,
-          external_variant_id: upd.data.variantId,
-          sku: payload.sku,
-          title: payload.title,
-          listing_price: Number(payload.price),
-          currency:
-            (ctx.connection.currency as string | null) || item.currency || "USD",
-          quantity: payload.availableQuantity,
-          status: desiredStatus === "ACTIVE" ? "active" : "draft",
-          last_synced_at: nowIso,
-          metadata: updatedMeta,
-        })
         .select("id")
-        .single();
-      listingRowId = insertedBackfill?.id;
+        .eq("business_id", businessId)
+        .eq("inventory_item_id", inventoryItemId)
+        .eq("connection_id", connectionId)
+        .neq("status", "ended")
+        .order("updated_at", { ascending: false })
+        .limit(1);
+      const lateListingId = lateRows?.[0]?.id;
+      if (lateListingId) {
+        listingRowId = lateListingId;
+        await supabase
+          .from("marketplace_listings")
+          .update({
+            marketplace_id: "SHOPIFY",
+            external_listing_id: upd.data.productId,
+            external_product_id: upd.data.productId,
+            external_variant_id: upd.data.variantId,
+            title: payload.title,
+            listing_price: Number(payload.price),
+            quantity: payload.availableQuantity,
+            status: desiredStatus === "ACTIVE" ? "active" : "draft",
+            last_synced_at: nowIso,
+            last_error: null,
+            metadata: updatedMeta,
+          })
+          .eq("id", lateListingId)
+          .eq("business_id", businessId);
+      } else {
+        const { data: insertedBackfill } = await supabase
+          .from("marketplace_listings")
+          .insert({
+            business_id: businessId,
+            inventory_item_id: inventoryItemId,
+            connection_id: connectionId,
+            marketplace_id: "SHOPIFY",
+            external_listing_id: upd.data.productId,
+            external_product_id: upd.data.productId,
+            external_variant_id: upd.data.variantId,
+            sku: payload.sku,
+            title: payload.title,
+            listing_price: Number(payload.price),
+            currency:
+              (ctx.connection.currency as string | null) ||
+              item.currency ||
+              "USD",
+            quantity: payload.availableQuantity,
+            status: desiredStatus === "ACTIVE" ? "active" : "draft",
+            last_synced_at: nowIso,
+            metadata: updatedMeta,
+          })
+          .select("id")
+          .single();
+        listingRowId = insertedBackfill?.id;
+      }
     }
 
     return {
@@ -587,6 +900,16 @@ export async function publishInventoryItemToShopify(
   );
 
   if (!created.ok || !created.data) {
+    if (existingListing?.id) {
+      await supabase
+        .from("marketplace_listings")
+        .update({
+          status: "error",
+          last_error: created.error?.message || "Failed to create Shopify product.",
+        })
+        .eq("id", existingListing.id)
+        .eq("business_id", businessId);
+    }
     return {
       ok: false,
       error: created.error?.message || "Failed to create Shopify product.",
@@ -624,39 +947,80 @@ export async function publishInventoryItemToShopify(
     }
   }
 
-  const { data: inserted } = await supabase
-    .from("marketplace_listings")
-    .insert({
-      business_id: businessId,
-      inventory_item_id: inventoryItemId,
-      connection_id: connectionId,
-      marketplace_id: "SHOPIFY",
-      external_listing_id: created.data.productId,
-      external_product_id: created.data.productId,
-      external_variant_id: created.data.variantId,
-      sku: payload.sku,
-      title: payload.title,
-      listing_price: Number(payload.price),
-      currency:
-        (ctx.connection.currency as string | null) || item.currency || "USD",
-      quantity: payload.availableQuantity,
-      status: desiredStatus === "ACTIVE" ? "active" : "draft",
-      last_synced_at: nowIso,
-      metadata: {
-        shopifyProductId: created.data.productId,
-        shopifyVariantId: created.data.variantId,
-        shopifyInventoryItemId: created.data.inventoryItemId,
-        shopifyHandle: created.data.handle,
-        shopifyStatus: created.data.status,
-        shopifyLocationId: locationId,
-        shopDomain: ctx.shopDomain,
-        imageUrl: payload.imageUrl,
-        publishedToCatalogs,
-        publishWarning,
-      },
-    })
-    .select("id")
-    .single();
+  const listingPayload = {
+    external_listing_id: created.data.productId,
+    external_product_id: created.data.productId,
+    external_variant_id: created.data.variantId,
+    sku: payload.sku,
+    title: payload.title,
+    listing_price: Number(payload.price),
+    currency:
+      (ctx.connection.currency as string | null) || item.currency || "USD",
+    quantity: payload.availableQuantity,
+    status: desiredStatus === "ACTIVE" ? "active" : "draft",
+    last_synced_at: nowIso,
+    last_error: null,
+    metadata: {
+      ...((existingListing?.metadata as Record<string, unknown> | null) ?? {}),
+      shopifyProductId: created.data.productId,
+      shopifyVariantId: created.data.variantId,
+      shopifyInventoryItemId: created.data.inventoryItemId,
+      shopifyHandle: created.data.handle,
+      shopifyStatus: created.data.status,
+      shopifyLocationId: locationId,
+      shopDomain: ctx.shopDomain,
+      imageUrl: payload.imageUrl,
+      publishedToCatalogs,
+      publishWarning,
+      mappingNeedsReview: false,
+      mappingReviewReason: null,
+    },
+  };
+
+  let finalListingId: string | undefined =
+    existingListing?.id ?? options.existingListingId ?? undefined;
+
+  if (finalListingId) {
+    const { error: updateErr } = await supabase
+      .from("marketplace_listings")
+      .update({ marketplace_id: "SHOPIFY", ...listingPayload })
+      .eq("id", finalListingId)
+      .eq("business_id", businessId);
+    if (updateErr) {
+      // If the staged row disappeared, reuse any current row before inserting.
+      const { data: currentRows } = await supabase
+        .from("marketplace_listings")
+        .select("id")
+        .eq("business_id", businessId)
+        .eq("inventory_item_id", inventoryItemId)
+        .eq("connection_id", connectionId)
+        .neq("status", "ended")
+        .order("updated_at", { ascending: false })
+        .limit(1);
+      const currentId = currentRows?.[0]?.id;
+      if (currentId) {
+        finalListingId = currentId;
+        await supabase
+          .from("marketplace_listings")
+          .update({ marketplace_id: "SHOPIFY", ...listingPayload })
+          .eq("id", currentId)
+          .eq("business_id", businessId);
+      }
+    }
+  } else {
+    const { data: inserted } = await supabase
+      .from("marketplace_listings")
+      .insert({
+        business_id: businessId,
+        inventory_item_id: inventoryItemId,
+        connection_id: connectionId,
+        marketplace_id: "SHOPIFY",
+        ...listingPayload,
+      })
+      .select("id")
+      .single();
+    finalListingId = inserted?.id;
+  }
 
   await supabase
     .from("inventory_items")
@@ -670,7 +1034,7 @@ export async function publishInventoryItemToShopify(
   return {
     ok: true,
     action: "created",
-    listingId: inserted?.id,
+    listingId: finalListingId,
     shopifyProductId: created.data.productId,
     shopifyVariantId: created.data.variantId,
     shopifyInventoryItemId: created.data.inventoryItemId,
@@ -802,9 +1166,286 @@ export async function publishLinkedProductsToShopifyCatalogs(
   };
 }
 
+export interface ShopifyMappingRepairResult {
+  ok: boolean;
+  inspected: number;
+  repaired: number;
+  alreadyValid: number;
+  needsManualReview: number;
+  flaggedItems: Array<{
+    listingId: string;
+    inventoryItemId: string | null;
+    sku: string;
+    reason: string;
+  }>;
+  errors: string[];
+}
+
+/**
+ * Inspects all non-ended Shopify listings for a connection and repairs missing
+ * Shopify product, variant, inventory item, and location mappings using
+ * Shopify Admin GraphQL APIs without creating new products or guessing IDs.
+ */
+export async function repairShopifyListingMappings(
+  supabase: SupabaseClient,
+  businessId: string,
+  connectionId: string,
+  fetchImpl?: FetchLike
+): Promise<ShopifyMappingRepairResult> {
+  const ctx = await getValidShopifyConnection(supabase, businessId, connectionId);
+  if (!ctx.ok || !ctx.shopDomain || !ctx.accessToken || !ctx.connection) {
+    return {
+      ok: false,
+      inspected: 0,
+      repaired: 0,
+      alreadyValid: 0,
+      needsManualReview: 0,
+      flaggedItems: [],
+      errors: [ctx.error || "Shopify connection is not authorized."],
+    };
+  }
+
+  const settings =
+    (ctx.connection.settings as Record<string, unknown> | null) ?? {};
+  let defaultLocationId =
+    typeof settings.defaultLocationId === "string" && settings.defaultLocationId
+      ? settings.defaultLocationId
+      : null;
+
+  // If no default location is cached yet, fetch active locations from Shopify.
+  if (!defaultLocationId) {
+    const locSync = await syncShopifyStoreAndLocations(
+      supabase,
+      businessId,
+      connectionId,
+      fetchImpl
+    );
+    if (locSync.ok && locSync.defaultLocationId) {
+      defaultLocationId = locSync.defaultLocationId;
+    }
+  }
+
+  const { data: listings, error: listErr } = await supabase
+    .from("marketplace_listings")
+    .select(
+      "id, inventory_item_id, sku, external_listing_id, external_product_id, external_variant_id, status, metadata"
+    )
+    .eq("business_id", businessId)
+    .eq("connection_id", connectionId)
+    .in("status", ["active", "draft", "error", "publishing"]);
+
+  if (listErr) {
+    return {
+      ok: false,
+      inspected: 0,
+      repaired: 0,
+      alreadyValid: 0,
+      needsManualReview: 0,
+      flaggedItems: [],
+      errors: [listErr.message],
+    };
+  }
+
+  let inspected = 0;
+  let repaired = 0;
+  let alreadyValid = 0;
+  let needsManualReview = 0;
+  const flaggedItems: ShopifyMappingRepairResult["flaggedItems"] = [];
+  const errors: string[] = [];
+  const nowIso = new Date().toISOString();
+
+  for (const row of listings ?? []) {
+    inspected += 1;
+    const meta = (row.metadata as Record<string, unknown> | null) ?? {};
+    const productId =
+      (typeof row.external_product_id === "string" &&
+      row.external_product_id.startsWith("gid://shopify/Product/")
+        ? row.external_product_id
+        : null) ||
+      (typeof row.external_listing_id === "string" &&
+      row.external_listing_id.startsWith("gid://shopify/Product/")
+        ? row.external_listing_id
+        : null) ||
+      (typeof meta.shopifyProductId === "string" &&
+      meta.shopifyProductId.startsWith("gid://shopify/Product/")
+        ? meta.shopifyProductId
+        : null);
+
+    const existingVariantId =
+      (typeof row.external_variant_id === "string" && row.external_variant_id
+        ? row.external_variant_id
+        : null) ||
+      (typeof meta.shopifyVariantId === "string" && meta.shopifyVariantId
+        ? meta.shopifyVariantId
+        : null);
+    const existingInvItemId =
+      typeof meta.shopifyInventoryItemId === "string" &&
+      meta.shopifyInventoryItemId
+        ? meta.shopifyInventoryItemId
+        : null;
+    const existingLocId =
+      defaultLocationId ||
+      (typeof meta.shopifyLocationId === "string" && meta.shopifyLocationId
+        ? meta.shopifyLocationId
+        : null);
+
+    if (productId && existingVariantId && existingInvItemId && existingLocId) {
+      alreadyValid += 1;
+      continue;
+    }
+
+    let resolved: Awaited<ReturnType<typeof fetchShopifyProductMapping>>["data"] =
+      null;
+    let reviewReason: string | null = null;
+
+    if (productId) {
+      const inspectRes = await fetchShopifyProductMapping(
+        ctx.shopDomain,
+        ctx.accessToken,
+        productId,
+        row.sku,
+        fetchImpl
+      );
+      if (!inspectRes.ok) {
+        errors.push(
+          `${row.sku}: ${inspectRes.error?.message || "Failed to query Shopify product"}`
+        );
+        continue;
+      }
+      if (!inspectRes.data) {
+        reviewReason = `Shopify product ${productId} no longer exists in ${ctx.shopDomain}. Manual review required.`;
+      } else if (!inspectRes.data.variantId || !inspectRes.data.inventoryItemId) {
+        reviewReason =
+          "Shopify product has multiple variants that do not match this SKU unambiguously. Manual review required.";
+      } else {
+        resolved = inspectRes.data;
+      }
+    } else if (row.sku) {
+      const skuRes = await findShopifyProductBySku(
+        ctx.shopDomain,
+        ctx.accessToken,
+        row.sku,
+        fetchImpl
+      );
+      if (!skuRes.ok) {
+        errors.push(
+          `${row.sku}: ${skuRes.error?.message || "Failed to look up SKU in Shopify"}`
+        );
+        continue;
+      }
+      if (skuRes.data?.match?.inventoryItemId) {
+        resolved = skuRes.data.match;
+      } else if ((skuRes.data?.ambiguousCount ?? 0) > 1) {
+        reviewReason = `Multiple Shopify variants share SKU ${row.sku}. Manual review required before linking.`;
+      } else {
+        reviewReason = `No matching Shopify product found for SKU ${row.sku}. Republish or link manually.`;
+      }
+    } else {
+      reviewReason = "Listing is missing both Shopify product ID and SKU.";
+    }
+
+    if (!resolved || !resolved.inventoryItemId) {
+      needsManualReview += 1;
+      const reason =
+        reviewReason || "Could not verify Shopify inventory item mapping.";
+      flaggedItems.push({
+        listingId: row.id,
+        inventoryItemId: row.inventory_item_id ?? null,
+        sku: row.sku || "",
+        reason,
+      });
+      await supabase
+        .from("marketplace_listings")
+        .update({
+          last_error: reason,
+          metadata: {
+            ...meta,
+            mappingNeedsReview: true,
+            mappingReviewReason: reason,
+          },
+        })
+        .eq("id", row.id)
+        .eq("business_id", businessId);
+      continue;
+    }
+
+    const verifiedLocationId =
+      existingLocId || resolved.locationIds[0] || null;
+
+    await supabase
+      .from("marketplace_listings")
+      .update({
+        external_listing_id: resolved.productId,
+        external_product_id: resolved.productId,
+        external_variant_id: resolved.variantId,
+        last_synced_at: nowIso,
+        last_error: verifiedLocationId
+          ? null
+          : "Shopify location is not configured. Select a default location in Shopify settings.",
+        metadata: {
+          ...meta,
+          shopifyProductId: resolved.productId,
+          shopifyVariantId: resolved.variantId,
+          shopifyInventoryItemId: resolved.inventoryItemId,
+          shopifyHandle: resolved.handle,
+          shopifyStatus: resolved.status,
+          shopifyLocationId: verifiedLocationId,
+          shopDomain: ctx.shopDomain,
+          mappingNeedsReview: !verifiedLocationId,
+          mappingReviewReason: verifiedLocationId
+            ? null
+            : "Shopify location is not configured.",
+        },
+      })
+      .eq("id", row.id)
+      .eq("business_id", businessId);
+
+    if (verifiedLocationId) {
+      repaired += 1;
+      try {
+        await supabase
+          .from("inventory_conflicts")
+          .update({
+            status: "resolved",
+            resolved_at: nowIso,
+            details: {
+              resolution:
+                "Shopify product, variant, and inventory item mapping verified and repaired.",
+            },
+          })
+          .eq("business_id", businessId)
+          .eq("listing_id", row.id)
+          .eq("status", "open")
+          .eq("conflict_type", "sync_failure");
+      } catch {
+        // Non-fatal if conflict table is unavailable.
+      }
+    } else {
+      needsManualReview += 1;
+      flaggedItems.push({
+        listingId: row.id,
+        inventoryItemId: row.inventory_item_id ?? null,
+        sku: row.sku || "",
+        reason: "Shopify default location is not configured.",
+      });
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    inspected,
+    repaired,
+    alreadyValid,
+    needsManualReview,
+    flaggedItems,
+    errors,
+  };
+}
+
 /**
  * Pushes current DeckLedger available stock (`quantity - reserved_quantity`)
  * to all linked Shopify listings for this connection (DeckLedger = source of truth).
+ * Verifies mappings before overwriting Shopify inventory and avoids concurrent runs.
  */
 export async function syncShopifyInventoryLevels(
   supabase: SupabaseClient,
@@ -815,11 +1456,18 @@ export async function syncShopifyInventoryLevels(
   ok: boolean;
   synced: number;
   failed: number;
+  repairedMappings?: number;
+  skippedUnmapped?: number;
   errors: string[];
 }> {
   const ctx = await getValidShopifyConnection(supabase, businessId, connectionId);
   if (!ctx.ok || !ctx.shopDomain || !ctx.accessToken || !ctx.connection) {
-    return { ok: false, synced: 0, failed: 0, errors: [ctx.error || "Unauthorized"] };
+    return {
+      ok: false,
+      synced: 0,
+      failed: 0,
+      errors: [ctx.error || "Unauthorized"],
+    };
   }
 
   const settings =
@@ -832,31 +1480,143 @@ export async function syncShopifyInventoryLevels(
   const { data: listings } = await supabase
     .from("marketplace_listings")
     .select(
-      "id, inventory_item_id, sku, metadata, inventory:inventory_items(quantity, reserved_quantity)"
+      "id, inventory_item_id, connection_id, status, quantity, sku, external_listing_id, external_product_id, external_variant_id, external_offer_id, metadata, last_synced_at, created_at, inventory:inventory_items(quantity, reserved_quantity)"
     )
     .eq("business_id", businessId)
     .eq("connection_id", connectionId)
     .in("status", ["active", "draft", "error"]);
 
+  // Shared-stock guard: split available stock across all active listings of
+  // each inventory item, including listings on other connected accounts. Any
+  // duplicate active row on this account is allocated zero stock.
+  const itemIds = Array.from(
+    new Set(
+      (listings ?? [])
+        .map((row) => row.inventory_item_id)
+        .filter((id): id is string => typeof id === "string" && id.length > 0)
+    )
+  );
+  const allocationByListing = new Map<
+    string,
+    ReturnType<typeof allocateSharedListingStock>[number]
+  >();
+  if (itemIds.length > 0) {
+    const { data: allActive } = await supabase
+      .from("marketplace_listings")
+      .select(
+        "id, inventory_item_id, connection_id, status, quantity, external_listing_id, external_product_id, external_variant_id, external_offer_id, metadata, last_synced_at, created_at"
+      )
+      .eq("business_id", businessId)
+      .in("inventory_item_id", itemIds)
+      .eq("status", "active");
+    const activeByItem = new Map<string, typeof allActive>();
+    for (const active of allActive ?? []) {
+      if (!active.inventory_item_id) continue;
+      const group = activeByItem.get(active.inventory_item_id) ?? [];
+      group.push(active);
+      activeByItem.set(active.inventory_item_id, group);
+    }
+    for (const row of listings ?? []) {
+      if ((row.status || "").toLowerCase() !== "active") continue;
+      const invRecord = Array.isArray(row.inventory)
+        ? row.inventory[0]
+        : row.inventory;
+      const available = Math.max(
+        0,
+        Number(invRecord?.quantity ?? 0) -
+          Number(invRecord?.reserved_quantity ?? 0)
+      );
+      const targets = allocateSharedListingStock({
+        availableQuantity: available,
+        listings: activeByItem.get(row.inventory_item_id) ?? [],
+        reason: "shared_inventory_sync",
+      });
+      for (const target of targets) {
+        allocationByListing.set(target.listingId, target);
+      }
+    }
+  }
+
   let synced = 0;
   let failed = 0;
+  let repairedMappings = 0;
+  let skippedUnmapped = 0;
   const errors: string[] = [];
   const nowIso = new Date().toISOString();
 
   for (const row of listings ?? []) {
     const meta = (row.metadata as Record<string, unknown> | null) ?? {};
-    const invItemId =
-      typeof meta.shopifyInventoryItemId === "string"
+    let invItemId =
+      typeof meta.shopifyInventoryItemId === "string" &&
+      meta.shopifyInventoryItemId
         ? meta.shopifyInventoryItemId
         : null;
+    let variantId =
+      (typeof row.external_variant_id === "string" && row.external_variant_id
+        ? row.external_variant_id
+        : null) ||
+      (typeof meta.shopifyVariantId === "string" && meta.shopifyVariantId
+        ? meta.shopifyVariantId
+        : null);
+    let productId =
+      (typeof row.external_product_id === "string" &&
+      row.external_product_id.startsWith("gid://shopify/Product/")
+        ? row.external_product_id
+        : null) ||
+      (typeof row.external_listing_id === "string" &&
+      row.external_listing_id.startsWith("gid://shopify/Product/")
+        ? row.external_listing_id
+        : null) ||
+      (typeof meta.shopifyProductId === "string" &&
+      meta.shopifyProductId.startsWith("gid://shopify/Product/")
+        ? meta.shopifyProductId
+        : null);
+
+    // Attempt verified on-demand repair when inventory item ID is missing
+    if (!invItemId && productId) {
+      const inspectRes = await fetchShopifyProductMapping(
+        ctx.shopDomain,
+        ctx.accessToken,
+        productId,
+        row.sku,
+        fetchImpl
+      );
+      if (inspectRes.ok && inspectRes.data?.inventoryItemId) {
+        productId = inspectRes.data.productId;
+        variantId = inspectRes.data.variantId ?? variantId;
+        invItemId = inspectRes.data.inventoryItemId;
+        repairedMappings += 1;
+      }
+    }
+
     // Always respect the connection's currently selected default Shopify location first
     const locId =
       defaultLocationId ||
-      (typeof meta.shopifyLocationId === "string"
+      (typeof meta.shopifyLocationId === "string" && meta.shopifyLocationId
         ? meta.shopifyLocationId
         : null);
 
-    if (!invItemId || !locId) continue;
+    // Never overwrite Shopify inventory until both inventoryItemId and locationId are verified
+    if (!invItemId || !locId) {
+      skippedUnmapped += 1;
+      failed += 1;
+      const reason = !invItemId
+        ? "Shopify listing is missing its verified inventory item mapping. Run Repair Mappings."
+        : "Shopify default inventory location is not configured.";
+      errors.push(`${row.sku}: ${reason}`);
+      await supabase
+        .from("marketplace_listings")
+        .update({
+          last_error: reason,
+          metadata: {
+            ...meta,
+            mappingNeedsReview: !invItemId,
+            mappingReviewReason: reason,
+          },
+        })
+        .eq("id", row.id);
+      continue;
+    }
 
     const invRecord = Array.isArray(row.inventory)
       ? row.inventory[0]
@@ -865,13 +1625,15 @@ export async function syncShopifyInventoryLevels(
       0,
       Number(invRecord?.quantity ?? 0) - Number(invRecord?.reserved_quantity ?? 0)
     );
+    const target = allocationByListing.get(row.id);
+    const targetQuantity = target ? target.targetQuantity : available;
 
     const res = await setShopifyInventoryQuantity(
       ctx.shopDomain,
       ctx.accessToken,
       invItemId,
       locId,
-      available,
+      targetQuantity,
       fetchImpl
     );
 
@@ -880,15 +1642,42 @@ export async function syncShopifyInventoryLevels(
       await supabase
         .from("marketplace_listings")
         .update({
-          quantity: available,
+          ...(productId
+            ? { external_listing_id: productId, external_product_id: productId }
+            : {}),
+          ...(variantId ? { external_variant_id: variantId } : {}),
+          quantity: targetQuantity,
           last_synced_at: nowIso,
           last_error: null,
           metadata: {
             ...meta,
+            ...(productId ? { shopifyProductId: productId } : {}),
+            ...(variantId ? { shopifyVariantId: variantId } : {}),
+            shopifyInventoryItemId: invItemId,
             shopifyLocationId: locId,
+            mappingNeedsReview: false,
+            mappingReviewReason: null,
+            duplicateStockGuard: Boolean(target?.isDuplicate),
           },
         })
         .eq("id", row.id);
+      try {
+        await supabase
+          .from("inventory_conflicts")
+          .update({
+            status: "resolved",
+            resolved_at: nowIso,
+            details: {
+              resolution: "Shopify confirmed updated inventory quantity.",
+            },
+          })
+          .eq("business_id", businessId)
+          .eq("listing_id", row.id)
+          .eq("status", "open")
+          .in("conflict_type", ["sync_failure", "quantity_mismatch"]);
+      } catch {
+        // Non-fatal.
+      }
     } else {
       failed += 1;
       const msg = `${row.sku}: ${res.error?.message || "Sync error"}`;
@@ -906,12 +1695,20 @@ export async function syncShopifyInventoryLevels(
     .eq("id", connectionId)
     .eq("business_id", businessId);
 
-  return { ok: failed === 0, synced, failed, errors };
+  return {
+    ok: failed === 0,
+    synced,
+    failed,
+    repairedMappings,
+    skippedUnmapped,
+    errors,
+  };
 }
 
 /**
  * Pushes the authoritative available quantity for one Shopify listing and only
  * reports success after Shopify confirms the inventory change.
+ * Attempts verified mapping lookup if shopifyInventoryItemId is missing.
  */
 export async function syncShopifyListingQuantity(
   supabase: SupabaseClient,
@@ -922,7 +1719,7 @@ export async function syncShopifyListingQuantity(
     availableQuantity: number;
     fetchImpl?: FetchLike;
   }
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{ ok: boolean; error?: string; retryable?: boolean }> {
   const ctx = await getValidShopifyConnection(
     supabase,
     params.businessId,
@@ -932,44 +1729,104 @@ export async function syncShopifyListingQuantity(
     return {
       ok: false,
       error: ctx.error || "Shopify connection is not authorized.",
+      retryable: !ctx.needsReconnect,
     };
   }
 
   const settings =
     (ctx.connection.settings as Record<string, unknown> | null) ?? {};
   const defaultLocationId =
-    typeof settings.defaultLocationId === "string"
+    typeof settings.defaultLocationId === "string" && settings.defaultLocationId
       ? settings.defaultLocationId
       : null;
 
   const { data: listing, error: listErr } = await supabase
     .from("marketplace_listings")
-    .select("id, metadata")
+    .select(
+      "id, sku, external_listing_id, external_product_id, external_variant_id, metadata"
+    )
     .eq("id", params.listingId)
     .eq("business_id", params.businessId)
     .maybeSingle();
   if (listErr || !listing) {
-    return { ok: false, error: listErr?.message || "Listing not found." };
+    return {
+      ok: false,
+      error: listErr?.message || "Listing not found.",
+      retryable: false,
+    };
   }
 
-  const meta = ((listing as { metadata?: Record<string, unknown> | null }).metadata ?? {}) as Record<string, unknown>;
-  const invItemId =
-    typeof meta.shopifyInventoryItemId === "string"
+  const row = listing as {
+    id: string;
+    sku?: string | null;
+    external_listing_id?: string | null;
+    external_product_id?: string | null;
+    external_variant_id?: string | null;
+    metadata?: Record<string, unknown> | null;
+  };
+  const meta = (row.metadata ?? {}) as Record<string, unknown>;
+  let invItemId =
+    typeof meta.shopifyInventoryItemId === "string" &&
+    meta.shopifyInventoryItemId
       ? meta.shopifyInventoryItemId
       : null;
+  let variantId =
+    (typeof row.external_variant_id === "string" && row.external_variant_id
+      ? row.external_variant_id
+      : null) ||
+    (typeof meta.shopifyVariantId === "string" && meta.shopifyVariantId
+      ? meta.shopifyVariantId
+      : null);
+  let productId =
+    (typeof row.external_product_id === "string" &&
+    row.external_product_id.startsWith("gid://shopify/Product/")
+      ? row.external_product_id
+      : null) ||
+    (typeof row.external_listing_id === "string" &&
+    row.external_listing_id.startsWith("gid://shopify/Product/")
+      ? row.external_listing_id
+      : null) ||
+    (typeof meta.shopifyProductId === "string" &&
+    meta.shopifyProductId.startsWith("gid://shopify/Product/")
+      ? meta.shopifyProductId
+      : null);
+
+  // Self-heal missing Shopify inventory item mapping via Admin GraphQL before failing
+  if (!invItemId && productId) {
+    const inspectRes = await fetchShopifyProductMapping(
+      ctx.shopDomain,
+      ctx.accessToken,
+      productId,
+      row.sku,
+      params.fetchImpl
+    );
+    if (inspectRes.ok && inspectRes.data?.inventoryItemId) {
+      productId = inspectRes.data.productId;
+      variantId = inspectRes.data.variantId ?? variantId;
+      invItemId = inspectRes.data.inventoryItemId;
+    }
+  }
+
   const locId =
     defaultLocationId ||
-    (typeof meta.shopifyLocationId === "string" ? meta.shopifyLocationId : null);
+    (typeof meta.shopifyLocationId === "string" && meta.shopifyLocationId
+      ? meta.shopifyLocationId
+      : null);
+
   if (!invItemId) {
     return {
       ok: false,
-      error: "Shopify listing is missing its inventory item mapping. Republish it in Shopify.",
+      error:
+        "Shopify listing is missing its inventory item mapping. Run Repair Connection in Marketplaces.",
+      retryable: false,
     };
   }
   if (!locId) {
     return {
       ok: false,
-      error: "Shopify location is not configured. Select a default location in Shopify settings.",
+      error:
+        "Shopify location is not configured. Select a default location in Shopify settings.",
+      retryable: false,
     };
   }
 
@@ -985,7 +1842,9 @@ export async function syncShopifyListingQuantity(
   if (!res.ok) {
     return {
       ok: false,
-      error: res.error?.message || "Shopify did not confirm the inventory update.",
+      error:
+        res.error?.message || "Shopify did not confirm the inventory update.",
+      retryable: res.error?.retryable ?? true,
     };
   }
 
@@ -993,12 +1852,21 @@ export async function syncShopifyListingQuantity(
   const { error: patchErr } = await supabase
     .from("marketplace_listings")
     .update({
+      ...(productId
+        ? { external_listing_id: productId, external_product_id: productId }
+        : {}),
+      ...(variantId ? { external_variant_id: variantId } : {}),
       quantity: safeQty,
       last_synced_at: nowIso,
       last_error: null,
       metadata: {
         ...meta,
+        ...(productId ? { shopifyProductId: productId } : {}),
+        ...(variantId ? { shopifyVariantId: variantId } : {}),
+        shopifyInventoryItemId: invItemId,
         shopifyLocationId: locId,
+        mappingNeedsReview: false,
+        mappingReviewReason: null,
         soldOutAt: safeQty === 0 ? nowIso : null,
       },
     })
@@ -1008,6 +1876,7 @@ export async function syncShopifyListingQuantity(
     return {
       ok: false,
       error: `Shopify confirmed the update but the listing record could not be saved: ${patchErr.message}`,
+      retryable: true,
     };
   }
   return { ok: true };

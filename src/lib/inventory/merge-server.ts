@@ -158,7 +158,7 @@ export async function loadMergeMarketplaceListings(
     const { data, error } = await supabase
       .from("marketplace_listings")
       .select(
-        "id, inventory_item_id, connection_id, title, status, quantity, external_listing_id, last_error, sku, connection:marketplace_connections(provider, account_identifier, shop_domain)"
+        "id, inventory_item_id, connection_id, title, status, quantity, listing_price, currency, external_listing_id, external_product_id, external_variant_id, external_offer_id, last_synced_at, metadata, last_error, sku, connection:marketplace_connections(provider, account_identifier, shop_domain)"
       )
       .eq("business_id", businessId)
       .in("inventory_item_id", itemIds);
@@ -193,6 +193,25 @@ export async function loadMergeMarketplaceListings(
             : Number(row.quantity),
         external_listing_id:
           (row.external_listing_id as string | null) ?? null,
+        external_product_id:
+          ((row as { external_product_id?: string | null }).external_product_id as string | null) ?? null,
+        external_variant_id:
+          ((row as { external_variant_id?: string | null }).external_variant_id as string | null) ?? null,
+        external_offer_id:
+          ((row as { external_offer_id?: string | null }).external_offer_id as string | null) ?? null,
+        listing_price:
+          (row as { listing_price?: number | string | null }).listing_price === null ||
+          (row as { listing_price?: number | string | null }).listing_price === undefined
+            ? null
+            : Number((row as { listing_price?: number | string | null }).listing_price),
+        currency: ((row as { currency?: string | null }).currency as string | null) ?? null,
+        last_synced_at:
+          ((row as { last_synced_at?: string | null }).last_synced_at as string | null) ?? null,
+        metadata:
+          (row as { metadata?: Record<string, unknown> | null }).metadata &&
+          typeof (row as { metadata?: Record<string, unknown> | null }).metadata === "object"
+            ? ((row as { metadata?: Record<string, unknown> | null }).metadata as Record<string, unknown>)
+            : null,
         last_error: (row.last_error as string | null) ?? null,
         sku: (row.sku as string | null) ?? null,
       };

@@ -1,5 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { calculateInventoryNumbers } from "@/lib/listings/inventory-groups";
+import { allocateSharedListingStock } from "@/lib/inventory/listing-allocation";
 
 export type StockEventType = "sale" | "cancellation" | "refund" | "restock";
 
@@ -621,7 +622,7 @@ export async function queueInventorySyncForItem(
   const { data: listings, error: listErr } = await supabase
     .from("marketplace_listings")
     .select(
-      "id, connection_id, status, quantity, connection:marketplace_connections(id, provider, status, settings)"
+      "id, inventory_item_id, connection_id, status, quantity, external_listing_id, external_product_id, external_variant_id, external_offer_id, last_synced_at, created_at, metadata, connection:marketplace_connections(id, provider, status, settings)"
     )
     .eq("business_id", params.businessId)
     .eq("inventory_item_id", params.inventoryItemId)
@@ -639,29 +640,55 @@ export async function queueInventorySyncForItem(
 
   const queued: QueueSyncResult["queued"] = [];
   const skipped: QueueSyncResult["skipped"] = [];
-  const action: "set_quantity" | "end_listing" =
-    availableQuantity <= 0 ? "end_listing" : "set_quantity";
+  const listingRows = (listings ?? []) as Array<{
+    id: string;
+    inventory_item_id?: string | null;
+    connection_id: string;
+    status?: string | null;
+    quantity?: number | null;
+    external_listing_id?: string | null;
+    external_product_id?: string | null;
+    external_variant_id?: string | null;
+    external_offer_id?: string | null;
+    last_synced_at?: string | null;
+    created_at?: string | null;
+    metadata?: Record<string, unknown> | null;
+    connection?:
+      | {
+          id?: string;
+          provider?: string | null;
+          settings?: Record<string, unknown> | null;
+        }
+      | Array<{
+          id?: string;
+          provider?: string | null;
+          settings?: Record<string, unknown> | null;
+        }>
+      | null;
+  }>;
 
-  for (const raw of listings ?? []) {
-    const listing = raw as {
-      id: string;
-      connection_id: string;
-      connection?:
-        | {
-            id?: string;
-            provider?: string | null;
-            settings?: Record<string, unknown> | null;
-          }
-        | Array<{
-            id?: string;
-            provider?: string | null;
-            settings?: Record<string, unknown> | null;
-          }>
-        | null;
-    };
+  // Allocate shared stock across every active listing. Excluded connections
+  // still consume their share so other accounts are not given stock that is
+  // already advertised on the marketplace that processed the sale.
+  const allocationByListing = new Map(
+    allocateSharedListingStock({
+      availableQuantity,
+      listings: listingRows,
+      reason:
+        mode === "sale"
+          ? "marketplace_sale"
+          : mode === "restock"
+            ? "order_cancellation"
+            : "manual_listing_sync",
+    }).map((target) => [target.listingId, target] as const)
+  );
+
+  for (const listing of listingRows) {
     const conn = Array.isArray(listing.connection)
       ? listing.connection[0] ?? null
       : listing.connection;
+    const target = allocationByListing.get(listing.id);
+    if (!target) continue;
 
     if (params.excludeListingId && listing.id === params.excludeListingId) {
       skipped.push({ listingId: listing.id, reason: "Sale already processed on this listing." });
@@ -688,16 +715,16 @@ export async function queueInventorySyncForItem(
       listingId: listing.id,
       inventoryItemId: params.inventoryItemId,
       provider,
-      action,
-      targetQuantity: action === "end_listing" ? 0 : availableQuantity,
-      reason: params.reason,
+      action: target.action,
+      targetQuantity: target.targetQuantity,
+      reason: target.isDuplicate ? "duplicate_listing_stock_guard" : params.reason,
     });
     if (result.ok) {
       queued.push({
         listingId: listing.id,
         connectionId: listing.connection_id,
-        action,
-        targetQuantity: action === "end_listing" ? 0 : availableQuantity,
+        action: target.action,
+        targetQuantity: target.targetQuantity,
       });
     } else {
       skipped.push({ listingId: listing.id, reason: result.error || "Could not queue." });
@@ -726,6 +753,13 @@ export interface ReconciliationPlanInput {
     quantity: number | null;
     last_error?: string | null;
     provider?: string | null;
+    external_listing_id?: string | null;
+    external_product_id?: string | null;
+    external_variant_id?: string | null;
+    external_offer_id?: string | null;
+    last_synced_at?: string | null;
+    created_at?: string | null;
+    metadata?: Record<string, unknown> | null;
   }>;
   orders?: Array<{
     id: string;
@@ -801,6 +835,12 @@ export function planInventoryReconciliation(
   };
 
   const activeByConnection = new Map<string, string[]>();
+  const activeByItem = new Map<
+    string,
+    Array<
+      ReconciliationPlanInput["listings"][number] & { connection_id: string }
+    >
+  >();
   for (const listing of input.listings) {
     if ((listing.status || "").toLowerCase() !== "active") continue;
     if (!listing.inventory_item_id || !listing.connection_id) continue;
@@ -808,6 +848,29 @@ export function planInventoryReconciliation(
     const list = activeByConnection.get(key) ?? [];
     list.push(listing.id);
     activeByConnection.set(key, list);
+    const itemList = activeByItem.get(listing.inventory_item_id) ?? [];
+    itemList.push({ ...listing, connection_id: listing.connection_id });
+    activeByItem.set(listing.inventory_item_id, itemList);
+  }
+
+  // Allocate shared available stock across all active listings of each item so
+  // duplicate or cross-channel listings never advertise the full stock each.
+  const allocationByListing = new Map<
+    string,
+    ReturnType<typeof allocateSharedListingStock>[number]
+  >();
+  for (const [inventoryItemId, itemListings] of activeByItem) {
+    const inv = inventoryById.get(inventoryItemId);
+    if (!inv) continue;
+    const available = calculateInventoryNumbers(inv).availableQuantity;
+    const targets = allocateSharedListingStock({
+      availableQuantity: available,
+      listings: itemListings,
+      reason: "reconciliation_quantity_mismatch",
+    });
+    for (const target of targets) {
+      allocationByListing.set(target.listingId, target);
+    }
   }
   for (const [key, ids] of activeByConnection) {
     if (ids.length <= 1) continue;
@@ -896,13 +959,19 @@ export function planInventoryReconciliation(
             },
           });
         }
-      } else if (listingQty !== available) {
-        addRepair({
-          ...repairBase,
-          action: "set_quantity",
-          targetQuantity: available,
-          reason: "reconciliation_quantity_mismatch",
-        });
+      } else {
+        const target = allocationByListing.get(listing.id);
+        const targetQty = target ? target.targetQuantity : available;
+        if (listingQty !== targetQty) {
+          addRepair({
+            ...repairBase,
+            action: "set_quantity",
+            targetQuantity: targetQty,
+            reason: target?.isDuplicate
+              ? "duplicate_listing_stock_guard"
+              : "reconciliation_quantity_mismatch",
+          });
+        }
         if (listingQty > available) {
           conflicts.push({
             conflictType: "oversell",
@@ -1010,7 +1079,7 @@ export async function reconcileBusinessInventory(
       supabase
         .from("marketplace_listings")
         .select(
-          "id, inventory_item_id, connection_id, status, quantity, last_error, connection:marketplace_connections(id, provider)"
+          "id, inventory_item_id, connection_id, status, quantity, external_listing_id, external_product_id, external_variant_id, external_offer_id, last_synced_at, created_at, metadata, last_error, connection:marketplace_connections(id, provider)"
         )
         .eq("business_id", params.businessId)
         .neq("status", "ended"),
@@ -1047,6 +1116,13 @@ export async function reconcileBusinessInventory(
       status: string | null;
       quantity: number | null;
       last_error: string | null;
+      external_listing_id?: string | null;
+      external_product_id?: string | null;
+      external_variant_id?: string | null;
+      external_offer_id?: string | null;
+      last_synced_at?: string | null;
+      created_at?: string | null;
+      metadata?: Record<string, unknown> | null;
       connection?:
         | { id?: string; provider?: string | null }
         | Array<{ id?: string; provider?: string | null }>
@@ -1061,6 +1137,21 @@ export async function reconcileBusinessInventory(
       quantity: row.quantity,
       last_error: row.last_error,
       provider: conn?.provider ?? null,
+      external_listing_id:
+        (row.external_listing_id as string | null | undefined) ?? null,
+      external_product_id:
+        (row.external_product_id as string | null | undefined) ?? null,
+      external_variant_id:
+        (row.external_variant_id as string | null | undefined) ?? null,
+      external_offer_id:
+        (row.external_offer_id as string | null | undefined) ?? null,
+      last_synced_at:
+        (row.last_synced_at as string | null | undefined) ?? null,
+      created_at: (row.created_at as string | null | undefined) ?? null,
+      metadata:
+        row.metadata && typeof row.metadata === "object"
+          ? (row.metadata as Record<string, unknown>)
+          : null,
     };
   });
 

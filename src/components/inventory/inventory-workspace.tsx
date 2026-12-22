@@ -147,6 +147,7 @@ interface InventoryWorkspaceProps {
   baseCurrency: string;
   preferences: UserPreferences;
   initialDuplicatesOpen?: boolean;
+  initialSearch?: string;
 }
 
 interface InventorySummary {
@@ -215,6 +216,7 @@ export function InventoryWorkspace({
   baseCurrency,
   preferences,
   initialDuplicatesOpen = false,
+  initialSearch = "",
 }: InventoryWorkspaceProps) {
   const orderedGames = orderGamesByPreference(preferences.preferredGames);
   const gameItems = useMemo<Record<string, string>>(
@@ -244,7 +246,7 @@ export function InventoryWorkspace({
   const [loading, setLoading] = useState(true);
 
   // Filters
-  const [q, setQ] = useState("");
+  const [q, setQ] = useState(initialSearch);
   const [game, setGame] = useState("all");
   const [status, setStatus] = useState("all");
   const [locationFilter, setLocationFilter] = useState("all");

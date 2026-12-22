@@ -12,6 +12,8 @@ import {
   FileText,
   Gauge,
   Loader2,
+  MoreHorizontal,
+  Pencil,
   Plus,
   RotateCcw,
   Save,
@@ -81,6 +83,7 @@ import {
   matchesInventoryGroupTab,
   summarizeInventoryGroups,
   type InventoryConflictSnapshot,
+  type InventoryGroup,
   type InventoryGroupTab,
   type InventoryItemSnapshot,
   type InventoryListingSnapshot,
@@ -96,6 +99,8 @@ import {
   type ListingRow,
 } from "@/components/listings/listing-types";
 import { ListingDetailsSheet } from "@/components/listings/listing-details-sheet";
+import { ListingIssueSheet } from "@/components/listings/listing-issue-sheet";
+import { BulkEditDialog } from "@/components/inventory/bulk-edit-dialog";
 
 interface ListingsWorkspaceProps {
   initialListings: ListingRow[];
@@ -104,6 +109,7 @@ interface ListingsWorkspaceProps {
   initialSyncJobs?: InventorySyncJobSnapshot[];
   initialConflicts?: InventoryConflictSnapshot[];
   businessName: string;
+  initialTab?: InventoryGroupTab;
 }
 
 type SortField =
@@ -190,6 +196,7 @@ export function ListingsWorkspace({
   inventoryItems,
   initialSyncJobs = [],
   initialConflicts = [],
+  initialTab = "all",
 }: ListingsWorkspaceProps) {
   const router = useRouter();
   const [listings, setListings] = useState<ListingRow[]>(initialListings);
@@ -198,11 +205,19 @@ export function ListingsWorkspace({
   );
   const [syncJobs, setSyncJobs] = useState<InventorySyncJobSnapshot[]>(initialSyncJobs);
   const [conflicts, setConflicts] = useState<InventoryConflictSnapshot[]>(initialConflicts);
-  const [activeTab, setActiveTab] = useState<InventoryGroupTab>("all");
+  const [activeTab, setActiveTab] = useState<InventoryGroupTab>(initialTab);
   const [marketplaceFilter, setMarketplaceFilter] = useState<string>("all");
   const [accountFilter, setAccountFilter] = useState<string>("all");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [syncingItemIds, setSyncingItemIds] = useState<Set<string>>(new Set());
+  const [bulkEditOpen, setBulkEditOpen] = useState(false);
+  const [issueQueueIds, setIssueQueueIds] = useState<string[]>([]);
+  const [issueIndex, setIssueIndex] = useState(0);
+  const [publishDialogOpen, setPublishDialogOpen] = useState(false);
+  const [publishConnectionIds, setPublishConnectionIds] = useState<string[]>([]);
+  const [inventoryLocations, setInventoryLocations] = useState<
+    Array<{ id: string; code: string; path: string; name: string }>
+  >([]);
   const [searchQuery, setSearchQuery] = useState("");
   const [sortField, setSortField] = useState<SortField>("newest");
   const [sortDirection, setSortDirection] = useState<SortDirection>("desc");
@@ -726,6 +741,48 @@ export function ListingsWorkspace({
     [inventorySource, listings, syncJobs, conflicts, connections]
   );
 
+  const selectableConnections = useMemo(
+    () =>
+      connections.filter(
+        (c) => c.status === "connected" || c.status === "csv_only"
+      ),
+    [connections]
+  );
+
+  const selectedGroups = useMemo(
+    () => groups.filter((g) => selectedIds.has(g.inventoryItemId)),
+    [groups, selectedIds]
+  );
+
+  const selectedItemIds = useMemo(
+    () => selectedGroups.map((group) => group.inventoryItemId),
+    [selectedGroups]
+  );
+
+  const selectedIssueGroups = useMemo(
+    () =>
+      selectedGroups.filter(
+        (g) =>
+          g.status === "needs_attention" ||
+          g.status === "sync_failed" ||
+          g.hasSyncFailure
+      ),
+    [selectedGroups]
+  );
+
+  const issueGroups = useMemo(
+    () =>
+      issueQueueIds
+        .map((id) => groups.find((group) => group.inventoryItemId === id))
+        .filter((group): group is InventoryGroup => Boolean(group)),
+    [groups, issueQueueIds]
+  );
+  const safeIssueIndex = Math.min(
+    issueIndex,
+    Math.max(issueGroups.length - 1, 0)
+  );
+  const issueGroup = issueGroups[safeIssueIndex] ?? null;
+
   // Scope groups by marketplace platform & individual account BEFORE computing
   // summary cards and status tabs so every count matches the visible table 1:1.
   const marketplaceScopedGroups = useMemo(
@@ -882,6 +939,37 @@ export function ListingsWorkspace({
     setActiveTab("all");
     setMarketplaceFilter("all");
     setAccountFilter("all");
+    setSelectedIds(new Set());
+  }
+
+  function changeStatusTab(nextTab: InventoryGroupTab) {
+    setActiveTab(nextTab);
+    setSelectedIds(new Set());
+  }
+
+  function openIssueQueue(items: InventoryGroup[]) {
+    if (items.length === 0) return;
+    setIssueQueueIds(items.map((item) => item.inventoryItemId));
+    setIssueIndex(0);
+  }
+
+  function closeIssuePanel() {
+    setIssueQueueIds([]);
+    setIssueIndex(0);
+  }
+
+  function openPublishDialog() {
+    setPublishConnectionIds(selectableConnections.map((c) => c.id));
+    setPublishDialogOpen(true);
+  }
+
+  function continueToPublish() {
+    if (selectedItemIds.length === 0 || publishConnectionIds.length === 0) return;
+    const sp = new URLSearchParams();
+    sp.set("inventoryItemId", selectedItemIds.join(","));
+    sp.set("connectionId", publishConnectionIds.join(","));
+    setPublishDialogOpen(false);
+    router.push(`/listings/create?${sp.toString()}`);
   }
 
   function toggleSelect(inventoryItemId: string) {
@@ -905,51 +993,47 @@ export function ListingsWorkspace({
     });
   }
 
+  async function openBulkEdit() {
+    if (selectedItemIds.length === 0) return;
+    if (inventoryLocations.length === 0) {
+      try {
+        const res = await fetch("/api/locations");
+        const json = await res.json().catch(() => ({}));
+        if (Array.isArray(json.locations)) setInventoryLocations(json.locations);
+      } catch {
+        // Keep bulk edit usable without location options.
+      }
+    }
+    setBulkEditOpen(true);
+  }
+
   const summaryCards: Array<{
     key: InventoryGroupTab;
     label: string;
-    value: string;
-    hint: string;
-    tone: string;
+    value: number;
+    tone?: string;
   }> = [
+    { key: "all", label: "All Items", value: tabCounts.all },
     {
       key: "active",
-      label: "Active Items",
-      value: String(summaryMetrics.activeItems),
-      hint: `${summaryMetrics.activeListings} live marketplace listing${summaryMetrics.activeListings === 1 ? "" : "s"}`,
+      label: "Active",
+      value: tabCounts.active,
       tone: "text-emerald-600 dark:text-emerald-400",
     },
-    {
-      key: "draft",
-      label: "Drafts",
-      value: String(summaryMetrics.draftItems),
-      hint: "Inventory items with unpublished drafts",
-      tone: "text-foreground",
-    },
-    {
-      key: "sold_out",
-      label: "Sold Out",
-      value: String(summaryMetrics.soldOutItems),
-      hint: "Inventory items with 0 available stock",
-      tone:
-        summaryMetrics.soldOutItems > 0
-          ? "text-amber-600 dark:text-amber-400"
-          : "text-foreground",
-    },
+    { key: "draft", label: "Drafts", value: tabCounts.draft },
     {
       key: "needs_attention",
       label: "Needs Attention",
-      value: String(summaryMetrics.needsAttentionItems),
-      hint: "Sync failures, listing errors, or oversell risk",
+      value: tabCounts.needs_attention,
       tone:
-        summaryMetrics.needsAttentionItems > 0
+        tabCounts.needs_attention > 0
           ? "text-destructive"
           : "text-foreground",
     },
   ];
 
-  const tabs: Array<{ key: InventoryGroupTab; label: string; count: number }> = [
-    { key: "all", label: "All Inventory", count: tabCounts.all },
+  const statusTabs: Array<{ key: InventoryGroupTab; label: string; count: number }> = [
+    { key: "all", label: "All Statuses", count: tabCounts.all },
     { key: "active", label: "Active", count: tabCounts.active },
     { key: "draft", label: "Drafts", count: tabCounts.draft },
     { key: "sold_out", label: "Sold Out", count: tabCounts.sold_out },
@@ -994,14 +1078,10 @@ export function ListingsWorkspace({
   }
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-3 pb-20">
       <PageHeader
         title="Listings"
         description="Manage and publish your card listings."
-        breadcrumbs={[
-          { label: "Dashboard", href: "/dashboard" },
-          { label: "Listings" },
-        ]}
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <Button
@@ -1131,260 +1211,193 @@ export function ListingsWorkspace({
         </Alert>
       )}
 
-      {/* Summary Cards */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        {summaryCards.map((card) => (
-          <button
-            key={card.label}
-            type="button"
-            onClick={() => setActiveTab(card.key)}
-            className={cn(
-              "rounded-xl border bg-card p-3.5 text-left shadow-xs transition-all hover:border-primary/40",
-              activeTab === card.key && card.key !== "all" && "ring-1 ring-primary/40"
-            )}
-          >
-            <p className="text-xs font-medium text-muted-foreground">
-              {card.label}
-            </p>
-            <p className={cn("mt-1 text-2xl font-semibold tabular-nums", card.tone)}>
-              {card.value}
-            </p>
-            <p className="mt-0.5 text-[11px] text-muted-foreground">{card.hint}</p>
-          </button>
-        ))}
-      </div>
-
-      {/* Status Tabs + Filters */}
-      <div className="space-y-3">
+      {/* Compact Summary Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div
           role="tablist"
-          aria-label="Listing status"
-          className="flex w-full flex-wrap items-center gap-1 rounded-lg bg-muted/60 p-1"
+          aria-label="Listing status summary"
+          className="flex w-full items-stretch divide-x overflow-x-auto rounded-lg border bg-card shadow-xs sm:w-auto"
         >
-          {tabs.map((tab) => {
-            const active = activeTab === tab.key;
+          {summaryCards.map((card) => {
+            const active = activeTab === card.key;
             return (
               <button
-                key={tab.key}
+                key={card.key}
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => setActiveTab(tab.key)}
+                onClick={() => changeStatusTab(card.key)}
                 className={cn(
-                  "inline-flex flex-1 basis-[calc(50%-0.25rem)] items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium transition-all sm:flex-none sm:basis-auto",
-                  active
-                    ? "bg-background text-foreground shadow-xs"
-                    : "text-muted-foreground hover:text-foreground"
+                  "flex shrink-0 items-center gap-2 px-3 py-2 text-left text-xs transition-colors hover:bg-muted/50",
+                  active ? "bg-primary/5" : ""
                 )}
               >
-                {tab.label}
                 <span
                   className={cn(
-                    "rounded-full px-1.5 py-0.2 text-[10px] tabular-nums",
-                    active
-                      ? "bg-primary/10 text-primary"
-                      : "bg-background/70 text-muted-foreground"
+                    "font-medium",
+                    active ? "text-foreground" : "text-muted-foreground"
                   )}
                 >
-                  {tab.count}
+                  {card.label}
+                </span>
+                <span
+                  className={cn(
+                    "text-sm font-semibold tabular-nums",
+                    card.tone ?? "text-foreground"
+                  )}
+                >
+                  {card.value}
                 </span>
               </button>
             );
           })}
         </div>
-
-        <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative w-full sm:w-64">
-              <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted-foreground" />
-              <Input
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search title, card, SKU, set..."
-                className="h-9 pl-8 pr-7 text-xs"
-              />
-              {searchQuery && (
-                <button
-                  type="button"
-                  onClick={() => setSearchQuery("")}
-                  aria-label="Clear search"
-                  className="absolute right-2.5 top-2.5 text-muted-foreground transition-colors hover:text-foreground"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              )}
-            </div>
-            <select
-              value={sortSelectValue}
-              onChange={(e) => {
-                const [f, d] = e.target.value.split(":");
-                setSortField(f as SortField);
-                setSortDirection(d as SortDirection);
-              }}
-              aria-label="Sort listings"
-              className="h-9 rounded-md border bg-background px-2 text-xs"
-            >
-              {SORT_ITEMS.map((item) => (
-                <option key={item.value} value={item.value}>
-                  {item.label}
-                </option>
-              ))}
-            </select>
-            {hasActiveFilters && (
-              <Button
-                type="button"
-                size="xs"
-                variant="ghost"
-                onClick={resetFilters}
-                className="h-9 text-xs text-muted-foreground hover:text-foreground"
-              >
-                <RotateCcw className="mr-1 h-3 w-3" />
-                Reset
-              </Button>
-            )}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs text-muted-foreground tabular-nums">
-              {visibleGroups.length} inventory item
-              {visibleGroups.length === 1 ? "" : "s"} · {exportRows.length} listing
-              {exportRows.length === 1 ? "" : "s"}
-            </span>
-            <DropdownMenu>
-              <DropdownMenuTrigger
-                render={
-                  <Button size="sm" variant="outline" className="h-9">
-                    <Columns3 className="mr-1.5 h-3.5 w-3.5" />
-                    Columns
-                  </Button>
-                }
-              />
-              <DropdownMenuContent align="end" className="w-52">
-                <DropdownMenuGroup>
-                  <DropdownMenuLabel>Show Extra Columns</DropdownMenuLabel>
-                  {OPTIONAL_LISTING_COLUMNS.map((col) => (
-                    <DropdownMenuCheckboxItem
-                      key={col.id}
-                      checked={optionalColumns.includes(col.id)}
-                      onCheckedChange={(checked) =>
-                        toggleOptionalColumn(col.id, Boolean(checked))
-                      }
-                    >
-                      {col.label}
-                    </DropdownMenuCheckboxItem>
-                  ))}
-                </DropdownMenuGroup>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          </div>
+        <div className="flex items-center gap-3 text-[11px] text-muted-foreground tabular-nums">
+          <span>
+            {visibleGroups.length} item{visibleGroups.length === 1 ? "" : "s"} ·{" "}
+            {exportRows.length} listing{exportRows.length === 1 ? "" : "s"}
+          </span>
+          <span className="hidden sm:inline">
+            {summaryMetrics.activeListings} live
+          </span>
         </div>
-
-        {marketplaceCounts.length > 0 && (
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => {
-                  setMarketplaceFilter("all");
-                  setAccountFilter("all");
-                }}
-                className={cn(
-                  "inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors",
-                  marketplaceFilter === "all" && accountFilter === "all"
-                    ? "border-primary bg-primary text-primary-foreground shadow-2xs"
-                    : "bg-background text-muted-foreground hover:bg-accent hover:text-foreground"
-                )}
-              >
-                All Marketplaces
-                <span className="rounded-full bg-black/10 px-1.5 py-0.2 text-[10px] tabular-nums">
-                  {groups.length}
-                </span>
-              </button>
-              {marketplaceCounts.map(([provider, count]) => {
-                const active = marketplaceFilter === provider;
-                return (
-                  <button
-                    key={provider}
-                    type="button"
-                    onClick={() => {
-                      setMarketplaceFilter(provider);
-                      setAccountFilter("all");
-                    }}
-                    className={cn(
-                      "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors",
-                      active
-                        ? "border-primary bg-primary/10 text-primary shadow-2xs"
-                        : "bg-background text-muted-foreground hover:bg-accent hover:text-foreground"
-                    )}
-                  >
-                    <MarketplaceIcon
-                      provider={asProvider(provider)}
-                      size="sm"
-                      className="h-4 w-4 rounded-sm shadow-none ring-0"
-                    />
-                    {getProviderDisplayName(provider)}
-                    <span className="rounded-full bg-muted px-1.5 py-0.2 text-[10px] tabular-nums">
-                      {count}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-
-            {accountOptions.length > 0 && (
-              <select
-                value={accountFilter}
-                onChange={(e) => setAccountFilter(e.target.value)}
-                aria-label="Filter by connected marketplace account"
-                className="h-8 rounded-md border bg-background px-2.5 text-xs"
-              >
-                <option value="all">
-                  All Connected Accounts ({accountOptions.length})
-                </option>
-                {accountOptions.map((acc) => (
-                  <option key={acc.id} value={acc.id}>
-                    {acc.label} ({acc.count})
-                  </option>
-                ))}
-              </select>
-            )}
-          </div>
-        )}
       </div>
 
-      {/* Bulk Action Bar */}
-      {selectedIds.size > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/40 px-3.5 py-2 text-xs">
-          <span className="font-medium">
-            {selectedIds.size} inventory item
-            {selectedIds.size === 1 ? "" : "s"} selected
-          </span>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
+      {/* Unified Toolbar */}
+      <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-card p-2 shadow-xs">
+        <div className="relative min-w-[180px] flex-1 sm:max-w-xs">
+          <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-muted-foreground" />
+          <Input
+            value={searchQuery}
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
+              setSelectedIds(new Set());
+            }}
+            placeholder="Search card, SKU, set..."
+            className="h-8 pl-8 pr-7 text-xs"
+          />
+          {searchQuery && (
+            <button
               type="button"
-              size="xs"
-              variant="outline"
-              disabled={busy || syncingItemIds.size > 0}
-              onClick={() => void handleSyncItems(Array.from(selectedIds))}
+              onClick={() => setSearchQuery("")}
+              aria-label="Clear search"
+              className="absolute right-2.5 top-2 text-muted-foreground transition-colors hover:text-foreground"
             >
-              {syncingItemIds.size > 0 ? (
-                <Loader2 className="mr-1 h-3 w-3 animate-spin" />
-              ) : (
-                <RotateCcw className="mr-1 h-3 w-3" />
-              )}
-              Sync Selected
-            </Button>
-            <Button
-              type="button"
-              size="xs"
-              variant="ghost"
-              onClick={() => setSelectedIds(new Set())}
-            >
-              Clear
-            </Button>
-          </div>
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
-      )}
+
+        <select
+          value={activeTab}
+          onChange={(e) =>
+            changeStatusTab(e.target.value as InventoryGroupTab)
+          }
+          aria-label="Filter by status"
+          className="h-8 rounded-md border bg-background px-2 text-xs"
+        >
+          {statusTabs.map((tab) => (
+            <option key={tab.key} value={tab.key}>
+              {tab.label} ({tab.count})
+            </option>
+          ))}
+        </select>
+
+        <select
+          value={marketplaceFilter}
+          onChange={(e) => {
+            setMarketplaceFilter(e.target.value);
+            setAccountFilter("all");
+            setSelectedIds(new Set());
+          }}
+          aria-label="Filter by marketplace"
+          className="h-8 rounded-md border bg-background px-2 text-xs"
+        >
+          <option value="all">All Marketplaces</option>
+          {marketplaceCounts.map(([provider, count]) => (
+            <option key={provider} value={provider}>
+              {getProviderDisplayName(provider)} ({count})
+            </option>
+          ))}
+        </select>
+
+        <select
+          value={accountFilter}
+          onChange={(e) => {
+            setAccountFilter(e.target.value);
+            setSelectedIds(new Set());
+          }}
+          aria-label="Filter by connected marketplace account"
+          disabled={accountOptions.length === 0}
+          className="h-8 max-w-[200px] rounded-md border bg-background px-2 text-xs disabled:opacity-50"
+        >
+          <option value="all">
+            All Connected Accounts{accountOptions.length > 0 ? ` (${accountOptions.length})` : ""}
+          </option>
+          {accountOptions.map((acc) => (
+            <option key={acc.id} value={acc.id}>
+              {acc.label} ({acc.count})
+            </option>
+          ))}
+        </select>
+
+        <select
+          value={sortSelectValue}
+          onChange={(e) => {
+            const [f, d] = e.target.value.split(":");
+            setSortField(f as SortField);
+            setSortDirection(d as SortDirection);
+          }}
+          aria-label="Sort listings"
+          className="h-8 rounded-md border bg-background px-2 text-xs"
+        >
+          {SORT_ITEMS.map((item) => (
+            <option key={item.value} value={item.value}>
+              {item.label}
+            </option>
+          ))}
+        </select>
+
+        <DropdownMenu>
+          <DropdownMenuTrigger
+            render={
+              <Button size="sm" variant="outline" className="h-8 text-xs">
+                <Columns3 className="mr-1.5 h-3.5 w-3.5" />
+                Columns
+              </Button>
+            }
+          />
+          <DropdownMenuContent align="end" className="w-52">
+            <DropdownMenuGroup>
+              <DropdownMenuLabel>Show Extra Columns</DropdownMenuLabel>
+              {OPTIONAL_LISTING_COLUMNS.map((col) => (
+                <DropdownMenuCheckboxItem
+                  key={col.id}
+                  checked={optionalColumns.includes(col.id)}
+                  onCheckedChange={(checked) =>
+                    toggleOptionalColumn(col.id, Boolean(checked))
+                  }
+                >
+                  {col.label}
+                </DropdownMenuCheckboxItem>
+              ))}
+            </DropdownMenuGroup>
+          </DropdownMenuContent>
+        </DropdownMenu>
+
+        {hasActiveFilters && (
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            onClick={resetFilters}
+            className="h-8 text-xs text-muted-foreground hover:text-foreground"
+          >
+            <RotateCcw className="mr-1 h-3 w-3" />
+            Clear Filters
+          </Button>
+        )}
+      </div>
 
       {syncFailureOrOversellCount > 0 && (
         <Alert variant="destructive">
@@ -1421,8 +1434,10 @@ export function ListingsWorkspace({
         connections={connections.map((c) => ({
           id: c.id,
           provider: c.provider,
+          region: c.region ?? null,
           account_identifier: c.account_identifier ?? null,
           shop_domain: c.shop_domain ?? null,
+          policies: c.policies ?? null,
         }))}
         conflicts={conflicts}
         visibleColumns={visibleColumns}
@@ -1441,7 +1456,105 @@ export function ListingsWorkspace({
         onOpenBreakdown={openBreakdown}
         onInventoryQuantitySave={handleInventoryQuantitySave}
         onSyncItem={(id) => handleSyncItems([id])}
+        onOpenIssue={(group) => openIssueQueue([group])}
       />
+
+      {/* Sticky Bulk Action Bar */}
+      {selectedGroups.length > 0 && (
+        <div className="sticky bottom-3 z-30 flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-background/95 px-3.5 py-2 text-xs shadow-lg backdrop-blur">
+          <span className="font-medium tabular-nums">
+            {selectedGroups.length} item{selectedGroups.length === 1 ? "" : "s"} selected
+          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              size="xs"
+              render={
+                <Link
+                  href={`/listings/create?inventoryItemId=${selectedItemIds.join(",")}`}
+                />
+              }
+              nativeButton={false}
+            >
+              <Plus className="mr-1 h-3 w-3" />
+              Create Listings
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              variant="secondary"
+              disabled={selectableConnections.length === 0}
+              onClick={openPublishDialog}
+              title={
+                selectableConnections.length === 0
+                  ? "Connect a marketplace account first"
+                  : "Choose marketplaces and continue to publish"
+              }
+            >
+              <Send className="mr-1 h-3 w-3" />
+              Publish to Marketplace
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              onClick={() => void openBulkEdit()}
+            >
+              <Pencil className="mr-1 h-3 w-3" />
+              Edit
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={selectedIssueGroups.length === 0}
+              onClick={() => openIssueQueue(selectedIssueGroups)}
+              title={
+                selectedIssueGroups.length === 0
+                  ? "No selected items have listing issues"
+                  : "Review and fix listing issues for selected items"
+              }
+            >
+              <AlertTriangle className="mr-1 h-3 w-3" />
+              Fix Issues
+              {selectedIssueGroups.length > 0
+                ? ` (${selectedIssueGroups.length})`
+                : ""}
+            </Button>
+            <DropdownMenu>
+              <DropdownMenuTrigger
+                render={
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    aria-label="More bulk actions"
+                  >
+                    <MoreHorizontal className="mr-1 h-3 w-3" />
+                    More Actions
+                  </Button>
+                }
+              />
+              <DropdownMenuContent align="end" className="w-48">
+                <DropdownMenuItem
+                  disabled={busy || syncingItemIds.size > 0}
+                  onClick={() => void handleSyncItems(selectedItemIds)}
+                >
+                  {syncingItemIds.size > 0 ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <RotateCcw className="h-3.5 w-3.5" />
+                  )}
+                  Sync Selected
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem onClick={() => setSelectedIds(new Set())}>
+                  Clear Selection
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+        </div>
+      )}
 
       {/* Listing Details Drawer */}
       <ListingDetailsSheet
@@ -1674,6 +1787,149 @@ export function ListingsWorkspace({
         </DialogContent>
       </Dialog>
 
+      <ListingIssueSheet
+        key={
+          issueGroup
+            ? `${issueGroup.inventoryItemId}:${safeIssueIndex}`
+            : "closed"
+        }
+        open={Boolean(issueGroup)}
+        group={issueGroup}
+        connections={connections}
+        syncing={
+          issueGroup ? syncingItemIds.has(issueGroup.inventoryItemId) : false
+        }
+        onClose={closeIssuePanel}
+        onOpenDetails={(listingId) => {
+          closeIssuePanel();
+          setDetailsListingId(listingId);
+        }}
+        onEdit={(listing) => {
+          closeIssuePanel();
+          openEdit(listing);
+        }}
+        onSyncItem={(id) => handleSyncItems([id])}
+        onRefresh={refreshListings}
+        issuePosition={
+          issueGroups.length > 1
+            ? { current: safeIssueIndex + 1, total: issueGroups.length }
+            : undefined
+        }
+        onNextIssue={
+          issueGroups.length > 1 && safeIssueIndex < issueGroups.length - 1
+            ? () => setIssueIndex((index) => index + 1)
+            : undefined
+        }
+      />
+
+      <Dialog open={publishDialogOpen} onOpenChange={setPublishDialogOpen}>
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Publish to Marketplace</DialogTitle>
+            <DialogDescription className="text-xs">
+              Choose the connected marketplace accounts for the{" "}
+              {selectedGroups.length} selected item
+              {selectedGroups.length === 1 ? "" : "s"}. You will review prices and
+              publish in the next step.
+            </DialogDescription>
+          </DialogHeader>
+          {selectableConnections.length === 0 ? (
+            <div className="rounded-lg border border-dashed p-4 text-center text-xs text-muted-foreground">
+              <p>No connected marketplace accounts are available.</p>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                className="mt-2"
+                render={<Link href="/marketplaces" />}
+                nativeButton={false}
+              >
+                <Store className="mr-1 h-3 w-3" />
+                Manage Marketplaces
+              </Button>
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              {selectableConnections.map((conn) => {
+                const checked = publishConnectionIds.includes(conn.id);
+                return (
+                  <button
+                    key={conn.id}
+                    type="button"
+                    role="checkbox"
+                    aria-checked={checked}
+                    onClick={() =>
+                      setPublishConnectionIds((prev) =>
+                        prev.includes(conn.id)
+                          ? prev.filter((id) => id !== conn.id)
+                          : [...prev, conn.id]
+                      )
+                    }
+                    className={cn(
+                      "flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-xs transition-colors",
+                      checked
+                        ? "border-primary bg-primary/[0.06] ring-1 ring-primary/20"
+                        : "bg-background hover:border-primary/40 hover:bg-muted/40"
+                    )}
+                  >
+                    <MarketplaceIcon
+                      provider={asProvider(conn.provider)}
+                      size="sm"
+                      className="h-4 w-4 rounded-sm shadow-none ring-0"
+                    />
+                    <span className="min-w-0 flex-1">
+                      <span className="block font-medium">
+                        {getProviderDisplayName(conn.provider)}
+                      </span>
+                      <span className="block truncate text-[11px] text-muted-foreground">
+                        {conn.account_identifier ||
+                          conn.shop_domain ||
+                          (conn.status === "csv_only"
+                            ? "CSV export and drafts"
+                            : "Connected account")}
+                      </span>
+                    </span>
+                    <span
+                      className={cn(
+                        "flex h-4 w-4 shrink-0 items-center justify-center rounded border-2",
+                        checked
+                          ? "border-primary bg-primary text-primary-foreground"
+                          : "border-muted-foreground/35"
+                      )}
+                      aria-hidden="true"
+                    >
+                      {checked ? "✓" : ""}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          <DialogFooter>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => setPublishDialogOpen(false)}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              disabled={
+                selectableConnections.length === 0 ||
+                publishConnectionIds.length === 0
+              }
+              onClick={continueToPublish}
+            >
+              <Send className="mr-1.5 h-3.5 w-3.5" />
+              Continue to Publish
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <EbayPublishDialog
         open={ebayPublishOpen}
         onOpenChange={setEbayPublishOpen}
@@ -1681,6 +1937,26 @@ export function ListingsWorkspace({
         inventoryItems={inventorySource as unknown as InventoryOption[]}
         onPublished={() => {
           void Promise.all([refreshListings(), refreshLimitStatuses()]);
+        }}
+      />
+
+      <BulkEditDialog
+        open={bulkEditOpen}
+        itemIds={selectedItemIds}
+        listedCount={
+          selectedGroups.filter((g) =>
+            g.publications.some((p) => p.listing.status === "active")
+          ).length
+        }
+        locations={inventoryLocations}
+        onClose={() => setBulkEditOpen(false)}
+        onApplied={async (updatedCount) => {
+          setBulkEditOpen(false);
+          setSelectedIds(new Set());
+          setInfo(
+            `Updated ${updatedCount} inventory item${updatedCount === 1 ? "" : "s"}.`
+          );
+          await refreshListings();
         }}
       />
 

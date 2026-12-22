@@ -12,8 +12,10 @@ export const metadata = { title: "Inventory" };
 
 async function InventoryContent({
   initialDuplicatesOpen,
+  initialSearch,
 }: {
   initialDuplicatesOpen: boolean;
+  initialSearch: string;
 }) {
   const tenant = await getTenantContext();
   if (tenant.status !== "ready" || !tenant.activeBusiness) {
@@ -49,6 +51,7 @@ async function InventoryContent({
       baseCurrency={tenant.activeBusiness.base_currency || "USD"}
       preferences={tenant.user?.preferences ?? DEFAULT_USER_PREFERENCES}
       initialDuplicatesOpen={initialDuplicatesOpen}
+      initialSearch={initialSearch}
     />
   );
 }
@@ -56,18 +59,24 @@ async function InventoryContent({
 async function InventoryPageContent({
   searchParams,
 }: {
-  searchParams: Promise<{ duplicates?: string }>;
+  searchParams: Promise<{ duplicates?: string; q?: string }>;
 }) {
   const params = await searchParams;
   const initialDuplicatesOpen =
     params?.duplicates === "1" || params?.duplicates === "true";
-  return <InventoryContent initialDuplicatesOpen={initialDuplicatesOpen} />;
+  const initialSearch = (params?.q ?? "").trim();
+  return (
+    <InventoryContent
+      initialDuplicatesOpen={initialDuplicatesOpen}
+      initialSearch={initialSearch}
+    />
+  );
 }
 
 export default function InventoryPage({
   searchParams,
 }: {
-  searchParams: Promise<{ duplicates?: string }>;
+  searchParams: Promise<{ duplicates?: string; q?: string }>;
 }) {
   return (
     <Suspense fallback={<PageLoadingSkeleton cards={4} />}>

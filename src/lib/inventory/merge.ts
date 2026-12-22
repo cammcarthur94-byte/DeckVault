@@ -70,6 +70,13 @@ export interface MergeMarketplaceListing {
   status: string | null;
   quantity: number | null;
   external_listing_id?: string | null;
+  external_product_id?: string | null;
+  external_variant_id?: string | null;
+  external_offer_id?: string | null;
+  listing_price?: number | null;
+  currency?: string | null;
+  last_synced_at?: string | null;
+  metadata?: Record<string, unknown> | null;
   last_error?: string | null;
   sku?: string | null;
 }
@@ -604,6 +611,63 @@ export function getBulkEligibleDuplicateGroups(
       group.suggestedIds.length >= 2 &&
       group.suggestedIds.length === group.records.length
   );
+}
+
+/**
+ * Returns true only when two inventory records describe the same physical
+ * card variant: same verified card identity plus identical condition, finish,
+ * printing, edition, language, grading and currency. Unknown/missing variant
+ * values never auto-match, so scans can safely add stock without merging
+ * different variants or conditions.
+ */
+export function isExactInventoryVariantMatch(
+  a: MergeInventoryRecord,
+  b: MergeInventoryRecord
+): boolean {
+  if (a.archived_at || a.merged_into_item_id || b.archived_at || b.merged_into_item_id) {
+    return false;
+  }
+  // Require a verified identifier on both records.
+  if (!hasVerifiedCardIdentifier(a) || !hasVerifiedCardIdentifier(b)) {
+    return false;
+  }
+  const catalogA = normalizeMergeValue(a.card_catalog_id);
+  const catalogB = normalizeMergeValue(b.card_catalog_id);
+  if (catalogA && catalogB && catalogA !== catalogB) return false;
+
+  const fields: Array<keyof MergeInventoryRecord> = [
+    "game_slug",
+    "set_name",
+    "set_code",
+    "card_number",
+    "rarity",
+    "finish",
+    "printing",
+    "edition",
+    "language",
+    "condition",
+    "grading_status",
+    "grading_company",
+    "grade_value",
+    "currency",
+  ];
+  for (const field of fields) {
+    const av = normalizeDuplicateFieldValue(String(field), a[field]);
+    const bv = normalizeDuplicateFieldValue(String(field), b[field]);
+    if (av !== bv) return false;
+    const requiredUnknown =
+      (field === "finish" || field === "condition" || field === "language") &&
+      (av === "" || av === "unknown" || av === "needs_review");
+    if (requiredUnknown) return false;
+  }
+  return true;
+}
+
+export function findExactInventoryVariantMatch(
+  records: readonly MergeInventoryRecord[],
+  candidate: MergeInventoryRecord
+): MergeInventoryRecord | null {
+  return records.find((record) => isExactInventoryVariantMatch(record, candidate)) ?? null;
 }
 
 export function weightedAverage(

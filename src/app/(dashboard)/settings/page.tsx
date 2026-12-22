@@ -3,7 +3,9 @@ import Link from "next/link";
 import { AlertTriangle } from "lucide-react";
 import { getTenantContext } from "@/lib/tenant/context";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { canManageBusinessSettings } from "@/lib/tenant/permissions";
+import type { BusinessRole } from "@/types/database";
 import { DEFAULT_USER_PREFERENCES } from "@/lib/settings/preferences";
 import { SettingsWorkspace } from "@/components/settings/settings-workspace";
 import { PageLoadingSkeleton } from "@/components/shared/loading-skeleton";
@@ -52,7 +54,7 @@ async function SettingsContent() {
     timeZone: "UTC",
   }).format(now);
 
-  const [locationsResult, scansResult, connectionsResult, authResult] =
+  const [locationsResult, scansResult, connectionsResult, authResult, membersResult] =
     await Promise.all([
       supabase
         ? supabase
@@ -78,6 +80,13 @@ async function SettingsContent() {
       supabase
         ? supabase.auth.getUser()
         : Promise.resolve({ data: { user: null } }),
+      supabase
+        ? supabase
+            .from("business_members")
+            .select("user_id, role, created_at")
+            .eq("business_id", businessId)
+            .order("created_at", { ascending: true })
+        : Promise.resolve({ data: [] }),
     ]);
 
   const authUser = authResult.data.user;
@@ -96,6 +105,57 @@ async function SettingsContent() {
     }
   }
   const hasEmailIdentity = providers.has("email");
+
+  const rawMembers = (membersResult.data ?? []) as Array<{
+    user_id: string;
+    role: BusinessRole;
+    created_at: string;
+  }>;
+  const profileById = new Map<
+    string,
+    { full_name: string | null; email: string | null; avatar_url: string | null }
+  >();
+  if (rawMembers.length > 0) {
+    // Profiles are self-read under RLS; use the server admin client only to
+    // resolve display names for members who already belong to this workspace.
+    const admin = createSupabaseAdminClient();
+    const profileClient = admin ?? supabase;
+    if (profileClient) {
+      const { data: profiles } = await profileClient
+        .from("profiles")
+        .select("id, full_name, email, avatar_url")
+        .in(
+          "id",
+          rawMembers.map((member) => member.user_id)
+        );
+      for (const profile of profiles ?? []) {
+        profileById.set(String(profile.id), {
+          full_name: (profile.full_name as string | null) ?? null,
+          email: (profile.email as string | null) ?? null,
+          avatar_url: (profile.avatar_url as string | null) ?? null,
+        });
+      }
+    }
+  }
+  const teamMembers = rawMembers.map((member) => {
+    const isCurrentUser = member.user_id === tenant.user?.id;
+    const profile = profileById.get(member.user_id);
+    return {
+      id: member.user_id,
+      name:
+        profile?.full_name ??
+        (isCurrentUser ? tenant.user?.fullName ?? null : null),
+      email:
+        profile?.email ??
+        (isCurrentUser ? tenant.user?.email ?? null : null),
+      avatarUrl:
+        profile?.avatar_url ??
+        (isCurrentUser ? tenant.user?.avatarUrl ?? null : null),
+      role: member.role,
+      joinedAt: member.created_at,
+      isCurrentUser,
+    };
+  });
 
   return (
     <SettingsWorkspace
@@ -117,6 +177,7 @@ async function SettingsContent() {
       scansThisMonth={scansResult.count ?? 0}
       connectedMarketplaces={connectionsResult.count ?? 0}
       monthLabel={monthLabel}
+      teamMembers={teamMembers}
     />
   );
 }

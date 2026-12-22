@@ -1,6 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
@@ -17,13 +24,19 @@ import {
   Lock,
   LogOut,
   Mail,
+  Monitor,
+  Moon,
   Palette,
   RotateCcw,
   Save,
   ScanLine,
+  Search,
   ShieldCheck,
   Sparkles,
+  Sun,
+  Upload,
   UserRound,
+  Users,
 } from "lucide-react";
 import type { BusinessRole, Business } from "@/types/database";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
@@ -35,7 +48,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/badge";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
   Card,
   CardContent,
@@ -56,6 +69,14 @@ import {
   AvatarImage,
 } from "@/components/ui/avatar";
 import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
   CONDITION_LABELS,
   CARD_CONDITIONS,
   CURRENCY_OPTIONS,
@@ -66,17 +87,32 @@ import {
 import { SUPPORTED_GAMES } from "@/lib/config/games";
 
 type SettingsSection =
-  | "account"
+  | "profile"
+  | "security"
+  | "appearance"
+  | "notifications"
   | "scanning"
   | "inventory"
-  | "notifications"
   | "business"
+  | "team"
   | "billing";
+
+type SettingsGroup = "personal" | "preferences" | "business";
 
 interface LocationOption {
   id: string;
   code: string;
   path: string;
+}
+
+interface TeamMember {
+  id: string;
+  name: string | null;
+  email: string | null;
+  avatarUrl: string | null;
+  role: BusinessRole;
+  joinedAt: string;
+  isCurrentUser: boolean;
 }
 
 interface SettingsWorkspaceProps {
@@ -95,6 +131,7 @@ interface SettingsWorkspaceProps {
   scansThisMonth: number;
   connectedMarketplaces: number;
   monthLabel: string;
+  teamMembers: TeamMember[];
 }
 
 interface SectionMessage {
@@ -102,74 +139,105 @@ interface SectionMessage {
   text: string;
 }
 
+const GROUP_LABELS: Record<SettingsGroup, string> = {
+  personal: "Personal",
+  preferences: "Preferences",
+  business: "Business",
+};
+
 const NAV_ITEMS: Array<{
   id: SettingsSection;
   label: string;
-  description: string;
-  group: "personal" | "business";
+  group: SettingsGroup;
   icon: React.ComponentType<{ className?: string }>;
+  keywords: string;
 }> = [
   {
-    id: "account",
-    label: "My Account",
-    description: "Profile, sign-in, and appearance",
+    id: "profile",
+    label: "My Profile",
     group: "personal",
     icon: UserRound,
+    keywords: "profile name email avatar picture photo account",
   },
   {
-    id: "scanning",
-    label: "Scanning Preferences",
-    description: "Default game, language, and review behavior",
+    id: "security",
+    label: "Security",
     group: "personal",
-    icon: ScanLine,
+    icon: ShieldCheck,
+    keywords: "security password sign in login providers reset sign out",
   },
   {
-    id: "inventory",
-    label: "Inventory Preferences",
-    description: "Defaults for new stock and imports",
+    id: "appearance",
+    label: "Appearance",
     group: "personal",
-    icon: Boxes,
+    icon: Palette,
+    keywords: "appearance theme light dark system display",
   },
   {
     id: "notifications",
     label: "Notifications",
-    description: "Alerts and updates",
     group: "personal",
     icon: Bell,
+    keywords: "notifications alerts email push",
+  },
+  {
+    id: "scanning",
+    label: "Scanning",
+    group: "preferences",
+    icon: ScanLine,
+    keywords: "scanning scanner default game language condition review games",
+  },
+  {
+    id: "inventory",
+    label: "Inventory",
+    group: "preferences",
+    icon: Boxes,
+    keywords: "inventory location condition currency defaults sku import",
   },
   {
     id: "business",
-    label: "Business Settings",
-    description: "Name, currency, SKU format, time zone",
+    label: "Business Details",
     group: "business",
     icon: Building2,
+    keywords: "business name currency time zone timezone sku prefix",
+  },
+  {
+    id: "team",
+    label: "Team & Permissions",
+    group: "business",
+    icon: Users,
+    keywords: "team members permissions roles access workspace",
   },
   {
     id: "billing",
     label: "Billing & Subscription",
-    description: "Plan and usage overview",
     group: "business",
     icon: CreditCard,
+    keywords: "billing subscription plan usage invoices payment",
   },
 ];
 
 const SECTION_TITLES: Record<SettingsSection, string> = {
-  account: "My Account",
-  scanning: "Scanning Preferences",
-  inventory: "Inventory Preferences",
+  profile: "My Profile",
+  security: "Security",
+  appearance: "Appearance",
   notifications: "Notifications",
-  business: "Business Settings",
+  scanning: "Scanning",
+  inventory: "Inventory",
+  business: "Business Details",
+  team: "Team & Permissions",
   billing: "Billing & Subscription",
 };
 
 const SECTION_DESCRIPTIONS: Record<SettingsSection, string> = {
-  account: "Manage your profile, sign-in methods, password, and theme.",
-  scanning:
-    "Set your personal scanning defaults. These do not change other team members.",
-  inventory:
-    "Set defaults for new inventory records and imports. These apply to your account.",
-  notifications: "See which alerts DeckLedger can send in this version.",
-  business: "These settings apply to everyone in this business workspace.",
+  profile: "Update your name and profile picture. Email changes use a secure confirmation flow.",
+  security: "Manage your password, connected sign-in methods, and current session.",
+  appearance: "Choose how DeckLedger looks on this device.",
+  notifications: "Check which alerts DeckLedger can send in this version.",
+  scanning: "Set your personal scanning defaults. Other team members keep their own.",
+  inventory: "Set defaults for new inventory records and imports.",
+  business: "Shared details used across inventory, listings, and reports.",
+  team: "Review workspace members and what each role can do.",
   billing: "Review your current plan and usage.",
 };
 
@@ -190,7 +258,7 @@ function SectionMessageView({ message }: { message: SectionMessage | null }) {
   if (!message) return null;
   if (message.tone === "success") {
     return (
-      <Alert className="border-emerald-500/30 bg-emerald-500/5">
+      <Alert className="border-emerald-500/30 bg-emerald-500/5 py-2">
         <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
         <AlertDescription className="text-xs text-foreground">
           {message.text}
@@ -200,14 +268,14 @@ function SectionMessageView({ message }: { message: SectionMessage | null }) {
   }
   if (message.tone === "error") {
     return (
-      <Alert variant="destructive">
+      <Alert variant="destructive" className="py-2">
         <AlertTriangle className="h-4 w-4" />
         <AlertDescription className="text-xs">{message.text}</AlertDescription>
       </Alert>
     );
   }
   return (
-    <Alert>
+    <Alert className="py-2">
       <Info className="h-4 w-4" />
       <AlertDescription className="text-xs">{message.text}</AlertDescription>
     </Alert>
@@ -228,7 +296,7 @@ function FormActions({
   disabled?: boolean;
 }) {
   return (
-    <div className="flex flex-col-reverse gap-2 border-t pt-4 sm:flex-row sm:items-center sm:justify-end">
+    <div className="flex flex-col-reverse gap-2 border-t pt-3 sm:flex-row sm:items-center sm:justify-end">
       <Button
         type="button"
         variant="outline"
@@ -255,22 +323,20 @@ async function readJson(response: Response) {
   return response.json().catch(() => ({}));
 }
 
-function AccountSection({
+function ProfileSection({
   user,
-  connectedProviders,
   hasEmailIdentity,
   onSaved,
   onDirtyChange,
 }: {
   user: SettingsWorkspaceProps["user"];
-  connectedProviders: string[];
   hasEmailIdentity: boolean;
   onSaved: (profile: { fullName: string; avatarUrl: string | null }) => void;
   onDirtyChange: (dirty: boolean) => void;
 }) {
   const router = useRouter();
   const { notify } = useToast();
-  const { theme, setTheme } = useTheme();
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const savedName = user.fullName ?? "";
   const savedAvatar = user.avatarUrl ?? "";
@@ -278,33 +344,71 @@ function AccountSection({
 
   const [name, setName] = useState(savedName);
   const [avatarUrl, setAvatarUrl] = useState(savedAvatar);
+  const [avatarPreview, setAvatarPreview] = useState("");
+  const [avatarUploading, setAvatarUploading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [message, setMessage] = useState<SectionMessage | null>(null);
+
+  const [emailDialogOpen, setEmailDialogOpen] = useState(false);
   const [emailDraft, setEmailDraft] = useState(savedEmail);
-  const [profileMessage, setProfileMessage] = useState<SectionMessage | null>(
-    null
-  );
-  const [profileSaving, setProfileSaving] = useState(false);
+  const [emailSaving, setEmailSaving] = useState(false);
+  const [emailMessage, setEmailMessage] = useState<SectionMessage | null>(null);
 
-  const [newPassword, setNewPassword] = useState("");
-  const [confirmPassword, setConfirmPassword] = useState("");
-  const [passwordMessage, setPasswordMessage] =
-    useState<SectionMessage | null>(null);
-  const [passwordSaving, setPasswordSaving] = useState(false);
-  const [resetSending, setResetSending] = useState(false);
-
-  const [signingOut, setSigningOut] = useState(false);
-
-  const profileFieldsDirty =
-    name.trim() !== savedName || avatarUrl.trim() !== savedAvatar;
-  const profileDirty = profileFieldsDirty || emailDraft.trim() !== savedEmail;
+  const dirty = name.trim() !== savedName || avatarUrl.trim() !== savedAvatar;
 
   useEffect(() => {
-    onDirtyChange(profileDirty);
-  }, [profileDirty, onDirtyChange]);
+    onDirtyChange(dirty);
+  }, [dirty, onDirtyChange]);
+
+  async function handleAvatarFile(file: File | null) {
+    if (!file) return;
+    setMessage(null);
+    if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
+      setMessage({ tone: "error", text: "Use a JPEG, PNG, or WebP image." });
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      setMessage({ tone: "error", text: "Profile pictures must be 5 MB or smaller." });
+      return;
+    }
+    const localPreview = URL.createObjectURL(file);
+    setAvatarPreview(localPreview);
+    setAvatarUploading(true);
+    try {
+      const body = new FormData();
+      body.append("file", file);
+      const res = await fetch("/api/settings/account/avatar", {
+        method: "POST",
+        body,
+      });
+      const json = await readJson(res);
+      if (!res.ok || !json.url) {
+        setAvatarPreview("");
+        setMessage({
+          tone: "error",
+          text: json.error || "Could not upload profile picture.",
+        });
+        return;
+      }
+      setAvatarUrl(json.url as string);
+      setAvatarPreview(json.url as string);
+    } catch {
+      setAvatarPreview("");
+      setMessage({
+        tone: "error",
+        text: "Network error while uploading profile picture.",
+      });
+    } finally {
+      URL.revokeObjectURL(localPreview);
+      setAvatarUploading(false);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  }
 
   async function handleSaveProfile(e: React.FormEvent) {
     e.preventDefault();
-    setProfileMessage(null);
-    setProfileSaving(true);
+    setMessage(null);
+    setSaving(true);
     try {
       const res = await fetch("/api/settings/account", {
         method: "PATCH",
@@ -317,7 +421,7 @@ function AccountSection({
       });
       const json = await readJson(res);
       if (!res.ok) {
-        setProfileMessage({
+        setMessage({
           tone: "error",
           text: json.error || "We could not save your profile. Please try again.",
         });
@@ -329,27 +433,25 @@ function AccountSection({
       };
       setName(saved.fullName);
       setAvatarUrl(saved.avatarUrl ?? "");
+      setAvatarPreview(saved.avatarUrl ?? "");
       onSaved(saved);
-      setProfileMessage({
-        tone: "success",
-        text: "Profile updated.",
-      });
+      setMessage({ tone: "success", text: "Profile updated." });
       notify({ title: "Profile updated", variant: "success" });
       router.refresh();
     } catch {
-      setProfileMessage({
+      setMessage({
         tone: "error",
         text: "Network error. Check your connection and try again.",
       });
     } finally {
-      setProfileSaving(false);
+      setSaving(false);
     }
   }
 
   async function handleUpdateEmail(e: React.FormEvent) {
     e.preventDefault();
-    setProfileMessage(null);
-    setProfileSaving(true);
+    setEmailMessage(null);
+    setEmailSaving(true);
     try {
       const res = await fetch("/api/settings/account", {
         method: "PATCH",
@@ -361,47 +463,257 @@ function AccountSection({
       });
       const json = await readJson(res);
       if (!res.ok) {
-        setProfileMessage({
+        setEmailMessage({
           tone: "error",
           text: json.error || "We could not start the email change. Please try again.",
         });
         return;
       }
-      setEmailDraft(savedEmail);
-      setProfileMessage({ tone: "success", text: json.message });
+      setEmailMessage({ tone: "success", text: json.message });
       notify({ title: "Email change started", variant: "success" });
     } catch {
-      setProfileMessage({
+      setEmailMessage({
         tone: "error",
         text: "Network error. Check your connection and try again.",
       });
     } finally {
-      setProfileSaving(false);
+      setEmailSaving(false);
     }
   }
 
   function handleCancelProfile() {
     setName(savedName);
     setAvatarUrl(savedAvatar);
-    setEmailDraft(savedEmail);
-    setProfileMessage(null);
+    setAvatarPreview("");
+    setMessage(null);
   }
+
+  const shownAvatar = avatarPreview || avatarUrl;
+
+  return (
+    <div className="space-y-3">
+      <SectionMessageView message={message} />
+      <Card className="shadow-xs">
+        <CardHeader className="px-4 pb-2 pt-3">
+          <CardTitle className="text-sm">Profile Information</CardTitle>
+        </CardHeader>
+        <CardContent className="px-4 pb-4 pt-0">
+          <form onSubmit={handleSaveProfile} className="space-y-3">
+            <div className="flex flex-col gap-4 sm:flex-row sm:items-start">
+              <div className="flex items-center gap-3 sm:w-36 sm:flex-col sm:items-start">
+                <Avatar className="h-16 w-16 border">
+                  {shownAvatar.trim() ? (
+                    <AvatarImage src={shownAvatar.trim()} alt="Profile picture" />
+                  ) : null}
+                  <AvatarFallback className="bg-primary/10 text-base font-semibold text-primary">
+                    {initialsFor(name, savedEmail)}
+                  </AvatarFallback>
+                </Avatar>
+                <div className="flex flex-wrap gap-1.5">
+                  <input
+                    ref={fileInputRef}
+                    id="settings-avatar-upload"
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    className="sr-only"
+                    onChange={(e) => void handleAvatarFile(e.target.files?.[0] ?? null)}
+                  />
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={avatarUploading || saving}
+                    onClick={() => fileInputRef.current?.click()}
+                  >
+                    {avatarUploading ? (
+                      <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                    ) : (
+                      <Upload className="mr-1 h-3 w-3" />
+                    )}
+                    Upload
+                  </Button>
+                  {shownAvatar && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      disabled={avatarUploading || saving}
+                      onClick={() => {
+                        setAvatarUrl("");
+                        setAvatarPreview("");
+                      }}
+                    >
+                      Remove
+                    </Button>
+                  )}
+                </div>
+                <p className="text-[10px] text-muted-foreground">
+                  JPEG, PNG, or WebP. Max 5 MB.
+                </p>
+              </div>
+
+              <div className="grid flex-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <Label htmlFor="settings-display-name" className="text-xs">
+                    Display Name
+                  </Label>
+                  <Input
+                    id="settings-display-name"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    maxLength={80}
+                    placeholder="Your name"
+                    disabled={saving || avatarUploading}
+                    className="h-8 text-sm"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="settings-email" className="text-xs">
+                    Email Address
+                  </Label>
+                  {hasEmailIdentity ? (
+                    <div className="flex items-center gap-2">
+                      <Input
+                        id="settings-email"
+                        type="email"
+                        value={savedEmail}
+                        readOnly
+                        disabled
+                        className="h-8 text-sm"
+                      />
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        className="h-8 shrink-0"
+                        onClick={() => {
+                          setEmailDraft(savedEmail);
+                          setEmailMessage(null);
+                          setEmailDialogOpen(true);
+                        }}
+                      >
+                        Change Email
+                      </Button>
+                    </div>
+                  ) : (
+                    <p className="rounded-md border bg-muted/30 px-2.5 py-2 text-[11px] text-muted-foreground">
+                      Managed by your sign-in provider.
+                    </p>
+                  )}
+                  {hasEmailIdentity && (
+                    <p className="text-[10px] text-muted-foreground">
+                      Email changes require confirmation from your inbox.
+                    </p>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <FormActions
+              dirty={dirty}
+              saving={saving}
+              onCancel={handleCancelProfile}
+              saveLabel="Save Changes"
+              disabled={avatarUploading}
+            />
+          </form>
+        </CardContent>
+      </Card>
+
+      <Dialog
+        open={emailDialogOpen}
+        onOpenChange={(open) => {
+          if (!open && !emailSaving) setEmailDialogOpen(false);
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Change Email Address</DialogTitle>
+            <DialogDescription className="text-xs">
+              Enter the new address. Supabase sends a confirmation link before
+              the sign-in email changes.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleUpdateEmail} className="space-y-3">
+            <SectionMessageView message={emailMessage} />
+            <div className="space-y-1">
+              <Label htmlFor="settings-new-email" className="text-xs">
+                New Email Address
+              </Label>
+              <Input
+                id="settings-new-email"
+                type="email"
+                required
+                value={emailDraft}
+                onChange={(e) => setEmailDraft(e.target.value)}
+                disabled={emailSaving || emailMessage?.tone === "success"}
+                className="h-8 text-sm"
+              />
+            </div>
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={emailSaving}
+                onClick={() => setEmailDialogOpen(false)}
+              >
+                Cancel
+              </Button>
+              {emailMessage?.tone === "success" ? (
+                <Button
+                  type="button"
+                  onClick={() => setEmailDialogOpen(false)}
+                >
+                  Done
+                </Button>
+              ) : (
+                <Button
+                  type="submit"
+                  disabled={emailSaving || emailDraft.trim() === savedEmail}
+                >
+                  {emailSaving && (
+                    <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                  )}
+                  Send Confirmation
+                </Button>
+              )}
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}
+
+function SecuritySection({
+  connectedProviders,
+  hasEmailIdentity,
+}: {
+  connectedProviders: string[];
+  hasEmailIdentity: boolean;
+}) {
+  const router = useRouter();
+  const { notify } = useToast();
+  const [passwordOpen, setPasswordOpen] = useState(false);
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [passwordSaving, setPasswordSaving] = useState(false);
+  const [resetSending, setResetSending] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
+  const [message, setMessage] = useState<SectionMessage | null>(null);
+
+  const hasGoogle = connectedProviders.includes("google");
+  const hasApple = connectedProviders.includes("apple");
 
   async function handleChangePassword(e: React.FormEvent) {
     e.preventDefault();
-    setPasswordMessage(null);
+    setMessage(null);
     if (newPassword.length < 8) {
-      setPasswordMessage({
-        tone: "error",
-        text: "Password must be at least 8 characters.",
-      });
+      setMessage({ tone: "error", text: "Password must be at least 8 characters." });
       return;
     }
     if (newPassword !== confirmPassword) {
-      setPasswordMessage({
-        tone: "error",
-        text: "The two passwords do not match.",
-      });
+      setMessage({ tone: "error", text: "The two passwords do not match." });
       return;
     }
     setPasswordSaving(true);
@@ -416,7 +728,7 @@ function AccountSection({
       });
       const json = await readJson(res);
       if (!res.ok) {
-        setPasswordMessage({
+        setMessage({
           tone: "error",
           text: json.error || "We could not update your password. Please try again.",
         });
@@ -424,10 +736,11 @@ function AccountSection({
       }
       setNewPassword("");
       setConfirmPassword("");
-      setPasswordMessage({ tone: "success", text: json.message });
+      setPasswordOpen(false);
+      setMessage({ tone: "success", text: json.message || "Password updated." });
       notify({ title: "Password updated", variant: "success" });
     } catch {
-      setPasswordMessage({
+      setMessage({
         tone: "error",
         text: "Network error. Check your connection and try again.",
       });
@@ -437,7 +750,7 @@ function AccountSection({
   }
 
   async function handleSendReset() {
-    setPasswordMessage(null);
+    setMessage(null);
     setResetSending(true);
     try {
       const res = await fetch("/api/settings/account", {
@@ -447,16 +760,16 @@ function AccountSection({
       });
       const json = await readJson(res);
       if (!res.ok) {
-        setPasswordMessage({
+        setMessage({
           tone: "error",
           text: json.error || "We could not send the reset email. Please try again.",
         });
         return;
       }
-      setPasswordMessage({ tone: "success", text: json.message });
+      setMessage({ tone: "success", text: json.message });
       notify({ title: "Reset email sent", variant: "success" });
     } catch {
-      setPasswordMessage({
+      setMessage({
         tone: "error",
         text: "Network error. Check your connection and try again.",
       });
@@ -475,317 +788,119 @@ function AccountSection({
     router.refresh();
   }
 
-  const hasGoogle = connectedProviders.includes("google");
-  const hasApple = connectedProviders.includes("apple");
+  const providers: Array<{ key: string; label: string; badge?: string }> = [];
+  if (hasEmailIdentity) {
+    providers.push({ key: "email", label: "Email and Password" });
+  }
+  if (hasGoogle) providers.push({ key: "google", label: "Google", badge: "G" });
+  if (hasApple) providers.push({ key: "apple", label: "Apple", badge: "A" });
 
   return (
-    <div className="space-y-4">
-      <SectionMessageView message={profileMessage} />
-
+    <div className="space-y-3">
+      <SectionMessageView message={message} />
       <Card className="shadow-xs">
-        <CardHeader className="pb-3">
-          <CardTitle className="text-base">Profile</CardTitle>
-          <CardDescription className="text-xs">
-            This information appears in your account menu and activity records.
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <form onSubmit={handleSaveProfile} className="space-y-4">
-            <div className="flex flex-col gap-4 sm:flex-row sm:items-start">
-              <Avatar className="h-16 w-16 border">
-                {avatarUrl.trim() ? (
-                  <AvatarImage src={avatarUrl.trim()} alt="Profile picture" />
-                ) : null}
-                <AvatarFallback className="bg-primary/10 text-base font-semibold text-primary">
-                  {initialsFor(name, savedEmail)}
-                </AvatarFallback>
-              </Avatar>
-              <div className="grid flex-1 gap-3 sm:grid-cols-2">
-                <div className="space-y-1.5">
-                  <Label htmlFor="settings-display-name" className="text-xs">
-                    Display Name
-                  </Label>
-                  <Input
-                    id="settings-display-name"
-                    value={name}
-                    onChange={(e) => setName(e.target.value)}
-                    maxLength={80}
-                    placeholder="Your name"
-                    disabled={profileSaving}
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="settings-avatar-url" className="text-xs">
-                    Profile Picture URL
-                  </Label>
-                  <Input
-                    id="settings-avatar-url"
-                    type="url"
-                    value={avatarUrl}
-                    onChange={(e) => setAvatarUrl(e.target.value)}
-                    maxLength={500}
-                    placeholder="https://example.com/photo.jpg"
-                    disabled={profileSaving}
-                  />
-                  <p className="text-[11px] text-muted-foreground">
-                    Optional. Use a public image link. Leave blank to use your initials.
-                  </p>
-                </div>
-              </div>
-            </div>
-
-            {hasEmailIdentity ? (
-              <div className="grid gap-2 border-t pt-4 sm:grid-cols-[1fr_auto] sm:items-end">
-                <div className="space-y-1.5">
-                  <Label htmlFor="settings-email" className="text-xs">
-                    Email Address
-                  </Label>
-                  <Input
-                    id="settings-email"
-                    type="email"
-                    value={emailDraft}
-                    onChange={(e) => setEmailDraft(e.target.value)}
-                    disabled={profileSaving}
-                  />
-                  <p className="text-[11px] text-muted-foreground">
-                    Current sign-in email: {savedEmail || "None"}
-                  </p>
-                </div>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={handleUpdateEmail}
-                  disabled={
-                    profileSaving || emailDraft.trim() === savedEmail
-                  }
-                >
-                  Update Email
-                </Button>
-              </div>
-            ) : (
-              <div className="rounded-md border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
-                Your email address is managed by your sign-in provider.
-              </div>
-            )}
-
-            <FormActions
-              dirty={profileFieldsDirty}
-              saving={profileSaving}
-              onCancel={handleCancelProfile}
-              saveLabel="Save Profile"
-            />
-          </form>
-        </CardContent>
-      </Card>
-
-      <div className="grid gap-4 xl:grid-cols-2">
-        <Card className="shadow-xs">
-          <CardHeader className="pb-3">
-            <CardTitle className="flex items-center gap-2 text-base">
-              <KeyRound className="h-4 w-4 text-primary" />
-              Password
-            </CardTitle>
-            <CardDescription className="text-xs">
-              {hasEmailIdentity
-                ? "Change your password or send a reset link to your email."
-                : "Password sign-in is not enabled for this account."}
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            {hasEmailIdentity ? (
-              <>
-                <SectionMessageView message={passwordMessage} />
-                <form onSubmit={handleChangePassword} className="space-y-3">
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <div className="space-y-1.5">
-                      <Label htmlFor="settings-new-password" className="text-xs">
-                        New Password
-                      </Label>
-                      <Input
-                        id="settings-new-password"
-                        type="password"
-                        autoComplete="new-password"
-                        value={newPassword}
-                        onChange={(e) => setNewPassword(e.target.value)}
-                        minLength={8}
-                        disabled={passwordSaving}
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label htmlFor="settings-confirm-password" className="text-xs">
-                        Confirm Password
-                      </Label>
-                      <Input
-                        id="settings-confirm-password"
-                        type="password"
-                        autoComplete="new-password"
-                        value={confirmPassword}
-                        onChange={(e) => setConfirmPassword(e.target.value)}
-                        minLength={8}
-                        disabled={passwordSaving}
-                      />
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Button
-                      type="submit"
-                      size="sm"
-                      disabled={
-                        passwordSaving ||
-                        resetSending ||
-                        !newPassword ||
-                        !confirmPassword
-                      }
-                    >
-                      {passwordSaving ? (
-                        <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <KeyRound className="mr-1.5 h-3.5 w-3.5" />
-                      )}
-                      Update Password
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={handleSendReset}
-                      disabled={resetSending || passwordSaving}
-                    >
-                      {resetSending ? (
-                        <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Mail className="mr-1.5 h-3.5 w-3.5" />
-                      )}
-                      Send Password Reset Email
-                    </Button>
-                  </div>
-                </form>
-              </>
-            ) : (
-              <p className="text-xs text-muted-foreground">
-                Use your connected sign-in method to manage your password.
-              </p>
-            )}
-          </CardContent>
-        </Card>
-
-        <Card className="shadow-xs">
-          <CardHeader className="pb-3">
-            <CardTitle className="flex items-center gap-2 text-base">
-              <ShieldCheck className="h-4 w-4 text-primary" />
-              Connected Sign-In Methods
-            </CardTitle>
-            <CardDescription className="text-xs">
-              Methods linked to your account.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-2">
-            {hasEmailIdentity && (
-              <div className="flex items-center justify-between gap-3 rounded-md border px-3 py-2 text-xs">
-                <div className="flex items-center gap-2">
-                  <Mail className="h-3.5 w-3.5 text-muted-foreground" />
-                  <span className="font-medium">Email and Password</span>
-                </div>
-                <Badge
-                  variant="secondary"
-                  className="border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                >
-                  Connected
-                </Badge>
-              </div>
-            )}
-            {hasGoogle && (
-              <div className="flex items-center justify-between gap-3 rounded-md border px-3 py-2 text-xs">
-                <div className="flex items-center gap-2">
-                  <span className="flex h-5 w-5 items-center justify-center rounded bg-muted text-[10px] font-semibold">
-                    G
-                  </span>
-                  <span className="font-medium">Google</span>
-                </div>
-                <Badge
-                  variant="secondary"
-                  className="border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                >
-                  Connected
-                </Badge>
-              </div>
-            )}
-            {hasApple && (
-              <div className="flex items-center justify-between gap-3 rounded-md border px-3 py-2 text-xs">
-                <div className="flex items-center gap-2">
-                  <span className="flex h-5 w-5 items-center justify-center rounded bg-muted text-[10px] font-semibold">
-                    A
-                  </span>
-                  <span className="font-medium">Apple</span>
-                </div>
-                <Badge
-                  variant="secondary"
-                  className="border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                >
-                  Connected
-                </Badge>
-              </div>
-            )}
-            {!hasEmailIdentity && !hasGoogle && !hasApple && (
-              <p className="text-xs text-muted-foreground">
-                No sign-in methods were found for this account.
-              </p>
-            )}
-            <p className="pt-1 text-[11px] text-muted-foreground">
-              To add or remove a sign-in method, contact support.
-            </p>
-          </CardContent>
-        </Card>
-      </div>
-
-      <Card className="shadow-xs">
-        <CardHeader className="pb-3">
-          <CardTitle className="flex items-center gap-2 text-base">
-            <Palette className="h-4 w-4 text-primary" />
-            Appearance
+        <CardHeader className="px-4 pb-2 pt-3">
+          <CardTitle className="flex items-center gap-2 text-sm">
+            <KeyRound className="h-4 w-4 text-primary" />
+            Password
           </CardTitle>
-          <CardDescription className="text-xs">
-            Choose how DeckLedger looks on this device.
+          <CardDescription className="text-[11px]">
+            {hasEmailIdentity
+              ? "Change your password or send a reset link to your email."
+              : "Password sign-in is not enabled for this account."}
           </CardDescription>
         </CardHeader>
-        <CardContent className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div className="space-y-0.5">
-            <p className="text-sm font-medium">Theme</p>
-            <p className="text-xs text-muted-foreground">
-              Saved automatically for this browser.
-            </p>
+        <CardContent className="px-4 pb-3 pt-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={!hasEmailIdentity}
+              onClick={() => {
+                setNewPassword("");
+                setConfirmPassword("");
+                setPasswordOpen(true);
+              }}
+            >
+              <KeyRound className="mr-1.5 h-3.5 w-3.5" />
+              Change Password
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={!hasEmailIdentity || resetSending}
+              onClick={() => void handleSendReset()}
+            >
+              {resetSending ? (
+                <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Mail className="mr-1.5 h-3.5 w-3.5" />
+              )}
+              Send Password Reset Email
+            </Button>
           </div>
-          <Select
-            items={{
-              light: "Light",
-              dark: "Dark",
-              system: "Match system",
-            }}
-            value={theme}
-            onValueChange={(value) => {
-              if (value === "light" || value === "dark" || value === "system") {
-                setTheme(value);
-              }
-            }}
-          >
-            <SelectTrigger className="w-full sm:w-44" aria-label="Theme">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="light">Light</SelectItem>
-              <SelectItem value="dark">Dark</SelectItem>
-              <SelectItem value="system">Match system</SelectItem>
-            </SelectContent>
-          </Select>
+          {!hasEmailIdentity && (
+            <p className="mt-2 text-[11px] text-muted-foreground">
+              Use your connected sign-in method to manage your password.
+            </p>
+          )}
         </CardContent>
       </Card>
 
       <Card className="shadow-xs">
-        <CardContent className="flex flex-col gap-3 py-4 sm:flex-row sm:items-center sm:justify-between">
+        <CardHeader className="px-4 pb-2 pt-3">
+          <CardTitle className="flex items-center gap-2 text-sm">
+            <ShieldCheck className="h-4 w-4 text-primary" />
+            Connected Sign-In Methods
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="px-4 pb-4 pt-0">
+          {providers.length === 0 ? (
+            <p className="text-xs text-muted-foreground">
+              No sign-in methods were found for this account.
+            </p>
+          ) : (
+            <div className="divide-y rounded-md border">
+              {providers.map((provider) => (
+                <div
+                  key={provider.key}
+                  className="flex items-center justify-between gap-3 px-3 py-2 text-xs"
+                >
+                  <div className="flex items-center gap-2">
+                    {provider.badge ? (
+                      <span className="flex h-5 w-5 items-center justify-center rounded bg-muted text-[10px] font-semibold">
+                        {provider.badge}
+                      </span>
+                    ) : (
+                      <Mail className="h-3.5 w-3.5 text-muted-foreground" />
+                    )}
+                    <span className="font-medium">{provider.label}</span>
+                  </div>
+                  <Badge
+                    variant="secondary"
+                    className="border-emerald-500/25 bg-emerald-500/10 text-[10px] text-emerald-700 dark:text-emerald-300"
+                  >
+                    Connected
+                  </Badge>
+                </div>
+              ))}
+            </div>
+          )}
+          <p className="mt-2 text-[11px] text-muted-foreground">
+            To add or remove a sign-in method, contact support. Two-factor
+            authentication and active session management are not supported in
+            this version.
+          </p>
+        </CardContent>
+      </Card>
+
+      <Card className="shadow-xs">
+        <CardContent className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
           <div className="space-y-0.5">
             <p className="text-sm font-medium">Sign out</p>
-            <p className="text-xs text-muted-foreground">
+            <p className="text-[11px] text-muted-foreground">
               End your session on this device.
             </p>
           </div>
@@ -793,7 +908,7 @@ function AccountSection({
             type="button"
             variant="outline"
             size="sm"
-            onClick={handleSignOut}
+            onClick={() => void handleSignOut()}
             disabled={signingOut}
             className="text-destructive hover:text-destructive"
           >
@@ -806,7 +921,185 @@ function AccountSection({
           </Button>
         </CardContent>
       </Card>
+
+      <Dialog
+        open={passwordOpen}
+        onOpenChange={(open) => {
+          if (!open && !passwordSaving) setPasswordOpen(false);
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Change Password</DialogTitle>
+            <DialogDescription className="text-xs">
+              Use at least 8 characters. You stay signed in after the change.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleChangePassword} className="space-y-3">
+            <SectionMessageView message={message} />
+            <div className="space-y-1">
+              <Label htmlFor="settings-new-password" className="text-xs">
+                New Password
+              </Label>
+              <Input
+                id="settings-new-password"
+                type="password"
+                autoComplete="new-password"
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                minLength={8}
+                disabled={passwordSaving}
+                className="h-8 text-sm"
+              />
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="settings-confirm-password" className="text-xs">
+                Confirm Password
+              </Label>
+              <Input
+                id="settings-confirm-password"
+                type="password"
+                autoComplete="new-password"
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                minLength={8}
+                disabled={passwordSaving}
+                className="h-8 text-sm"
+              />
+            </div>
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={passwordSaving}
+                onClick={() => setPasswordOpen(false)}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                disabled={passwordSaving || !newPassword || !confirmPassword}
+              >
+                {passwordSaving && (
+                  <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                )}
+                Update Password
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
     </div>
+  );
+}
+
+function AppearanceSection() {
+  const { theme, setTheme } = useTheme();
+  const options: Array<{
+    value: "light" | "dark" | "system";
+    label: string;
+    description: string;
+    icon: React.ComponentType<{ className?: string }>;
+  }> = [
+    { value: "light", label: "Light", description: "Bright interface", icon: Sun },
+    { value: "dark", label: "Dark", description: "Dim interface", icon: Moon },
+    {
+      value: "system",
+      label: "System Default",
+      description: "Match your device",
+      icon: Monitor,
+    },
+  ];
+
+  return (
+    <Card className="shadow-xs">
+      <CardHeader className="px-4 pb-2 pt-3">
+        <CardTitle className="flex items-center gap-2 text-sm">
+          <Palette className="h-4 w-4 text-primary" />
+          Theme
+        </CardTitle>
+        <CardDescription className="text-[11px]">
+          Changes apply immediately and are saved for this browser.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="px-4 pb-4 pt-0">
+        <div className="grid gap-2 sm:grid-cols-3" role="radiogroup" aria-label="Theme">
+          {options.map((option) => {
+            const Icon = option.icon;
+            const selected = theme === option.value;
+            return (
+              <button
+                key={option.value}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                onClick={() => setTheme(option.value)}
+                className={`flex items-center gap-2.5 rounded-md border px-3 py-2.5 text-left transition-colors ${
+                  selected
+                    ? "border-primary bg-primary/5 ring-1 ring-primary/30"
+                    : "hover:bg-muted/40"
+                }`}
+              >
+                <Icon
+                  className={`h-4 w-4 shrink-0 ${
+                    selected ? "text-primary" : "text-muted-foreground"
+                  }`}
+                />
+                <span className="min-w-0 flex-1">
+                  <span className="block text-xs font-medium">{option.label}</span>
+                  <span className="block text-[10px] text-muted-foreground">
+                    {option.description}
+                  </span>
+                </span>
+                {selected && <Check className="h-3.5 w-3.5 shrink-0 text-primary" />}
+              </button>
+            );
+          })}
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+function NotificationsSection() {
+  const items = [
+    "New orders",
+    "Orders awaiting fulfillment",
+    "Failed marketplace synchronization",
+    "Unidentified cards",
+    "Scans requiring review",
+    "Repricing suggestions",
+    "Low inventory",
+    "Import errors",
+  ];
+  return (
+    <Card className="shadow-xs">
+      <CardHeader className="px-4 pb-2 pt-3">
+        <CardTitle className="flex items-center gap-2 text-sm">
+          <BellOff className="h-4 w-4 text-primary" />
+          Notifications are not available yet
+        </CardTitle>
+        <CardDescription className="text-[11px]">
+          DeckLedger does not send email or push alerts in this version. You
+          will find updates in their workspace pages.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="px-4 pb-4 pt-0">
+        <div className="grid gap-1.5 sm:grid-cols-2">
+          {items.map((item) => (
+            <div
+              key={item}
+              className="flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-[11px] text-muted-foreground"
+            >
+              <span>{item}</span>
+              <Badge variant="outline" className="shrink-0 text-[10px]">
+                Unavailable
+              </Badge>
+            </div>
+          ))}
+        </div>
+      </CardContent>
+    </Card>
   );
 }
 
@@ -898,232 +1191,226 @@ function ScanningSection({
   );
 
   return (
-    <Card className="shadow-xs">
-      <CardHeader className="pb-3">
-        <CardTitle className="text-base">Scanning defaults</CardTitle>
-        <CardDescription className="text-xs">
-          These preferences apply to your account in this business. They do not
-          change other team members&apos; scanning setup.
-        </CardDescription>
-      </CardHeader>
-      <CardContent>
-        <form onSubmit={handleSave} className="space-y-5">
-          <SectionMessageView message={message} />
-
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <Label htmlFor="scan-default-game" className="text-xs">
-                Default Card Game
-              </Label>
-              <Select
-                items={gameItems}
-                value={draft.defaultGame}
-                onValueChange={(value) => {
-                  if (value) update("defaultGame", value);
-                }}
-              >
-                <SelectTrigger id="scan-default-game" className="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="auto">Auto Detect</SelectItem>
-                  {SUPPORTED_GAMES.map((game) => (
-                    <SelectItem key={game.slug} value={game.slug}>
-                      {game.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              <p className="text-[11px] text-muted-foreground">
-                Applied as the starting game hint when you open scanning.
-              </p>
+    <div className="space-y-3">
+      <SectionMessageView message={message} />
+      <Card className="shadow-xs">
+        <CardHeader className="px-4 pb-2 pt-3">
+          <CardTitle className="text-sm">Scanning defaults</CardTitle>
+          <CardDescription className="text-[11px]">
+            Personal settings for this business. Other team members keep their own.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="px-4 pb-4 pt-0">
+          <form onSubmit={handleSave} className="space-y-3">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1">
+                <Label htmlFor="scan-default-game" className="text-xs">
+                  Default Card Game
+                </Label>
+                <Select
+                  items={gameItems}
+                  value={draft.defaultGame}
+                  onValueChange={(value) => {
+                    if (value) update("defaultGame", value);
+                  }}
+                >
+                  <SelectTrigger id="scan-default-game" className="h-8 w-full text-sm">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="auto">Auto Detect</SelectItem>
+                    {SUPPORTED_GAMES.map((game) => (
+                      <SelectItem key={game.slug} value={game.slug}>
+                        {game.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <p className="text-[10px] text-muted-foreground">
+                  Starting game hint when you open scanning.
+                </p>
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="scan-default-language" className="text-xs">
+                  Default Language
+                </Label>
+                <Select
+                  items={languageItems}
+                  value={draft.defaultLanguage}
+                  onValueChange={(value) => {
+                    if (value) update("defaultLanguage", value);
+                  }}
+                >
+                  <SelectTrigger id="scan-default-language" className="h-8 w-full text-sm">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {LANGUAGE_OPTIONS.map((option) => (
+                      <SelectItem key={option.value} value={option.value}>
+                        {option.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <p className="text-[10px] text-muted-foreground">
+                  Recognition hint. Detected script still takes priority.
+                </p>
+              </div>
             </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="scan-default-language" className="text-xs">
-                Default Language
-              </Label>
-              <Select
-                items={languageItems}
-                value={draft.defaultLanguage}
-                onValueChange={(value) => {
-                  if (value) update("defaultLanguage", value);
-                }}
-              >
-                <SelectTrigger id="scan-default-language" className="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {LANGUAGE_OPTIONS.map((option) => (
-                    <SelectItem key={option.value} value={option.value}>
-                      {option.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              <p className="text-[11px] text-muted-foreground">
-                Used as a hint for card recognition. Detected script still takes
-                priority.
-              </p>
-            </div>
-          </div>
 
-          <div className="space-y-2 border-t pt-4">
-            <h4 className="text-sm font-semibold">Scanning behavior</h4>
-            <div className="divide-y rounded-lg border">
-              <div className="flex items-start justify-between gap-4 px-3 py-2.5">
-                <div className="space-y-0.5">
-                  <Label htmlFor="scan-continuous" className="text-xs font-medium">
-                    Continuous Mobile Scanning
-                  </Label>
-                  <p className="text-[11px] text-muted-foreground">
-                    Start the live camera automatically when the mobile scanner opens.
-                  </p>
-                </div>
-                <Switch
-                  id="scan-continuous"
-                  checked={draft.continuousMobileScanning}
-                  onCheckedChange={(checked) =>
-                    update("continuousMobileScanning", checked)
-                  }
-                />
-              </div>
-              <div className="flex items-start justify-between gap-4 px-3 py-2.5">
-                <div className="space-y-0.5">
-                  <Label htmlFor="scan-suggestions" className="text-xs font-medium">
-                    Show Recognition Suggestions
-                  </Label>
-                  <p className="text-[11px] text-muted-foreground">
-                    Show ranked catalog suggestions in the card review dialog.
-                  </p>
-                </div>
-                <Switch
-                  id="scan-suggestions"
-                  checked={draft.showRecognitionSuggestions}
-                  onCheckedChange={(checked) =>
-                    update("showRecognitionSuggestions", checked)
-                  }
-                />
-              </div>
-              <div className="flex items-start justify-between gap-4 px-3 py-2.5">
-                <div className="space-y-0.5">
-                  <Label htmlFor="scan-latest" className="text-xs font-medium">
-                    Show Latest Recognized Card
-                  </Label>
-                  <p className="text-[11px] text-muted-foreground">
-                    Show a small summary above the scan results table.
-                  </p>
-                </div>
-                <Switch
-                  id="scan-latest"
-                  checked={draft.showLatestRecognizedCard}
-                  onCheckedChange={(checked) =>
-                    update("showLatestRecognizedCard", checked)
-                  }
-                />
-              </div>
-              <div className="flex items-start justify-between gap-4 px-3 py-2.5">
-                <div className="space-y-0.5">
-                  <div className="flex items-center gap-1.5">
-                    <Lock className="h-3.5 w-3.5 text-muted-foreground" />
-                    <p className="text-xs font-medium">
-                      Require Review for Uncertain Matches
+            <div className="border-t pt-3">
+              <h4 className="mb-1.5 text-xs font-semibold">Scanning behavior</h4>
+              <div className="divide-y rounded-md border">
+                {[
+                  {
+                    id: "scan-continuous",
+                    label: "Continuous Mobile Scanning",
+                    description:
+                      "Start the live camera automatically when the mobile scanner opens.",
+                    checked: draft.continuousMobileScanning,
+                    onChange: (checked: boolean) =>
+                      update("continuousMobileScanning", checked),
+                  },
+                  {
+                    id: "scan-suggestions",
+                    label: "Show Recognition Suggestions",
+                    description:
+                      "Show ranked catalog suggestions in the card review dialog.",
+                    checked: draft.showRecognitionSuggestions,
+                    onChange: (checked: boolean) =>
+                      update("showRecognitionSuggestions", checked),
+                  },
+                  {
+                    id: "scan-latest",
+                    label: "Show Latest Recognized Card",
+                    description:
+                      "Show a small summary above the scan results table.",
+                    checked: draft.showLatestRecognizedCard,
+                    onChange: (checked: boolean) =>
+                      update("showLatestRecognizedCard", checked),
+                  },
+                ].map((row) => (
+                  <div
+                    key={row.id}
+                    className="flex items-start justify-between gap-3 px-3 py-2"
+                  >
+                    <div className="space-y-0.5">
+                      <Label htmlFor={row.id} className="text-xs font-medium">
+                        {row.label}
+                      </Label>
+                      <p className="text-[10px] text-muted-foreground">
+                        {row.description}
+                      </p>
+                    </div>
+                    <Switch
+                      id={row.id}
+                      checked={row.checked}
+                      onCheckedChange={row.onChange}
+                    />
+                  </div>
+                ))}
+                <div className="flex items-start justify-between gap-3 px-3 py-2">
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-1.5">
+                      <Lock className="h-3.5 w-3.5 text-muted-foreground" />
+                      <p className="text-xs font-medium">
+                        Require Review for Uncertain Matches
+                      </p>
+                    </div>
+                    <p className="text-[10px] text-muted-foreground">
+                      Low-confidence scans always go to review. This safeguard
+                      cannot be turned off.
                     </p>
                   </div>
-                  <p className="text-[11px] text-muted-foreground">
-                    Low-confidence and unclear scans always go to review. This
-                    safeguard cannot be turned off.
-                  </p>
+                  <Badge variant="outline" className="shrink-0 text-[10px]">
+                    Always on
+                  </Badge>
                 </div>
-                <Badge variant="outline" className="shrink-0 text-[10px]">
-                  Always on
-                </Badge>
               </div>
             </div>
-          </div>
 
-          <div className="space-y-1.5 border-t pt-4">
-            <Label htmlFor="scan-condition-mode" className="text-xs">
-              Card Condition
-            </Label>
-            <Select
-              items={{
-                ai_assisted: "AI-Assisted Estimate",
-                manual_confirmation: "Manual Confirmation",
-              }}
-              value={draft.conditionMode}
-              onValueChange={(value) => {
-                if (
-                  value === "ai_assisted" ||
-                  value === "manual_confirmation"
-                ) {
-                  update("conditionMode", value);
-                }
-              }}
-            >
-              <SelectTrigger id="scan-condition-mode" className="w-full sm:w-72">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="ai_assisted">AI-Assisted Estimate</SelectItem>
-                <SelectItem value="manual_confirmation">
-                  Manual Confirmation
-                </SelectItem>
-              </SelectContent>
-            </Select>
-            <p className="text-[11px] text-muted-foreground">
-              {draft.conditionMode === "manual_confirmation"
-                ? "Scans keep a condition estimate of Review Required until you confirm the condition."
-                : "Scans show an AI condition estimate. You can still override it during review."}
-            </p>
-          </div>
-
-          <div className="space-y-2 border-t pt-4">
-            <div>
-              <h4 className="text-sm font-semibold">Preferred Card Games</h4>
-              <p className="text-[11px] text-muted-foreground">
-                Choose the games you work with. Selected games appear first in
-                game lists and filters.
+            <div className="space-y-1 border-t pt-3">
+              <Label htmlFor="scan-condition-mode" className="text-xs">
+                Card Condition
+              </Label>
+              <Select
+                items={{
+                  ai_assisted: "AI-Assisted Estimate",
+                  manual_confirmation: "Manual Confirmation",
+                }}
+                value={draft.conditionMode}
+                onValueChange={(value) => {
+                  if (
+                    value === "ai_assisted" ||
+                    value === "manual_confirmation"
+                  ) {
+                    update("conditionMode", value);
+                  }
+                }}
+              >
+                <SelectTrigger
+                  id="scan-condition-mode"
+                  className="h-8 w-full text-sm sm:w-64"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="ai_assisted">AI-Assisted Estimate</SelectItem>
+                  <SelectItem value="manual_confirmation">
+                    Manual Confirmation
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+              <p className="text-[10px] text-muted-foreground">
+                {draft.conditionMode === "manual_confirmation"
+                  ? "Scans keep a condition estimate of Review Required until you confirm the condition."
+                  : "Scans show an AI condition estimate. You can still override it during review."}
               </p>
             </div>
-            <div className="grid gap-2 sm:grid-cols-2">
-              {SUPPORTED_GAMES.map((game) => {
-                const selected = draft.preferredGames.includes(game.slug);
-                return (
-                  <button
-                    key={game.slug}
-                    type="button"
-                    aria-pressed={selected}
-                    onClick={() => toggleGame(game.slug)}
-                    className={`flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-left text-xs transition-colors ${
-                      selected
-                        ? "border-primary/40 bg-primary/8 text-foreground"
-                        : "hover:bg-muted/40"
-                    }`}
-                  >
-                    <span className="font-medium">{game.name}</span>
-                    <span
-                      className={`flex h-4 w-4 items-center justify-center rounded border ${
+
+            <div className="space-y-1.5 border-t pt-3">
+              <div>
+                <h4 className="text-xs font-semibold">Preferred Card Games</h4>
+                <p className="text-[10px] text-muted-foreground">
+                  Selected games appear first in game lists and filters.
+                </p>
+              </div>
+              <div className="grid gap-1.5 sm:grid-cols-3">
+                {SUPPORTED_GAMES.map((game) => {
+                  const selected = draft.preferredGames.includes(game.slug);
+                  return (
+                    <button
+                      key={game.slug}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => toggleGame(game.slug)}
+                      className={`flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-left text-[11px] transition-colors ${
                         selected
-                          ? "border-primary bg-primary text-primary-foreground"
-                          : "border-border"
+                          ? "border-primary/40 bg-primary/8 text-foreground"
+                          : "hover:bg-muted/40"
                       }`}
                     >
-                      {selected && <Check className="h-3 w-3" />}
-                    </span>
-                  </button>
-                );
-              })}
+                      <span className="font-medium">{game.name}</span>
+                      <span
+                        className={`flex h-4 w-4 items-center justify-center rounded border ${
+                          selected
+                            ? "border-primary bg-primary text-primary-foreground"
+                            : "border-border"
+                        }`}
+                      >
+                        {selected && <Check className="h-3 w-3" />}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-          </div>
 
-          <FormActions
-            dirty={dirty}
-            saving={saving}
-            onCancel={handleCancel}
-          />
-        </form>
-      </CardContent>
-    </Card>
+            <FormActions dirty={dirty} saving={saving} onCancel={handleCancel} />
+          </form>
+        </CardContent>
+      </Card>
+    </div>
   );
 }
 
@@ -1224,161 +1511,160 @@ function InventorySection({
   );
 
   return (
-    <Card className="shadow-xs">
-      <CardHeader className="pb-3">
-        <CardTitle className="text-base">Inventory defaults</CardTitle>
-        <CardDescription className="text-xs">
-          These defaults apply to your account when you add a new inventory
-          record or start a CSV import.
-        </CardDescription>
-      </CardHeader>
-      <CardContent>
-        <form onSubmit={handleSave} className="space-y-5">
-          <SectionMessageView message={message} />
-
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <Label htmlFor="inventory-default-location" className="text-xs">
-                Default Inventory Location
-              </Label>
-              <Select
-                items={locationItems}
-                value={draft.defaultInventoryLocationId ?? "none"}
-                onValueChange={(value) => {
-                  if (value) {
-                    update(
-                      "defaultInventoryLocationId",
-                      value === "none" ? null : value
-                    );
-                  }
-                }}
-              >
-                <SelectTrigger id="inventory-default-location" className="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="none">No default location</SelectItem>
-                  {locations.map((location) => (
-                    <SelectItem key={location.id} value={location.id}>
-                      {location.code} — {location.path}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              <p className="text-[11px] text-muted-foreground">
-                Pre-filled on the Add Card form and on new inventory imports.
-              </p>
-            </div>
-
-            <div className="space-y-1.5">
-              <Label htmlFor="inventory-default-condition" className="text-xs">
-                Default Card Condition
-              </Label>
-              <Select
-                items={conditionItems}
-                value={draft.defaultCondition}
-                onValueChange={(value) => {
-                  if (value) {
-                    const allowed = CARD_CONDITIONS.find(
-                      (condition) => condition === value
-                    );
-                    if (allowed) update("defaultCondition", allowed);
-                  }
-                }}
-              >
-                <SelectTrigger
-                  id="inventory-default-condition"
-                  className="w-full"
+    <div className="space-y-3">
+      <SectionMessageView message={message} />
+      <Card className="shadow-xs">
+        <CardHeader className="px-4 pb-2 pt-3">
+          <CardTitle className="text-sm">Inventory defaults</CardTitle>
+          <CardDescription className="text-[11px]">
+            Personal defaults for new inventory records and CSV imports.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="px-4 pb-4 pt-0">
+          <form onSubmit={handleSave} className="space-y-3">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1">
+                <Label htmlFor="inventory-default-location" className="text-xs">
+                  Default Storage Location
+                </Label>
+                <Select
+                  items={locationItems}
+                  value={draft.defaultInventoryLocationId ?? "none"}
+                  onValueChange={(value) => {
+                    if (value) {
+                      update(
+                        "defaultInventoryLocationId",
+                        value === "none" ? null : value
+                      );
+                    }
+                  }}
                 >
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {CARD_CONDITIONS.map((condition) => (
-                    <SelectItem key={condition} value={condition}>
-                      {CONDITION_LABELS[condition]}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              <p className="text-[11px] text-muted-foreground">
-                Pre-filled when you add a card manually.
-              </p>
-            </div>
-
-            <div className="space-y-1.5">
-              <Label htmlFor="inventory-default-currency" className="text-xs">
-                Default Currency
-              </Label>
-              <Select
-                items={currencyItems}
-                value={draft.defaultCurrency ?? "business"}
-                onValueChange={(value) => {
-                  if (value) {
-                    update(
-                      "defaultCurrency",
-                      value === "business" ? null : value
-                    );
-                  }
-                }}
-              >
-                <SelectTrigger
-                  id="inventory-default-currency"
-                  className="w-full"
-                >
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="business">
-                    Use business currency ({businessCurrency})
-                  </SelectItem>
-                  {CURRENCY_OPTIONS.map((option) => (
-                    <SelectItem key={option.value} value={option.value}>
-                      {option.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              <p className="text-[11px] text-muted-foreground">
-                Used for new inventory records you create.
-              </p>
-            </div>
-          </div>
-
-          <div className="space-y-2 border-t pt-4">
-            <h4 className="text-sm font-semibold">Business-managed inventory rules</h4>
-            <div className="space-y-2 rounded-lg border bg-muted/20 p-3 text-xs">
-              <div className="flex items-start gap-2">
-                <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                <p className="text-muted-foreground">
-                  <span className="font-medium text-foreground">
-                    Automatic SKU generation:
-                  </span>{" "}
-                  New records always receive a unique SKU. The SKU prefix is set
-                  in Business Settings.
+                  <SelectTrigger
+                    id="inventory-default-location"
+                    className="h-8 w-full text-sm"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="none">No default location</SelectItem>
+                    {locations.map((location) => (
+                      <SelectItem key={location.id} value={location.id}>
+                        {location.code} — {location.path}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <p className="text-[10px] text-muted-foreground">
+                  Pre-filled on the Add Card form and new imports.
                 </p>
               </div>
-              <div className="flex items-start gap-2">
-                <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                <p className="text-muted-foreground">
-                  <span className="font-medium text-foreground">
-                    Duplicate handling:
-                  </span>{" "}
-                  Choose ask, add separately, or merge compatible rows on each
-                  CSV import. DeckLedger never merges different printings,
-                  conditions, languages, or finishes.
+
+              <div className="space-y-1">
+                <Label htmlFor="inventory-default-condition" className="text-xs">
+                  Default Card Condition
+                </Label>
+                <Select
+                  items={conditionItems}
+                  value={draft.defaultCondition}
+                  onValueChange={(value) => {
+                    if (value) {
+                      const allowed = CARD_CONDITIONS.find(
+                        (condition) => condition === value
+                      );
+                      if (allowed) update("defaultCondition", allowed);
+                    }
+                  }}
+                >
+                  <SelectTrigger
+                    id="inventory-default-condition"
+                    className="h-8 w-full text-sm"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {CARD_CONDITIONS.map((condition) => (
+                      <SelectItem key={condition} value={condition}>
+                        {CONDITION_LABELS[condition]}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <p className="text-[10px] text-muted-foreground">
+                  Pre-filled when you add a card manually.
+                </p>
+              </div>
+
+              <div className="space-y-1">
+                <Label htmlFor="inventory-default-currency" className="text-xs">
+                  Default Currency
+                </Label>
+                <Select
+                  items={currencyItems}
+                  value={draft.defaultCurrency ?? "business"}
+                  onValueChange={(value) => {
+                    if (value) {
+                      update(
+                        "defaultCurrency",
+                        value === "business" ? null : value
+                      );
+                    }
+                  }}
+                >
+                  <SelectTrigger
+                    id="inventory-default-currency"
+                    className="h-8 w-full text-sm"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="business">
+                      Use business currency ({businessCurrency})
+                    </SelectItem>
+                    {CURRENCY_OPTIONS.map((option) => (
+                      <SelectItem key={option.value} value={option.value}>
+                        {option.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <p className="text-[10px] text-muted-foreground">
+                  Used for new inventory records you create.
                 </p>
               </div>
             </div>
-          </div>
 
-          <FormActions
-            dirty={dirty}
-            saving={saving}
-            onCancel={handleCancel}
-          />
-        </form>
-      </CardContent>
-    </Card>
+            <div className="space-y-1.5 border-t pt-3">
+              <h4 className="text-xs font-semibold">Business-managed rules</h4>
+              <div className="space-y-1.5 rounded-md border bg-muted/20 p-2.5 text-[11px]">
+                <div className="flex items-start gap-2">
+                  <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                  <p className="text-muted-foreground">
+                    <span className="font-medium text-foreground">
+                      Automatic SKU generation:
+                    </span>{" "}
+                    New records always receive a unique SKU. The SKU prefix is
+                    set in Business Details.
+                  </p>
+                </div>
+                <div className="flex items-start gap-2">
+                  <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                  <p className="text-muted-foreground">
+                    <span className="font-medium text-foreground">
+                      Duplicate handling:
+                    </span>{" "}
+                    Choose ask, add separately, or merge compatible rows on each
+                    CSV import. DeckLedger never merges different printings,
+                    conditions, languages, or finishes.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <FormActions dirty={dirty} saving={saving} onCancel={handleCancel} />
+          </form>
+        </CardContent>
+      </Card>
+    </div>
   );
 }
 
@@ -1515,20 +1801,10 @@ function BusinessSection({
   }
 
   return (
-    <div className="space-y-4">
-      <Alert>
-        <Building2 className="h-4 w-4" />
-        <AlertTitle className="text-xs font-semibold">
-          Business-wide settings
-        </AlertTitle>
-        <AlertDescription className="text-xs">
-          Changes here apply to every member of this workspace. Only owners and
-          admins can make changes.
-        </AlertDescription>
-      </Alert>
-
+    <div className="space-y-3">
+      <SectionMessageView message={message} />
       {!canManageBusiness && (
-        <Alert>
+        <Alert className="py-2">
           <Lock className="h-4 w-4" />
           <AlertDescription className="text-xs">
             You can view these settings, but only a business owner or admin can
@@ -1536,101 +1812,136 @@ function BusinessSection({
           </AlertDescription>
         </Alert>
       )}
-
       <Card className="shadow-xs">
-        <CardHeader className="pb-3">
-          <CardTitle className="text-base">Business profile</CardTitle>
-          <CardDescription className="text-xs">
-            Core details used across inventory, listings, and reports.
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <form onSubmit={handleSave} className="space-y-5">
-            <SectionMessageView message={message} />
-
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div className="space-y-1.5">
-                <Label htmlFor="business-name" className="text-xs">
-                  Business Name
-                </Label>
-                <Input
-                  id="business-name"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  minLength={2}
-                  maxLength={80}
-                  disabled={!canManageBusiness || saving}
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="business-currency" className="text-xs">
-                  Base Currency
-                </Label>
-                <Select
-                  items={currencyItems}
-                  value={currency.toUpperCase()}
-                  onValueChange={(value) => {
-                    if (value) setCurrency(value);
-                  }}
-                  disabled={!canManageBusiness || saving}
-                >
-                  <SelectTrigger id="business-currency" className="w-full">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {Object.entries(currencyItems).map(([value, label]) => (
-                      <SelectItem key={value} value={value}>
-                        {label}
-                      </SelectItem>
+        <CardContent className="px-4 pb-4 pt-4">
+          <form onSubmit={handleSave} className="space-y-3">
+            <div>
+              <h4 className="text-xs font-semibold">Business Information</h4>
+              <p className="mb-2 text-[10px] text-muted-foreground">
+                Shared across every member of this workspace.
+              </p>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <Label htmlFor="business-name" className="text-xs">
+                    Business Name
+                  </Label>
+                  <Input
+                    id="business-name"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    minLength={2}
+                    maxLength={80}
+                    disabled={!canManageBusiness || saving}
+                    className="h-8 text-sm"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="business-currency" className="text-xs">
+                    Default Currency
+                  </Label>
+                  <Select
+                    items={currencyItems}
+                    value={currency.toUpperCase()}
+                    onValueChange={(value) => {
+                      if (value) setCurrency(value);
+                    }}
+                    disabled={!canManageBusiness || saving}
+                  >
+                    <SelectTrigger
+                      id="business-currency"
+                      className="h-8 w-full text-sm"
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {Object.entries(currencyItems).map(([value, label]) => (
+                        <SelectItem key={value} value={value}>
+                          {label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  <p className="text-[10px] text-muted-foreground">
+                    Used for inventory values and reports.
+                  </p>
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="business-timezone" className="text-xs">
+                    Time Zone
+                  </Label>
+                  <select
+                    id="business-timezone"
+                    value={timezone}
+                    onChange={(e) => setTimezone(e.target.value)}
+                    disabled={!canManageBusiness || saving}
+                    className="flex h-8 w-full rounded-lg border border-input bg-transparent px-2.5 text-sm outline-none transition-colors focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-input/30"
+                  >
+                    {timezoneOptions.map((zone) => (
+                      <option key={zone} value={zone}>
+                        {zone}
+                      </option>
                     ))}
-                  </SelectContent>
-                </Select>
-                <p className="text-[11px] text-muted-foreground">
-                  Used for inventory values and reports.
-                </p>
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="business-sku-prefix" className="text-xs">
-                  SKU Prefix
-                </Label>
-                <Input
-                  id="business-sku-prefix"
-                  value={skuPrefix}
-                  onChange={(e) => setSkuPrefix(e.target.value.toUpperCase())}
-                  maxLength={8}
-                  disabled={!canManageBusiness || saving}
-                  className="font-mono uppercase"
-                />
-                <p className="text-[11px] text-muted-foreground">
-                  Starts new SKUs. Use 1 to 8 letters, numbers, or hyphens.
-                </p>
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="business-timezone" className="text-xs">
-                  Business Time Zone
-                </Label>
-                <select
-                  id="business-timezone"
-                  value={timezone}
-                  onChange={(e) => setTimezone(e.target.value)}
-                  disabled={!canManageBusiness || saving}
-                  className="flex h-8 w-full rounded-lg border border-input bg-transparent px-2.5 text-sm outline-none transition-colors focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-input/30"
-                >
-                  {timezoneOptions.map((zone) => (
-                    <option key={zone} value={zone}>
-                      {zone}
-                    </option>
-                  ))}
-                </select>
-                <p className="text-[11px] text-muted-foreground">
-                  Used for business reports and dates.
-                </p>
+                  </select>
+                  <p className="text-[10px] text-muted-foreground">
+                    Used for business reports and dates.
+                  </p>
+                </div>
               </div>
             </div>
 
-            <div className="rounded-md border bg-muted/20 px-3 py-2 text-[11px] text-muted-foreground">
-              Marketplace regions are selected for each store connection on the
-              Marketplaces page.
+            <div className="border-t pt-3">
+              <h4 className="text-xs font-semibold">Inventory Configuration</h4>
+              <p className="mb-2 text-[10px] text-muted-foreground">
+                Default SKU generation for new records.
+              </p>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <Label htmlFor="business-sku-prefix" className="text-xs">
+                    SKU Generation Prefix
+                  </Label>
+                  <Input
+                    id="business-sku-prefix"
+                    value={skuPrefix}
+                    onChange={(e) =>
+                      setSkuPrefix(e.target.value.toUpperCase())
+                    }
+                    maxLength={8}
+                    disabled={!canManageBusiness || saving}
+                    className="h-8 font-mono text-sm uppercase"
+                  />
+                  <p className="text-[10px] text-muted-foreground">
+                    Starts new SKUs. Use 1 to 8 letters, numbers, or hyphens.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div className="border-t pt-3">
+              <h4 className="text-xs font-semibold">Marketplace Preferences</h4>
+              <p className="mt-1 text-[11px] text-muted-foreground">
+                Marketplace accounts, regions, default listing settings, and
+                pricing preferences are managed on their workspace pages.
+              </p>
+              <div className="mt-2 flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  nativeButton={false}
+                  render={<Link href="/marketplaces" />}
+                >
+                  Manage Marketplaces
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  nativeButton={false}
+                  render={<Link href="/listings/settings/smart-pricing" />}
+                >
+                  Listing Pricing
+                </Button>
+              </div>
             </div>
 
             <FormActions
@@ -1646,46 +1957,134 @@ function BusinessSection({
   );
 }
 
-function NotificationsSection() {
-  const items = [
-    "New orders",
-    "Orders awaiting fulfillment",
-    "Failed marketplace synchronization",
-    "Unidentified cards",
-    "Scans requiring review",
-    "Repricing suggestions",
-    "Low inventory",
-    "Import errors",
+function TeamSection({
+  members,
+  canManageBusiness,
+}: {
+  members: TeamMember[];
+  canManageBusiness: boolean;
+}) {
+  const roleDescriptions: Array<{ role: BusinessRole; summary: string }> = [
+    {
+      role: "owner",
+      summary: "Full access, including business settings, team, and billing.",
+    },
+    {
+      role: "admin",
+      summary: "Manage business settings, inventory, listings, and team operations.",
+    },
+    {
+      role: "staff",
+      summary: "Work with scanning, inventory, listings, orders, and pick lists.",
+    },
+    {
+      role: "viewer",
+      summary: "Read-only access. Creating and editing operational data is disabled.",
+    },
   ];
+
   return (
-    <Card className="shadow-xs">
-      <CardHeader className="pb-3">
-        <CardTitle className="flex items-center gap-2 text-base">
-          <BellOff className="h-4 w-4 text-primary" />
-          Notifications are not available yet
-        </CardTitle>
-        <CardDescription className="text-xs">
-          DeckLedger does not send email or push alerts in this version. You
-          will find order, scan, import, and sync updates in their workspace
-          pages.
-        </CardDescription>
-      </CardHeader>
-      <CardContent>
-        <div className="grid gap-2 sm:grid-cols-2">
-          {items.map((item) => (
+    <div className="space-y-3">
+      <Card className="shadow-xs">
+        <CardHeader className="px-4 pb-2 pt-3">
+          <CardTitle className="flex items-center gap-2 text-sm">
+            <Users className="h-4 w-4 text-primary" />
+            Workspace Members
+          </CardTitle>
+          <CardDescription className="text-[11px]">
+            {members.length} member{members.length === 1 ? "" : "s"} in this
+            business workspace.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-2 px-4 pb-4 pt-0">
+          {members.length === 0 ? (
+            <p className="rounded-md border border-dashed px-3 py-5 text-center text-xs text-muted-foreground">
+              No workspace members were returned for this account.
+            </p>
+          ) : (
+            <div className="divide-y rounded-md border">
+              {members.map((member) => (
+                <div
+                  key={member.id}
+                  className="flex flex-col gap-1.5 px-3 py-2 sm:flex-row sm:items-center sm:justify-between"
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <Avatar className="h-7 w-7 border">
+                      {member.avatarUrl ? (
+                        <AvatarImage
+                          src={member.avatarUrl}
+                          alt={member.name || member.email || "Member"}
+                        />
+                      ) : null}
+                      <AvatarFallback className="bg-primary/10 text-[10px] font-semibold text-primary">
+                        {initialsFor(member.name, member.email)}
+                      </AvatarFallback>
+                    </Avatar>
+                    <div className="min-w-0">
+                      <p className="flex flex-wrap items-center gap-1.5 text-xs font-medium">
+                        <span className="truncate">
+                          {member.name || member.email || "Workspace member"}
+                        </span>
+                        {member.isCurrentUser && (
+                          <Badge variant="outline" className="text-[9px] font-medium">
+                            You
+                          </Badge>
+                        )}
+                      </p>
+                      <p className="truncate text-[10px] text-muted-foreground">
+                        {member.email || "Email unavailable"} · Joined{" "}
+                        {new Date(member.joinedAt).toLocaleDateString()}
+                      </p>
+                    </div>
+                  </div>
+                  <Badge
+                    variant="secondary"
+                    className="w-fit shrink-0 text-[10px] capitalize"
+                  >
+                    {member.role}
+                  </Badge>
+                </div>
+              ))}
+            </div>
+          )}
+          <Alert className="py-2">
+            <Info className="h-4 w-4" />
+            <AlertDescription className="text-[11px]">
+              {canManageBusiness
+                ? "Inviting members, changing roles, and removing access are not available in this version."
+                : "Only owners and admins can manage workspace settings or member access. You can review members here."}
+            </AlertDescription>
+          </Alert>
+        </CardContent>
+      </Card>
+
+      <Card className="shadow-xs">
+        <CardHeader className="px-4 pb-2 pt-3">
+          <CardTitle className="flex items-center gap-2 text-sm">
+            <ShieldCheck className="h-4 w-4 text-primary" />
+            Role Permissions
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-1.5 px-4 pb-4 pt-0">
+          {roleDescriptions.map((item) => (
             <div
-              key={item}
-              className="flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs text-muted-foreground"
+              key={item.role}
+              className="flex flex-col gap-1 rounded-md border px-2.5 py-2 sm:flex-row sm:items-start sm:gap-3"
             >
-              <span>{item}</span>
-              <Badge variant="outline" className="shrink-0 text-[10px]">
-                Unavailable
+              <Badge
+                variant="secondary"
+                className="w-fit shrink-0 text-[10px] capitalize"
+              >
+                {item.role}
               </Badge>
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
+                {item.summary}
+              </p>
             </div>
           ))}
-        </div>
-      </CardContent>
-    </Card>
+        </CardContent>
+      </Card>
+    </div>
   );
 }
 
@@ -1699,95 +2098,72 @@ function BillingSection({
   monthLabel: string;
 }) {
   return (
-    <div className="space-y-4">
+    <div className="space-y-3">
       <Card className="shadow-xs">
-        <CardHeader className="pb-3">
-          <CardTitle className="flex items-center gap-2 text-base">
+        <CardHeader className="px-4 pb-2 pt-3">
+          <CardTitle className="flex items-center gap-2 text-sm">
             <CreditCard className="h-4 w-4 text-primary" />
             Billing is not set up
           </CardTitle>
-          <CardDescription className="text-xs">
-            This workspace is not connected to a paid plan. Plans, invoices,
-            renewal dates, and payment methods will appear here when billing is
-            enabled.
+          <CardDescription className="text-[11px]">
+            This workspace is not connected to a paid plan. Billing details will
+            appear here when billing is enabled.
           </CardDescription>
         </CardHeader>
-        <CardContent className="grid gap-2.5 sm:grid-cols-3">
-          <div className="rounded-md border p-3">
-            <p className="text-[11px] text-muted-foreground">Current Plan</p>
-            <p className="mt-0.5 text-sm font-semibold">No plan connected</p>
+        <CardContent className="space-y-3 px-4 pb-4 pt-0">
+          <div className="grid gap-2 sm:grid-cols-3">
+            <div className="rounded-md border p-2.5">
+              <p className="text-[10px] text-muted-foreground">Current Plan</p>
+              <p className="mt-0.5 text-xs font-semibold">No plan connected</p>
+            </div>
+            <div className="rounded-md border p-2.5">
+              <p className="text-[10px] text-muted-foreground">
+                AI Scans This Month
+              </p>
+              <p className="mt-0.5 text-xs font-semibold tabular-nums">
+                {scansThisMonth.toLocaleString()}
+              </p>
+              <p className="text-[10px] text-muted-foreground">{monthLabel}</p>
+            </div>
+            <div className="rounded-md border p-2.5">
+              <p className="text-[10px] text-muted-foreground">
+                Connected Marketplaces
+              </p>
+              <p className="mt-0.5 text-xs font-semibold tabular-nums">
+                {connectedMarketplaces.toLocaleString()}
+              </p>
+            </div>
           </div>
-          <div className="rounded-md border p-3">
-            <p className="text-[11px] text-muted-foreground">
-              AI Scans This Month
-            </p>
-            <p className="mt-0.5 text-sm font-semibold tabular-nums">
-              {scansThisMonth.toLocaleString()}
-            </p>
-            <p className="text-[10px] text-muted-foreground">{monthLabel}</p>
+
+          <div className="grid gap-x-6 gap-y-2 border-t pt-3 text-[11px] sm:grid-cols-2">
+            {[
+              ["Monthly Price", "Not available"],
+              ["Monthly AI Scan Allowance", "Not set"],
+              ["Scans Remaining", "Not tracked"],
+              ["Connected Marketplace Allowance", "Not set"],
+              ["Subscription Renewal Date", "Not available"],
+              ["Billing Status", "Not set up"],
+            ].map(([label, value]) => (
+              <div
+                key={label}
+                className="flex items-center justify-between gap-3 border-b pb-1.5"
+              >
+                <span className="text-muted-foreground">{label}</span>
+                <span className="font-medium">{value}</span>
+              </div>
+            ))}
           </div>
-          <div className="rounded-md border p-3">
-            <p className="text-[11px] text-muted-foreground">
-              Connected Marketplaces
-            </p>
-            <p className="mt-0.5 text-sm font-semibold tabular-nums">
-              {connectedMarketplaces.toLocaleString()}
-            </p>
-          </div>
+
+          <Alert className="py-2">
+            <Info className="h-4 w-4" />
+            <AlertDescription className="text-[11px]">
+              Plan selection, subscription management, billing history, and
+              payment methods are not available because billing is not connected
+              to this workspace yet.
+            </AlertDescription>
+          </Alert>
         </CardContent>
       </Card>
-
-      <Card className="shadow-xs">
-        <CardHeader className="pb-3">
-          <CardTitle className="text-base">Plan details</CardTitle>
-          <CardDescription className="text-xs">
-            Available plan and billing fields for this workspace.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="grid gap-x-6 gap-y-3 text-xs sm:grid-cols-2">
-          <div className="flex items-center justify-between gap-3 border-b pb-2">
-            <span className="text-muted-foreground">Monthly Price</span>
-            <span className="font-medium">Not available</span>
-          </div>
-          <div className="flex items-center justify-between gap-3 border-b pb-2">
-            <span className="text-muted-foreground">
-              Monthly AI Scan Allowance
-            </span>
-            <span className="font-medium">Not set</span>
-          </div>
-          <div className="flex items-center justify-between gap-3 border-b pb-2">
-            <span className="text-muted-foreground">Scans Remaining</span>
-            <span className="font-medium">Not tracked</span>
-          </div>
-          <div className="flex items-center justify-between gap-3 border-b pb-2">
-            <span className="text-muted-foreground">
-              Connected Marketplace Allowance
-            </span>
-            <span className="font-medium">Not set</span>
-          </div>
-          <div className="flex items-center justify-between gap-3 border-b pb-2">
-            <span className="text-muted-foreground">
-              Subscription Renewal Date
-            </span>
-            <span className="font-medium">Not available</span>
-          </div>
-          <div className="flex items-center justify-between gap-3 border-b pb-2">
-            <span className="text-muted-foreground">Billing Status</span>
-            <Badge variant="outline" className="text-[10px]">
-              Not set up
-            </Badge>
-          </div>
-        </CardContent>
-      </Card>
-
-      <Alert>
-        <Info className="h-4 w-4" />
-        <AlertDescription className="text-xs">
-          Plan selection, subscription management, billing history, and payment
-          methods are not available because billing is not connected to this
-          workspace yet.
-        </AlertDescription>
-      </Alert>
     </div>
   );
 }
@@ -1804,14 +2180,16 @@ export function SettingsWorkspace({
   scansThisMonth,
   connectedMarketplaces,
   monthLabel,
+  teamMembers,
 }: SettingsWorkspaceProps) {
-  const [section, setSection] = useState<SettingsSection>("account");
+  const [section, setSection] = useState<SettingsSection>("profile");
   const [dirtyMap, setDirtyMap] = useState<Record<string, boolean>>({});
   const [user, setUser] = useState(initialUser);
   const [business, setBusiness] = useState(initialBusiness);
   const [preferences, setPreferences] = useState<UserPreferences>(
     normalizeUserPreferences(initialPreferences)
   );
+  const [searchQuery, setSearchQuery] = useState("");
 
   const anyDirty = Object.values(dirtyMap).some(Boolean);
 
@@ -1835,9 +2213,7 @@ export function SettingsWorkspace({
     if (next === section) return;
     if (
       anyDirty &&
-      !window.confirm(
-        "You have unsaved changes. Leave this section without saving?"
-      )
+      !window.confirm("You have unsaved changes. Leave this section without saving?")
     ) {
       return;
     }
@@ -1845,8 +2221,18 @@ export function SettingsWorkspace({
     setSection(next);
   }
 
-  const personalItems = NAV_ITEMS.filter((item) => item.group === "personal");
-  const businessItems = NAV_ITEMS.filter((item) => item.group === "business");
+  const filteredItems = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
+    if (!query) return NAV_ITEMS;
+    return NAV_ITEMS.filter(
+      (item) =>
+        item.label.toLowerCase().includes(query) ||
+        item.keywords.includes(query) ||
+        GROUP_LABELS[item.group].toLowerCase().includes(query)
+    );
+  }, [searchQuery]);
+
+  const groups: SettingsGroup[] = ["personal", "preferences", "business"];
 
   function renderNavButton(item: (typeof NAV_ITEMS)[number]) {
     const Icon = item.icon;
@@ -1858,34 +2244,31 @@ export function SettingsWorkspace({
         role="tab"
         aria-selected={active}
         onClick={() => selectSection(item.id)}
-        className={`flex w-auto shrink-0 items-start gap-2.5 rounded-md px-2.5 py-2 text-left transition-colors lg:w-full ${
+        className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs font-medium transition-colors ${
           active
             ? "bg-primary text-primary-foreground shadow-2xs"
             : "text-muted-foreground hover:bg-muted hover:text-foreground"
         }`}
       >
-        <Icon className="mt-0.5 h-4 w-4 shrink-0" />
-        <span className="min-w-0">
-          <span className="block whitespace-nowrap text-[13px] font-medium lg:whitespace-normal">
-            {item.label}
-          </span>
+        <Icon className="h-3.5 w-3.5 shrink-0" />
+        <span className="truncate">{item.label}</span>
+        {dirtyMap[item.id] && (
           <span
-            className={`hidden text-[11px] lg:block ${
-              active ? "text-primary-foreground/75" : "text-muted-foreground"
+            className={`ml-auto h-1.5 w-1.5 shrink-0 rounded-full ${
+              active ? "bg-primary-foreground" : "bg-amber-500"
             }`}
-          >
-            {item.description}
-          </span>
-        </span>
+            aria-label="Unsaved changes"
+          />
+        )}
       </button>
     );
   }
 
   return (
-    <div className="space-y-4">
+    <div className="mx-auto w-full max-w-5xl space-y-3">
       <PageHeader
         title="Settings"
-        description="Manage your account, personal preferences, and business configuration."
+        description="Profile, preferences, and business configuration."
         breadcrumbs={[
           { label: "Dashboard", href: "/dashboard" },
           { label: "Settings" },
@@ -1903,73 +2286,106 @@ export function SettingsWorkspace({
         }
       />
 
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[232px_minmax(0,1fr)] lg:items-start">
-        <div className="min-w-0 lg:sticky lg:top-20">
-          <Card className="shadow-xs">
-            <CardContent className="p-2">
-              <div
-                role="tablist"
-                aria-label="Settings sections"
-                className="flex flex-wrap gap-1 lg:flex-col"
-              >
-                <div className="contents lg:block">
-                  <p className="hidden px-2.5 pb-1 pt-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground lg:block">
-                    Personal
-                  </p>
-                  <div className="flex flex-wrap gap-1 lg:flex-col lg:gap-0.5">
-                    {personalItems.map(renderNavButton)}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[208px_minmax(0,1fr)] lg:items-start">
+        <div className="space-y-2 lg:sticky lg:top-20">
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search settings..."
+              aria-label="Search settings"
+              className="h-8 pl-7 text-xs"
+            />
+          </div>
+
+          <div className="hidden rounded-lg border bg-card p-1.5 shadow-xs lg:block">
+            <div role="tablist" aria-label="Settings sections" className="space-y-2">
+              {groups.map((group) => {
+                const items = filteredItems.filter((item) => item.group === group);
+                if (items.length === 0) return null;
+                return (
+                  <div key={group}>
+                    <p className="px-2 pb-0.5 pt-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                      {GROUP_LABELS[group]}
+                    </p>
+                    <div className="space-y-0.5">
+                      {items.map(renderNavButton)}
+                    </div>
                   </div>
-                </div>
-                <div className="contents lg:mt-3 lg:block">
-                  <div className="mx-1 my-1 hidden border-t lg:block" />
-                  <p className="hidden px-2.5 pb-1 pt-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground lg:block">
-                    Business
-                  </p>
-                  <div className="flex flex-wrap gap-1 lg:flex-col lg:gap-0.5">
-                    {businessItems.map(renderNavButton)}
-                  </div>
-                </div>
-              </div>
-            </CardContent>
-          </Card>
+                );
+              })}
+              {filteredItems.length === 0 && (
+                <p className="px-2 py-3 text-[11px] text-muted-foreground">
+                  No settings match “{searchQuery}”.
+                </p>
+              )}
+            </div>
+          </div>
+
+          <div className="lg:hidden">
+            <select
+              value={section}
+              onChange={(e) => selectSection(e.target.value as SettingsSection)}
+              aria-label="Settings section"
+              className="flex h-9 w-full rounded-lg border border-input bg-background px-2.5 text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
+            >
+              {groups.map((group) => {
+                const items = filteredItems.filter((item) => item.group === group);
+                if (items.length === 0) return null;
+                return (
+                  <optgroup key={group} label={GROUP_LABELS[group]}>
+                    {items.map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {item.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                );
+              })}
+            </select>
+          </div>
         </div>
 
-        <div className="min-w-0 space-y-3" role="tabpanel">
+        <div className="min-w-0 space-y-2.5" role="tabpanel">
           <div className="space-y-0.5">
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="text-base font-semibold tracking-tight">
                 {SECTION_TITLES[section]}
               </h3>
+              {anyDirty && (
+                <span className="inline-flex items-center gap-1 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                  <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                  Unsaved changes
+                </span>
+              )}
               {section === "business" && role && (
-                <Badge variant="secondary" className="capitalize text-[10px]">
+                <Badge variant="secondary" className="text-[10px] capitalize">
                   {role}
                 </Badge>
               )}
             </div>
-            <p className="text-xs text-muted-foreground">
+            <p className="text-[11px] text-muted-foreground">
               {SECTION_DESCRIPTIONS[section]}
             </p>
           </div>
 
-          {section === "account" && (
-            <AccountSection
+          {section === "profile" && (
+            <ProfileSection
               user={user}
+              hasEmailIdentity={hasEmailIdentity}
+              onSaved={(profile) => setUser((prev) => ({ ...prev, ...profile }))}
+              onDirtyChange={(dirty) => handleDirty("profile", dirty)}
+            />
+          )}
+          {section === "security" && (
+            <SecuritySection
               connectedProviders={connectedProviders}
               hasEmailIdentity={hasEmailIdentity}
-              onSaved={(profile) =>
-                setUser((prev) => ({ ...prev, ...profile }))
-              }
-              onDirtyChange={(dirty) => handleDirty("account", dirty)}
             />
           )}
-          {section === "business" && (
-            <BusinessSection
-              business={business}
-              canManageBusiness={canManageBusiness}
-              onSaved={(next) => setBusiness(next)}
-              onDirtyChange={(dirty) => handleDirty("business", dirty)}
-            />
-          )}
+          {section === "appearance" && <AppearanceSection />}
+          {section === "notifications" && <NotificationsSection />}
           {section === "scanning" && (
             <ScanningSection
               preferences={preferences}
@@ -1986,7 +2402,20 @@ export function SettingsWorkspace({
               onDirtyChange={(dirty) => handleDirty("inventory", dirty)}
             />
           )}
-          {section === "notifications" && <NotificationsSection />}
+          {section === "business" && (
+            <BusinessSection
+              business={business}
+              canManageBusiness={canManageBusiness}
+              onSaved={(next) => setBusiness(next)}
+              onDirtyChange={(dirty) => handleDirty("business", dirty)}
+            />
+          )}
+          {section === "team" && (
+            <TeamSection
+              members={teamMembers}
+              canManageBusiness={canManageBusiness}
+            />
+          )}
           {section === "billing" && (
             <BillingSection
               scansThisMonth={scansThisMonth}

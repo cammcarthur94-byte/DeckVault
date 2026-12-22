@@ -287,7 +287,7 @@ export async function processInventorySyncQueue(
             if (!res.ok) {
               failure = {
                 message: res.error || "Shopify did not confirm the inventory update.",
-                retryable: true,
+                retryable: res.retryable ?? true,
               };
             } else {
               confirmed = true;

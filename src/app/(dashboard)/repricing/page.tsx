@@ -9,6 +9,13 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 
 export const metadata = { title: "Repricing" };
 
+interface RepricingConnectionOption {
+  id: string;
+  provider: string;
+  label: string;
+  status: string;
+}
+
 async function RepricingContent() {
   const tenant = await getTenantContext();
   if (tenant.status !== "ready" || !tenant.activeBusiness) {
@@ -28,18 +35,40 @@ async function RepricingContent() {
   }
 
   const supabase = await createSupabaseServerClient();
-  const { data } = supabase
-    ? await supabase
+  let rules: RepricingRuleRecord[] = [];
+  let connections: RepricingConnectionOption[] = [];
+
+  if (supabase) {
+    const [{ data: ruleData }, { data: connectionData }] = await Promise.all([
+      supabase
         .from("repricing_rules")
         .select("*")
         .eq("business_id", tenant.activeBusiness.id)
-        .order("created_at", { ascending: true })
-    : { data: [] };
+        .order("created_at", { ascending: true }),
+      supabase
+        .from("marketplace_connections")
+        .select("id, provider, account_identifier, shop_domain, region, status")
+        .eq("business_id", tenant.activeBusiness.id)
+        .order("provider", { ascending: true }),
+    ]);
+    rules = (ruleData as RepricingRuleRecord[] | null) ?? [];
+    connections = (connectionData ?? []).map((c) => ({
+      id: c.id as string,
+      provider: String(c.provider ?? "").toLowerCase(),
+      label:
+        (c.account_identifier as string | null) ||
+        (c.shop_domain as string | null) ||
+        (c.region as string | null) ||
+        String(c.provider ?? "Account"),
+      status: String(c.status ?? "disconnected"),
+    }));
+  }
 
   return (
     <RepricingWorkspace
-      initialRules={(data as RepricingRuleRecord[] | null) ?? []}
+      initialRules={rules}
       businessName={tenant.activeBusiness.name}
+      connections={connections}
     />
   );
 }

@@ -1,7 +1,11 @@
 export interface AnalyticsInventoryRow {
   game_slug: string;
   rarity: string | null;
+  set_name?: string | null;
+  condition?: string | null;
+  finish?: string | null;
   quantity: number;
+  reserved_quantity?: number | null;
   estimated_market_value: number | null;
   acquisition_cost: number | null;
   location_path: string | null;

@@ -38,6 +38,7 @@ async function CreateListingsContent({
 
   return (
     <CreateListingsWorkspace
+      businessId={tenant.activeBusiness.id}
       businessName={tenant.activeBusiness.name}
       baseCurrency={tenant.activeBusiness.base_currency || "USD"}
       presetConnectionId={presetConnectionId}
@@ -46,7 +47,7 @@ async function CreateListingsContent({
   );
 }
 
-export default async function CreateListingsPage({
+async function CreateListingsPageContent({
   searchParams,
 }: {
   searchParams: Promise<{
@@ -56,6 +57,22 @@ export default async function CreateListingsPage({
 }) {
   const params = await searchParams;
   return (
+    <CreateListingsContent
+      presetConnectionId={firstParam(params?.connectionId)}
+      presetInventoryItemId={firstParam(params?.inventoryItemId)}
+    />
+  );
+}
+
+export default function CreateListingsPage({
+  searchParams,
+}: {
+  searchParams: Promise<{
+    connectionId?: string | string[];
+    inventoryItemId?: string | string[];
+  }>;
+}) {
+  return (
     <Suspense
       fallback={
         <div className="py-12 text-center text-sm text-muted-foreground">
@@ -63,10 +80,7 @@ export default async function CreateListingsPage({
         </div>
       }
     >
-      <CreateListingsContent
-        presetConnectionId={firstParam(params?.connectionId)}
-        presetInventoryItemId={firstParam(params?.inventoryItemId)}
-      />
+      <CreateListingsPageContent searchParams={searchParams} />
     </Suspense>
   );
 }

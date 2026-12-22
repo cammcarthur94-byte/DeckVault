@@ -7,6 +7,10 @@ import {
   evaluateCardAgainstRules,
   summarizeSiftResults,
 } from "@/lib/sift/engine";
+import {
+  extractRuleSetsFromMetadata,
+  normalizeRuleSets,
+} from "@/lib/sift/rule-sets";
 import type {
   SiftActionType,
   SiftRuleRecord,
@@ -15,6 +19,7 @@ import type {
 
 const evaluateSchema = z.object({
   sessionId: z.string().uuid("Select a valid scanning session"),
+  ruleSetId: z.string().trim().max(80).optional(),
 });
 
 const overrideSchema = z.object({
@@ -56,7 +61,6 @@ export async function POST(request: Request) {
         .from("sift_rules")
         .select("*")
         .eq("business_id", tenant.activeBusiness.id)
-        .eq("is_active", true)
         .order("priority", { ascending: true }),
       supabase
         .from("scan_items")
@@ -71,7 +75,26 @@ export async function POST(request: Request) {
   }
 
   const items = scanItemsData ?? [];
-  const rules = (rulesData as SiftRuleRecord[] | null) ?? [];
+  const allRules = (rulesData as SiftRuleRecord[] | null) ?? [];
+  let rules = allRules.filter((r) => r.is_active);
+  if (parsed.data.ruleSetId) {
+    const { data: userRes } = await supabase.auth.getUser();
+    const rawManifest = extractRuleSetsFromMetadata(
+      userRes.user?.user_metadata as Record<string, unknown> | undefined,
+      tenant.activeBusiness.id
+    );
+    if (rawManifest) {
+      const manifest = normalizeRuleSets(
+        rawManifest,
+        allRules.map((r) => r.id)
+      );
+      const set = manifest.sets.find((s) => s.id === parsed.data.ruleSetId);
+      if (set) {
+        const ids = new Set(set.ruleIds);
+        rules = rules.filter((r) => ids.has(r.id));
+      }
+    }
+  }
   const itemIds = items.map((i) => i.id);
 
   // Load any existing manual overrides so re-running sifting preserves operator choices
@@ -117,6 +140,7 @@ export async function POST(request: Request) {
         item.confidence_score !== null && item.confidence_score !== undefined
           ? Number(item.confidence_score)
           : null,
+      inventoryQuantity: null,
     };
 
     const evaluation = evaluateCardAgainstRules(

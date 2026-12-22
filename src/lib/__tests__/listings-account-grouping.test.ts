@@ -102,7 +102,9 @@ describe("listings marketplace account deduplication & status consistency", () =
     });
 
     expect(groups[0].accountGroups).toHaveLength(3);
-    const labels = groups[0].accountGroups.map((a) => a.displayLabel).sort();
+    const labels = groups[0].accountGroups
+      .map((a) => a.displayLabel)
+      .sort((a, b) => a.localeCompare(b));
     expect(labels).toEqual(["eBay", "Shopify: store-a", "Shopify: store-b"]);
   });
 
@@ -156,5 +158,63 @@ describe("listings marketplace account deduplication & status consistency", () =
     expect(summary.soldOutItems).toBe(1);
     expect(summary.needsAttentionItems).toBe(tabs.needs_attention);
     expect(summary.needsAttentionItems).toBe(1);
+  });
+
+  it("collapses duplicate internal rows with the same external product ID into one verified account listing", () => {
+    const groups = buildInventoryGroups({
+      inventoryItems: [makeItem("item-1")],
+      listings: [
+        makeListing("stub", "item-1", "shop-a", "shopify", {
+          status: "active",
+          external_listing_id: "gid://shopify/Product/42",
+          external_product_id: null,
+          external_variant_id: null,
+          metadata: { listingTemplateName: "Shopify" },
+        }),
+        makeListing("canonical", "item-1", "shop-a", "shopify", {
+          status: "active",
+          external_listing_id: "gid://shopify/Product/42",
+          external_product_id: "gid://shopify/Product/42",
+          external_variant_id: "gid://shopify/ProductVariant/43",
+          metadata: { shopifyInventoryItemId: "gid://shopify/InventoryItem/44" },
+        }),
+      ],
+      connections: [
+        { id: "shop-a", provider: "shopify", shop_domain: "store-a.myshopify.com" },
+      ],
+    });
+
+    expect(groups[0].accountGroups).toHaveLength(1);
+    expect(groups[0].accountGroups[0].listingCount).toBe(1);
+    expect(groups[0].accountGroups[0].publications).toHaveLength(1);
+    expect(groups[0].accountGroups[0].primaryPublication.listingId).toBe("canonical");
+  });
+
+  it("preserves distinct external listings and separate Shopify stores as legitimate listings", () => {
+    const groups = buildInventoryGroups({
+      inventoryItems: [makeItem("item-1")],
+      listings: [
+        makeListing("a-1", "item-1", "shop-a", "shopify", {
+          external_product_id: "gid://shopify/Product/100",
+        }),
+        makeListing("a-2", "item-1", "shop-a", "shopify", {
+          external_product_id: "gid://shopify/Product/101",
+          status: "draft",
+        }),
+        makeListing("b-1", "item-1", "shop-b", "shopify", {
+          external_product_id: "gid://shopify/Product/100",
+        }),
+      ],
+      connections: [
+        { id: "shop-a", provider: "shopify", shop_domain: "store-a.myshopify.com" },
+        { id: "shop-b", provider: "shopify", shop_domain: "store-b.myshopify.com" },
+      ],
+    });
+
+    const storeA = groups[0].accountGroups.find((g) => g.connectionId === "shop-a");
+    const storeB = groups[0].accountGroups.find((g) => g.connectionId === "shop-b");
+    expect(storeA?.listingCount).toBe(2);
+    expect(storeB?.listingCount).toBe(1);
+    expect(groups[0].accountGroups).toHaveLength(2);
   });
 });

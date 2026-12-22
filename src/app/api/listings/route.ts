@@ -46,7 +46,11 @@ export async function GET(request: Request) {
     .order("created_at", { ascending: false })
     .limit(500);
 
-  if (status !== "all") {
+  if (status === "all") {
+    // Archived duplicate rows stay in the DB for history but are not active
+    // listings. They must not appear in the consolidated Listings view.
+    query = query.neq("status", "ended");
+  } else {
     query = query.eq("status", status);
   }
 
@@ -172,6 +176,31 @@ export async function POST(request: Request) {
   const createdIds: string[] = [];
   const skipped: string[] = [];
 
+  // Reuse an existing row for this inventory item + connection instead of
+  // creating another draft/placeholder. One canonical listing per item/account.
+  const { data: existingRows } = await supabase
+    .from("marketplace_listings")
+    .select("id, inventory_item_id, status, external_listing_id, external_product_id")
+    .eq("business_id", tenant.activeBusiness.id)
+    .eq("connection_id", connection.id)
+    .in("inventory_item_id", parsed.data.inventoryItemIds)
+    .neq("status", "ended");
+  const existingByItem = new Map<
+    string,
+    NonNullable<typeof existingRows>[number]
+  >();
+  for (const row of existingRows ?? []) {
+    const prev = existingByItem.get(row.inventory_item_id);
+    if (!prev) {
+      existingByItem.set(row.inventory_item_id, row);
+      continue;
+    }
+    const rank = (r: NonNullable<typeof existingRows>[number]) =>
+      (r.status === "active" ? 100 : r.status === "publishing" ? 80 : 10) +
+      (r.external_listing_id || r.external_product_id ? 20 : 0);
+    if (rank(row) > rank(prev)) existingByItem.set(row.inventory_item_id, row);
+  }
+
   for (const item of invItems ?? []) {
     const available = Math.max(0, item.quantity - item.reserved_quantity);
     if (available <= 0) {
@@ -201,24 +230,50 @@ export async function POST(request: Request) {
       currency: item.currency || tenant.activeBusiness.base_currency || "USD",
     });
 
-    const { data: listing, error: insErr } = await supabase
-      .from("marketplace_listings")
-      .insert({
-        business_id: tenant.activeBusiness.id,
-        connection_id: connection.id,
-        inventory_item_id: item.id,
-        sku: item.sku,
-        title,
-        listing_price: price,
-        currency: item.currency || tenant.activeBusiness.base_currency || "USD",
-        quantity: available,
-        status: "draft",
-      })
-      .select("id")
-      .single();
+    const existing = existingByItem.get(item.id);
+    if (existing && (existing.status === "active" || existing.status === "publishing")) {
+      skipped.push(`${item.sku} (already listed on this account)`);
+      continue;
+    }
 
-    if (!insErr && listing) {
-      createdIds.push(listing.id);
+    let listingId: string | null = null;
+    if (existing) {
+      const { data: updated } = await supabase
+        .from("marketplace_listings")
+        .update({
+          sku: item.sku,
+          title,
+          listing_price: price,
+          currency: item.currency || tenant.activeBusiness.base_currency || "USD",
+          quantity: available,
+          status: "draft",
+        })
+        .eq("id", existing.id)
+        .eq("business_id", tenant.activeBusiness.id)
+        .select("id")
+        .single();
+      listingId = updated?.id ?? null;
+    } else {
+      const { data: listing, error: insErr } = await supabase
+        .from("marketplace_listings")
+        .insert({
+          business_id: tenant.activeBusiness.id,
+          connection_id: connection.id,
+          inventory_item_id: item.id,
+          sku: item.sku,
+          title,
+          listing_price: price,
+          currency: item.currency || tenant.activeBusiness.base_currency || "USD",
+          quantity: available,
+          status: "draft",
+        })
+        .select("id")
+        .single();
+      if (!insErr && listing) listingId = listing.id;
+    }
+
+    if (listingId) {
+      createdIds.push(listingId);
       if (item.listing_status === "unlisted") {
         await supabase
           .from("inventory_items")

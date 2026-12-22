@@ -16,6 +16,7 @@ const publishSchema = z.object({
   status: z.enum(["ACTIVE", "DRAFT"]).optional(),
   locationId: z.string().nullable().optional(),
   overridePrice: z.number().min(0).nullable().optional(),
+  allowAdditionalListing: z.boolean().optional(),
 });
 
 export async function POST(request: Request) {
@@ -44,8 +45,14 @@ export async function POST(request: Request) {
     );
   }
 
-  const { connectionId, inventoryItemIds, status, locationId, overridePrice } =
-    parsed.data;
+  const {
+    connectionId,
+    inventoryItemIds,
+    status,
+    locationId,
+    overridePrice,
+    allowAdditionalListing,
+  } = parsed.data;
   const businessId = tenant.activeBusiness.id;
 
   // Enforce listing limits for this Shopify connection
@@ -89,6 +96,7 @@ export async function POST(request: Request) {
     inventoryItemId: string;
     ok: boolean;
     action?: "created" | "updated";
+    listingId?: string;
     shopifyProductId?: string;
     publishedToCatalogs?: boolean;
     publishWarning?: string | null;
@@ -105,12 +113,14 @@ export async function POST(request: Request) {
         status,
         locationId,
         overridePrice: inventoryItemIds.length === 1 ? overridePrice : undefined,
+        allowAdditionalListing: allowAdditionalListing === true,
       }
     );
     results.push({
       inventoryItemId: itemId,
       ok: res.ok,
       action: res.action,
+      listingId: res.listingId,
       shopifyProductId: res.shopifyProductId,
       publishedToCatalogs: res.publishedToCatalogs,
       publishWarning: res.publishWarning ?? null,
