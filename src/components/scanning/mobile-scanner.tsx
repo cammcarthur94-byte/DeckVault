@@ -17,6 +17,7 @@ import {
   VideoOff,
   Wifi,
   WifiOff,
+  Zap,
 } from "lucide-react";
 import {
   DEFAULT_USER_PREFERENCES,
@@ -26,10 +27,9 @@ import {
 } from "@/lib/settings/preferences";
 import {
   analyzeSourceImageQuality,
+  CAPTURE_JPEG_QUALITY,
   hammingDistanceHex,
   optimizeCardImageForUpload,
-  RECOGNITION_JPEG_QUALITY,
-  RECOGNITION_MAX_DIMENSION,
   type ClientImageQualityReport,
 } from "@/lib/scanning/client-image";
 import { Button } from "@/components/ui/button";
@@ -125,9 +125,17 @@ interface RejectedCapture {
   captureDimensions?: string;
 }
 
+interface PhotoCapabilitiesLike {
+  imageWidth?: { max?: number };
+  imageHeight?: { max?: number };
+}
+
 interface BrowserImageCapture {
   takePhoto?: (photoSettings?: Record<string, unknown>) => Promise<Blob>;
+  getPhotoCapabilities?: () => Promise<PhotoCapabilitiesLike>;
 }
+
+type MobileScanMode = "quality" | "continuous";
 
 const MAX_BOUNDED_QUEUE_SIZE = 25;
 
@@ -139,6 +147,24 @@ function createUploadEntryId(): string {
 
 async function openHighResRearCameraStream(): Promise<MediaStream> {
   const tiers: MediaStreamConstraints[] = [
+    // Prefer the rear camera explicitly first, then relax if the device has no
+    // rear-facing camera (desktop webcams, tablets with only a front camera).
+    {
+      video: {
+        facingMode: { exact: "environment" },
+        width: { ideal: 2560, min: 1280 },
+        height: { ideal: 1920, min: 720 },
+      },
+      audio: false,
+    },
+    {
+      video: {
+        facingMode: { exact: "environment" },
+        width: { ideal: 1920 },
+        height: { ideal: 1080 },
+      },
+      audio: false,
+    },
     {
       video: {
         facingMode: { ideal: "environment" },
@@ -192,6 +218,36 @@ async function openHighResRearCameraStream(): Promise<MediaStream> {
               advanced: [advanced as MediaTrackConstraintSet],
             });
           }
+
+          // The browser can return a low-resolution stream even when ideal
+          // values were requested. If the actual track is below HD, ask for the
+          // best resolution the camera reports it can deliver (capped at 2560px).
+          const settings = (track.getSettings?.() ?? {}) as {
+            width?: number;
+            height?: number;
+          };
+          const actualLong = Math.max(settings.width ?? 0, settings.height ?? 0);
+          const capDims = caps as {
+            width?: { max?: number };
+            height?: { max?: number };
+          };
+          const maxW = capDims.width?.max;
+          const maxH = capDims.height?.max;
+          if (
+            actualLong > 0 &&
+            actualLong < 1920 &&
+            typeof maxW === "number" &&
+            typeof maxH === "number"
+          ) {
+            try {
+              await track.applyConstraints({
+                width: { ideal: Math.min(maxW, 2560) },
+                height: { ideal: Math.min(maxH, 1920) },
+              });
+            } catch {
+              // Keep the higher-quality stream that was already granted
+            }
+          }
         } catch {
           // Optional capability constraint not supported on this browser
         }
@@ -208,7 +264,14 @@ async function openHighResRearCameraStream(): Promise<MediaStream> {
   throw lastErr ?? new Error("Unable to start camera");
 }
 
-export function MobileScanner({ token }: { token: string }) {
+export function MobileScanner({
+  token,
+  initialIsAndroid = false,
+}: {
+  token: string;
+  initialIsAndroid?: boolean;
+}) {
+  const isAndroid = initialIsAndroid;
   const [session, setSession] = useState<MobileSessionInfo | null>(null);
   const [authRequired, setAuthRequired] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -219,6 +282,11 @@ export function MobileScanner({ token }: { token: string }) {
   const [secureContext, setSecureContext] = useState(true);
 
   const [gameHint, setGameHint] = useState("auto");
+  // Quality Scan is the safe default on Android. Other devices keep the
+  // existing Continuous Scan mode selected by default.
+  const [scanMode, setScanMode] = useState<MobileScanMode>(
+    initialIsAndroid ? "quality" : "continuous"
+  );
   const [preferences, setPreferences] = useState<UserPreferences>(
     DEFAULT_USER_PREFERENCES
   );
@@ -245,8 +313,19 @@ export function MobileScanner({ token }: { token: string }) {
   const [autoCaptureEnabled, setAutoCaptureEnabled] = useState(false);
   const [liveQuality, setLiveQuality] = useState<ClientImageQualityReport | null>(null);
   const [rejectedCapture, setRejectedCapture] = useState<RejectedCapture | null>(null);
+  const [torchSupported, setTorchSupported] = useState(false);
+  const [torchOn, setTorchOn] = useState(false);
+  const [autofocusSupported, setAutofocusSupported] = useState(false);
+  const [lastCapture, setLastCapture] = useState<{
+    url: string;
+    width: number;
+    height: number;
+    method: string;
+    name: string;
+  } | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const lastCaptureUrlRef = useRef<string | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const capturingRef = useRef(false);
   const prevProbeHashRef = useRef<string | null>(null);
@@ -762,6 +841,13 @@ export function MobileScanner({ token }: { token: string }) {
       }
       const stream = await openHighResRearCameraStream();
       streamRef.current = stream;
+      const track = stream.getVideoTracks()[0];
+      const caps = (track?.getCapabilities?.() ?? {}) as Record<string, unknown>;
+      setTorchSupported(Boolean(caps.torch));
+      setTorchOn(false);
+      setAutofocusSupported(
+        Array.isArray(caps.focusMode) && caps.focusMode.includes("continuous")
+      );
       setVideoReady(false);
       setStreamResolution(null);
       setCameraActive(true);
@@ -863,11 +949,122 @@ export function MobileScanner({ token }: { token: string }) {
     setStreamResolution(null);
     setLiveQuality(null);
     setCameraActive(false);
+    setTorchSupported(false);
+    setTorchOn(false);
+    setAutofocusSupported(false);
+  }
+
+  useEffect(() => {
+    return () => {
+      if (lastCaptureUrlRef.current) {
+        URL.revokeObjectURL(lastCaptureUrlRef.current);
+        lastCaptureUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  async function toggleTorch() {
+    const track = streamRef.current?.getVideoTracks()[0];
+    if (!track?.applyConstraints || !torchSupported) return;
+    const next = !torchOn;
+    try {
+      await track.applyConstraints({
+        advanced: [{ torch: next } as MediaTrackConstraintSet],
+      });
+      setTorchOn(next);
+    } catch {
+      setTorchSupported(false);
+      setTorchOn(false);
+    }
+  }
+
+  function recordLastCapture(
+    file: File,
+    width: number,
+    height: number,
+    method: string
+  ) {
+    if (lastCaptureUrlRef.current) {
+      URL.revokeObjectURL(lastCaptureUrlRef.current);
+    }
+    const url = URL.createObjectURL(file);
+    lastCaptureUrlRef.current = url;
+    setLastCapture({ url, width, height, method, name: file.name });
+  }
+
+  async function handlePickedFiles(fileList: FileList | null, method: string) {
+    if (!fileList?.length || session?.can_upload === false) return;
+    const files = Array.from(fileList).filter((f) => f.type.startsWith("image/"));
+    if (files.length === 0) return;
+
+    const accepted: File[] = [];
+    let firstBad: RejectedCapture | null = null;
+    let firstAccepted: { file: File; width: number; height: number } | null = null;
+
+    for (const file of files) {
+      let dims: string | undefined;
+      let width = 0;
+      let height = 0;
+      let badReport: ClientImageQualityReport | null = null;
+      if (typeof createImageBitmap !== "undefined") {
+        try {
+          const bitmap = await createImageBitmap(file, {
+            imageOrientation: "from-image",
+          });
+          width = bitmap.width;
+          height = bitmap.height;
+          dims = `${width}x${height}`;
+          const probe = analyzeSourceImageQuality(bitmap, width, height);
+          bitmap.close();
+          if (probe && !probe.quality.ok) badReport = probe.quality;
+        } catch {
+          // Format cannot be probed here; let the server validate it.
+        }
+      }
+      if (badReport) {
+        if (!firstBad) {
+          firstBad = {
+            file,
+            message: badReport.userMessage,
+            captureMethod: method,
+            captureDimensions: dims,
+          };
+        }
+        continue;
+      }
+      if (!firstAccepted) firstAccepted = { file, width, height };
+      accepted.push(file);
+    }
+
+    if (firstBad) setRejectedCapture(firstBad);
+    if (firstAccepted) {
+      recordLastCapture(
+        firstAccepted.file,
+        firstAccepted.width,
+        firstAccepted.height,
+        method
+      );
+    }
+    if (accepted.length > 0) {
+      enqueueFiles(accepted, { captureMethod: method });
+    }
+  }
+
+  function selectScanMode(mode: MobileScanMode) {
+    if (mode === scanMode) return;
+    setScanMode(mode);
+    if (mode === "quality") {
+      setAutoCaptureEnabled(false);
+      stopLiveCamera();
+      return;
+    }
+    void startLiveCamera();
   }
 
   useEffect(() => {
     if (
       autoStartedRef.current ||
+      scanMode !== "continuous" ||
       !preferences.continuousMobileScanning ||
       loadState !== "ready" ||
       !session ||
@@ -881,6 +1078,7 @@ export function MobileScanner({ token }: { token: string }) {
     startLiveCamera();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
+    scanMode,
     preferences.continuousMobileScanning,
     loadState,
     session?.id,
@@ -910,7 +1108,8 @@ export function MobileScanner({ token }: { token: string }) {
       let captureW = video.videoWidth;
       let captureH = video.videoHeight;
 
-      // 1. Prefer full-resolution still capture (ImageCapture.takePhoto) when supported
+      // 1. Prefer genuine full-resolution still capture (ImageCapture.takePhoto),
+      // asking the browser for the largest photo size the camera reports.
       const track = streamRef.current?.getVideoTracks()[0];
       const ImageCaptureCtor = (
         window as unknown as {
@@ -922,7 +1121,34 @@ export function MobileScanner({ token }: { token: string }) {
         try {
           const ic = new ImageCaptureCtor(track);
           if (typeof ic.takePhoto === "function") {
-            const photoBlob = await ic.takePhoto();
+            let photoBlob: Blob | null = null;
+            let photoSettings: Record<string, unknown> | undefined;
+            try {
+              const photoCaps = await ic.getPhotoCapabilities?.();
+              const wMax = photoCaps?.imageWidth?.max;
+              const hMax = photoCaps?.imageHeight?.max;
+              if (
+                typeof wMax === "number" &&
+                typeof hMax === "number" &&
+                wMax > 0 &&
+                hMax > 0
+              ) {
+                photoSettings = { imageWidth: wMax, imageHeight: hMax };
+              }
+            } catch {
+              photoSettings = undefined;
+            }
+            try {
+              photoBlob = photoSettings
+                ? await ic.takePhoto(photoSettings)
+                : await ic.takePhoto();
+            } catch (settingsErr) {
+              if (photoSettings) {
+                photoBlob = await ic.takePhoto();
+              } else {
+                throw settingsErr;
+              }
+            }
             if (photoBlob && photoBlob.size > 0) {
               capturedBlob = photoBlob;
               captureMethod = "image_capture_still";
@@ -940,6 +1166,7 @@ export function MobileScanner({ token }: { token: string }) {
                       type: photoBlob.type || "image/jpeg",
                     });
                     if (!options?.fromAutoCapture) {
+                      recordLastCapture(file, captureW, captureH, captureMethod);
                       setRejectedCapture({
                         file,
                         message: probe.quality.userMessage,
@@ -960,19 +1187,16 @@ export function MobileScanner({ token }: { token: string }) {
         }
       }
 
-      // 2. Fallback: full-resolution video canvas (up to 2048px, 0.92 JPEG, never upscaled)
+      // 2. Fallback: capture the complete native video frame at its real
+      // resolution with no downscaling. The preview shows this same full frame.
       if (!capturedBlob) {
         const probe = analyzeSourceImageQuality(
           video,
           video.videoWidth,
           video.videoHeight
         );
-        const scale = Math.min(
-          1,
-          RECOGNITION_MAX_DIMENSION / Math.max(video.videoWidth, video.videoHeight)
-        );
-        captureW = Math.max(1, Math.round(video.videoWidth * scale));
-        captureH = Math.max(1, Math.round(video.videoHeight * scale));
+        captureW = video.videoWidth;
+        captureH = video.videoHeight;
 
         const canvas = document.createElement("canvas");
         canvas.width = captureW;
@@ -984,7 +1208,7 @@ export function MobileScanner({ token }: { token: string }) {
         ctx.drawImage(video, 0, 0, captureW, captureH);
 
         capturedBlob = await new Promise<Blob | null>((resolve) =>
-          canvas.toBlob(resolve, "image/jpeg", RECOGNITION_JPEG_QUALITY)
+          canvas.toBlob(resolve, "image/jpeg", CAPTURE_JPEG_QUALITY)
         );
         if (!capturedBlob) return;
 
@@ -993,6 +1217,7 @@ export function MobileScanner({ token }: { token: string }) {
             type: "image/jpeg",
           });
           if (!options?.fromAutoCapture) {
+            recordLastCapture(file, captureW, captureH, captureMethod);
             setRejectedCapture({
               file,
               message: probe.quality.userMessage,
@@ -1007,6 +1232,7 @@ export function MobileScanner({ token }: { token: string }) {
       const file = new File([capturedBlob], uniqueName, {
         type: capturedBlob.type || "image/jpeg",
       });
+      recordLastCapture(file, captureW, captureH, captureMethod);
       enqueueFiles([file], {
         captureMethod,
         captureDimensions: `${captureW}x${captureH}`,
@@ -1237,6 +1463,50 @@ export function MobileScanner({ token }: { token: string }) {
                   </SelectContent>
                 </Select>
 
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    aria-pressed={scanMode === "quality"}
+                    onClick={() => selectScanMode("quality")}
+                    className={`rounded-lg border p-2.5 text-left transition-colors ${
+                      scanMode === "quality"
+                        ? "border-primary bg-primary/5 ring-1 ring-primary"
+                        : "border-border bg-background"
+                    }`}
+                  >
+                    <span className="flex flex-wrap items-center gap-1.5 text-xs font-semibold">
+                      <Camera className="h-3.5 w-3.5" />
+                      Quality Scan
+                      {isAndroid && (
+                        <Badge variant="secondary" className="px-1 py-0 text-[9px]">
+                          Recommended
+                        </Badge>
+                      )}
+                    </span>
+                    <span className="mt-1 block text-[10px] text-muted-foreground">
+                      High-resolution photo. Best for small text.
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={scanMode === "continuous"}
+                    onClick={() => selectScanMode("continuous")}
+                    className={`rounded-lg border p-2.5 text-left transition-colors ${
+                      scanMode === "continuous"
+                        ? "border-primary bg-primary/5 ring-1 ring-primary"
+                        : "border-border bg-background"
+                    }`}
+                  >
+                    <span className="flex items-center gap-1.5 text-xs font-semibold">
+                      <Video className="h-3.5 w-3.5" />
+                      Continuous Scan
+                    </span>
+                    <span className="mt-1 block text-[10px] text-muted-foreground">
+                      Live camera for fast repeated scans.
+                    </span>
+                  </button>
+                </div>
+
                 {cameraError && (
                   <p className="text-xs text-destructive">{cameraError}</p>
                 )}
@@ -1353,7 +1623,39 @@ export function MobileScanner({ token }: { token: string }) {
                   </p>
                 )}
 
-                {cameraActive ? (
+                {scanMode === "quality" ? (
+                  <div className="space-y-2.5">
+                    <div className="rounded-lg border bg-background p-3 space-y-1">
+                      <p className="text-xs font-semibold flex items-center gap-1.5">
+                        <Camera className="h-3.5 w-3.5 text-primary" />
+                        Quality Scan
+                      </p>
+                      <p className="text-[11px] text-muted-foreground">
+                        Opens your phone camera for a full-resolution still photo.
+                        Best for small collector numbers, set symbols, and rare
+                        cards.
+                      </p>
+                      {isAndroid && (
+                        <p className="text-[10px] font-medium text-primary">
+                          Recommended on Android
+                        </p>
+                      )}
+                    </div>
+                    <Button
+                      type="button"
+                      size="lg"
+                      className="w-full h-12 text-sm"
+                      disabled={uploadsDisabled}
+                      onClick={() => cameraInputRef.current?.click()}
+                    >
+                      <Camera className="mr-2 h-5 w-5" />
+                      High-Quality Photo
+                    </Button>
+                    <p className="text-[10px] text-muted-foreground text-center">
+                      The original photo is kept and uploaded at full resolution.
+                    </p>
+                  </div>
+                ) : cameraActive ? (
                   <div className="space-y-2.5">
                     <div className="relative overflow-hidden rounded-xl border bg-black aspect-[3/4]">
                       <video
@@ -1368,7 +1670,7 @@ export function MobileScanner({ token }: { token: string }) {
                             setStreamResolution(`${v.videoWidth}×${v.videoHeight}`);
                           }
                         }}
-                        className="h-full w-full object-cover"
+                        className="h-full w-full object-contain"
                       />
                       {/* Precision Card Alignment Frame */}
                       <div
@@ -1403,6 +1705,7 @@ export function MobileScanner({ token }: { token: string }) {
                       )}
                       {videoReady && (
                         <div className="pointer-events-none absolute inset-x-0 bottom-2 text-center text-[11px] font-medium text-white/90">
+                          {autofocusSupported ? "Autofocus on · " : ""}
                           Fill frame · Keep collector # and set symbol visible
                         </div>
                       )}
@@ -1460,6 +1763,36 @@ export function MobileScanner({ token }: { token: string }) {
                         {autoCaptureEnabled ? "ON" : "OFF"}
                       </Button>
                     </div>
+
+                    <div className="flex flex-wrap gap-2">
+                      {torchSupported && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant={torchOn ? "default" : "outline"}
+                          onClick={() => void toggleTorch()}
+                        >
+                          <Zap className="mr-1 h-3.5 w-3.5" />
+                          {torchOn ? "Torch On" : "Torch Off"}
+                        </Button>
+                      )}
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={uploadsDisabled}
+                        onClick={() => {
+                          stopLiveCamera();
+                          window.setTimeout(
+                            () => cameraInputRef.current?.click(),
+                            60
+                          );
+                        }}
+                      >
+                        <Camera className="mr-1 h-3.5 w-3.5" />
+                        High-Quality Photo
+                      </Button>
+                    </div>
                   </div>
                 ) : (
                   <div className="space-y-2">
@@ -1486,7 +1819,7 @@ export function MobileScanner({ token }: { token: string }) {
                       onClick={() => cameraInputRef.current?.click()}
                     >
                       <Camera className="mr-1.5 h-4 w-4" />
-                      Native High-Res Photo (Recommended on iOS)
+                      High-Quality Photo (Native Camera)
                     </Button>
                   </div>
                 )}
@@ -1522,10 +1855,7 @@ export function MobileScanner({ token }: { token: string }) {
                   className="hidden"
                   disabled={uploadsDisabled}
                   onChange={(e) => {
-                    if (e.target.files?.length)
-                      enqueueFiles(Array.from(e.target.files), {
-                        captureMethod: "native_camera",
-                      });
+                    void handlePickedFiles(e.target.files, "native_camera");
                     e.target.value = "";
                   }}
                 />
@@ -1550,15 +1880,44 @@ export function MobileScanner({ token }: { token: string }) {
                   className="hidden"
                   disabled={uploadsDisabled}
                   onChange={(e) => {
-                    if (e.target.files?.length)
-                      enqueueFiles(Array.from(e.target.files), {
-                        captureMethod: "gallery_upload",
-                      });
+                    void handlePickedFiles(e.target.files, "gallery_upload");
                     e.target.value = "";
                   }}
                 />
               </CardContent>
             </Card>
+
+            {/* Latest Captured Image (local preview, not sent to recognition) */}
+            {lastCapture && (
+              <Card>
+                <CardHeader className="pb-2">
+                  <CardTitle className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    Latest Captured Image
+                  </CardTitle>
+                </CardHeader>
+                <CardContent className="flex items-center gap-3">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={lastCapture.url}
+                    alt="Latest captured card"
+                    className="h-24 w-20 rounded-md border object-contain bg-black"
+                  />
+                  <div className="min-w-0 text-[11px] text-muted-foreground space-y-0.5">
+                    <p className="font-medium text-foreground truncate">
+                      {lastCapture.name}
+                    </p>
+                    {lastCapture.width > 0 && lastCapture.height > 0 && (
+                      <p>
+                        {lastCapture.width}×{lastCapture.height}px · original quality
+                      </p>
+                    )}
+                    <p>
+                      Method: {lastCapture.method.replace(/_/g, " ")}
+                    </p>
+                  </div>
+                </CardContent>
+              </Card>
+            )}
 
             {/* Latest Recognized Card Summary */}
             {latestRecognized && (

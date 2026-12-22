@@ -362,6 +362,18 @@ export function scoreCandidate(
       );
     }
   }
+  // Globally unique subset collector fractions (e.g. SV093/SV122, TG05/TG30, GG12/GG70, RC15/RC32)
+  // uniquely identify their exact expansion even when no 3-letter set code is printed.
+  const isUniqueSubsetFraction =
+    exactFullNumber &&
+    /^(?:sv|tg|gg|rc|sh|sl)\d+\/(?:sv|tg|gg|rc|sh|sl)\d+$/i.test(extNum);
+  if (!setMatched && !setConflict && isUniqueSubsetFraction) {
+    setPoints += 0.16;
+    setMatched = true;
+    setEvidence = true;
+    matchedSignals.push(`Set subset #${card.cardNumber}`);
+  }
+
   score += Math.min(0.2, setPoints);
   if (!setEvidence && (extraction.setSymbolDescription?.trim() || extSetCode || extSetName)) {
     setEvidence = true;
@@ -482,6 +494,18 @@ export function scoreCandidate(
             ? promotedPrice
             : resolvedCard.marketValue,
       };
+    } else if (
+      hasExactCardIdentity &&
+      availableFinishes.length === 1 &&
+      extFinish === "non_foil" &&
+      catFinish === "holo_foil"
+    ) {
+      // Flat straight-on photos / digital scans of single-finish foil cards (e.g. Illustration Rare
+      // 170/165, SIR, Enchanted) often appear matte/non-foil in a single frame. When exact identity
+      // matches and the catalog proves ONLY holofoil exists, trust the catalog finish.
+      variantScore += 0.04;
+      finishMatched = true;
+      matchedSignals.push(`Finish ${card.finish} (catalog-only)`);
     } else {
       score -= 0.2;
       conflicts.push(
@@ -843,12 +867,27 @@ export function evaluateRecognitionDecision(
     conflict.startsWith("OCR/Vision collector number disagreement") ||
     conflict.startsWith("Release year conflict");
 
-  const legitimate = allRanked.filter(
+  let legitimate = allRanked.filter(
     (c) =>
       !c.conflicts.some((conflict) => !isSoftConflict(conflict)) &&
       (c.confidenceScore >= MIN_SUGGESTION_CONFIDENCE ||
         (c.confidenceBreakdown?.cardIdentityConfidence ?? 0) >= 0.5)
   );
+  // If an unrecognized/hallucinated set code (e.g. "30TH") was the ONLY hard conflict
+  // eliminating every candidate, still surface strong name-matching candidates for manual
+  // review (never auto-matched, and never overriding collector number or artwork conflicts).
+  if (legitimate.length === 0 && allRanked.length > 0) {
+    const fallbackSuggestions = allRanked.filter(
+      (c) =>
+        (c.confidenceBreakdown?.cardIdentityConfidence ?? 0) >= 0.8 &&
+        !c.conflicts.some(
+          (cf) => !isSoftConflict(cf) && !cf.startsWith("Set code conflict")
+        )
+    );
+    if (fallbackSuggestions.length > 0) {
+      legitimate = fallbackSuggestions;
+    }
+  }
   const ranked = legitimate.slice(0, MAX_SUGGESTION_CANDIDATES);
 
   if (ranked.length === 0) {

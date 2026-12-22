@@ -6,7 +6,7 @@ import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import { buildMobileScanQr } from "@/lib/scanning/mobile-qr";
 
 const createSessionSchema = z.object({
-  name: z.string().trim().min(1, "Session name is required").max(120),
+  name: z.string().trim().max(120).optional(),
 });
 
 export async function GET() {
@@ -72,12 +72,17 @@ export async function POST(request: Request) {
     );
   }
 
+  const resolvedName =
+    parsed.data.name && parsed.data.name.length > 0
+      ? parsed.data.name
+      : `Scan Session ${new Date().toLocaleDateString("en-US", { month: "short", day: "numeric" })} ${new Date().toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" })}`;
+
   const { data: session, error } = await supabase
     .from("scan_sessions")
     .insert({
       business_id: tenant.activeBusiness.id,
       created_by: tenant.user.id,
-      name: parsed.data.name,
+      name: resolvedName,
       status: "active",
     })
     .select("*")

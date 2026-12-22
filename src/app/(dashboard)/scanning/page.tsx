@@ -11,8 +11,15 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 
 export const metadata = { title: "Scanning" };
 
-async function ScanningContent() {
-  const tenant = await getTenantContext();
+async function ScanningContent({
+  searchParams,
+}: {
+  searchParams: Promise<{ session?: string }>;
+}) {
+  const [tenant, resolvedParams] = await Promise.all([
+    getTenantContext(),
+    searchParams,
+  ]);
 
   if (tenant.status !== "ready" || !tenant.activeBusiness) {
     return (
@@ -43,6 +50,7 @@ async function ScanningContent() {
   return (
     <ScanningWorkspace
       initialSessions={(sessions as ScanSessionRecord[] | null) ?? []}
+      initialSessionId={resolvedParams?.session ?? null}
       visionProvider={getConfiguredVisionProvider()}
       businessName={tenant.activeBusiness.name}
       preferences={tenant.user?.preferences ?? DEFAULT_USER_PREFERENCES}
@@ -50,7 +58,11 @@ async function ScanningContent() {
   );
 }
 
-export default function ScanningPage() {
+export default function ScanningPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ session?: string }>;
+}) {
   return (
     <Suspense
       fallback={
@@ -59,7 +71,7 @@ export default function ScanningPage() {
         </div>
       }
     >
-      <ScanningContent />
+      <ScanningContent searchParams={searchParams} />
     </Suspense>
   );
 }

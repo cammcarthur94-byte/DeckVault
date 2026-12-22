@@ -20,21 +20,21 @@ const HERO_SPECS = [
 const SCAN_SIFT_PILLARS = [
   {
     index: "01",
-    title: "QR-Paired Mobile Intake",
+    title: "Choose File Upload, Gallery, or Mobile QR",
     description:
-      "Launch a desktop session, scan the live QR code with any phone, and stream high-resolution card captures directly into your active batch.",
+      "Pick your intake mode—drop folders on desktop, batch-upload from your phone gallery, or pair a smartphone camera via QR code—then review live scan details and results in one focused view.",
   },
   {
     index: "02",
-    title: "Multi-Signal Recognition",
+    title: "Clean Per-Batch Sessions",
     description:
-      "Combines local OCR collector numbers, set symbol detection, and perceptual image hashing to lock onto exact printings and variants.",
+      "End finished batches and launch fresh sessions in one click, with dashboard session tracking showing exactly how many cards need action or still await inventory import.",
   },
   {
     index: "03",
-    title: "Automated Scan & Sift",
+    title: "Smart Sequential Locations & Sift",
     description:
-      "Priority rules route high-value hits to vault binders, tournament staples to instant listing queues, and bulk straight to sort bins.",
+      "Add all verified cards to inventory with automatic next-box suggestions (e.g. Box A 01 → Box A 02) and automated Scan & Sift routing rules.",
   },
 ] as const;
 

@@ -1,6 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import Link from "next/link";
 import {
   AlertTriangle,
   Boxes,
@@ -8,15 +9,23 @@ import {
   Loader2,
   MapPin,
   Plus,
+  Sparkles,
   XCircle,
 } from "lucide-react";
+import { SUPPORTED_GAMES } from "@/lib/config/games";
 import {
   computeImportSummary,
   isFinishUnconfirmed,
   isItemEligibleForInventory,
+  resolveEffectiveCardFields,
   type InventoryLocationOption,
   type ScanItemRecord,
 } from "@/components/scanning/types";
+import {
+  computeSmartLocationSuggestion,
+  getRememberedLastLocationName,
+  rememberLastLocationName,
+} from "@/lib/scanning/location-suggestions";
 import { useToast } from "@/components/shared/toast-provider";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -67,6 +76,9 @@ export function AddToInventoryDialog({
 }: AddToInventoryDialogProps) {
   const { notify } = useToast();
   const [selectedLocationId, setSelectedLocationId] = useState<string>("none");
+  const [routingMode, setRoutingMode] = useState<"single" | "per_game">("single");
+  const [perGameLocations, setPerGameLocations] = useState<Record<string, string>>({});
+  const [createTargetGame, setCreateTargetGame] = useState<string | null>(null);
   const [showCreateLocation, setShowCreateLocation] = useState(
     locations.length === 0
   );
@@ -79,11 +91,39 @@ export function AddToInventoryDialog({
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [result, setResult] = useState<ImportResultPayload | null>(null);
 
+  const smartSuggestion = useMemo(
+    () =>
+      computeSmartLocationSuggestion(
+        locations,
+        getRememberedLastLocationName()
+      ),
+    [locations]
+  );
+
   const summary = useMemo(() => computeImportSummary(items), [items]);
-  const eligibleIds = useMemo(
-    () => items.filter(isItemEligibleForInventory).map((i) => i.id),
+  const eligibleItems = useMemo(
+    () => items.filter(isItemEligibleForInventory),
     [items]
   );
+  const eligibleIds = useMemo(
+    () => eligibleItems.map((i) => i.id),
+    [eligibleItems]
+  );
+  const gamesInBatch = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of eligibleItems) {
+      const slug = resolveEffectiveCardFields(item).gameSlug || "other";
+      counts.set(slug, (counts.get(slug) ?? 0) + 1);
+    }
+    return Array.from(counts.entries()).map(([slug, count]) => ({
+      slug,
+      name:
+        SUPPORTED_GAMES.find((g) => g.slug === slug)?.name ??
+        slug.toUpperCase(),
+      count,
+    }));
+  }, [eligibleItems]);
+  const hasMultipleGames = gamesInBatch.length > 1;
   const unconfirmedFinishCount = useMemo(
     () =>
       items.filter(
@@ -118,8 +158,17 @@ export function AddToInventoryDialog({
       }
       const created: InventoryLocationOption = json.location;
       onLocationCreated(created);
-      setSelectedLocationId(created.id);
+      if (routingMode === "per_game" && createTargetGame) {
+        setPerGameLocations((prev) => ({
+          ...prev,
+          [createTargetGame]: created.id,
+        }));
+      } else {
+        setSelectedLocationId(created.id);
+      }
+      rememberLastLocationName(created.name);
       setNewLocName("");
+      setCreateTargetGame(null);
       setShowCreateLocation(false);
       notify({
         variant: "success",
@@ -132,17 +181,72 @@ export function AddToInventoryDialog({
     }
   }
 
+  async function handleApplySmartSuggestion() {
+    if (!smartSuggestion) return;
+    if (smartSuggestion.existingLocation) {
+      setSelectedLocationId(smartSuggestion.existingLocation.id);
+      return;
+    }
+    setCreatingLoc(true);
+    setLocError(null);
+    try {
+      const res = await fetch("/api/locations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "single",
+          name: smartSuggestion.suggestedName,
+          locationType: smartSuggestion.suggestedType,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        setLocError(json.error || "Could not create suggested location.");
+        return;
+      }
+      const created: InventoryLocationOption = json.location;
+      onLocationCreated(created);
+      setSelectedLocationId(created.id);
+      rememberLastLocationName(created.name);
+      setShowCreateLocation(false);
+      notify({
+        variant: "success",
+        title: `Created & selected "${created.name}"`,
+      });
+    } catch {
+      setLocError("Network error while creating suggested location.");
+    } finally {
+      setCreatingLoc(false);
+    }
+  }
+
   async function handleConfirmImport() {
     if (eligibleIds.length === 0) return;
     setSubmitting(true);
     setSubmitError(null);
     try {
+      const locationByGamePayload =
+        hasMultipleGames && routingMode === "per_game"
+          ? Object.fromEntries(
+              gamesInBatch.map((g) => {
+                const chosen = perGameLocations[g.slug];
+                return [g.slug, chosen && chosen !== "none" ? chosen : null];
+              })
+            )
+          : undefined;
+
       const res = await fetch("/api/scanning/items/bulk", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           itemIds: eligibleIds,
-          locationId: selectedLocationId === "none" ? null : selectedLocationId,
+          locationId:
+            hasMultipleGames && routingMode === "per_game"
+              ? null
+              : selectedLocationId === "none"
+                ? null
+                : selectedLocationId,
+          locationByGame: locationByGamePayload,
         }),
       });
       const json = await res.json();
@@ -160,6 +264,10 @@ export function AddToInventoryDialog({
         skipped: json.skipped ?? [],
       };
       setResult(payload);
+      const chosenLoc = locations.find((l) => l.id === selectedLocationId);
+      if (chosenLoc) {
+        rememberLastLocationName(chosenLoc.name);
+      }
       onCompleted();
 
       if (payload.failedCount > 0) {
@@ -275,8 +383,29 @@ export function AddToInventoryDialog({
               </div>
             )}
 
-            <DialogFooter>
-              <Button size="sm" onClick={() => onOpenChange(false)}>
+            <DialogFooter className="gap-2">
+              {result.addedCount > 0 && (
+                <Button
+                  size="sm"
+                  nativeButton={false}
+                  render={
+                    <Link
+                      href={
+                        items[0]?.session_id
+                          ? `/listings/studio?sessionId=${encodeURIComponent(items[0].session_id)}`
+                          : "/listings/studio"
+                      }
+                    />
+                  }
+                >
+                  Open in Listing Studio →
+                </Button>
+              )}
+              <Button
+                size="sm"
+                variant={result.addedCount > 0 ? "outline" : "default"}
+                onClick={() => onOpenChange(false)}
+              >
                 Done
               </Button>
             </DialogFooter>
@@ -362,18 +491,23 @@ export function AddToInventoryDialog({
               </div>
             )}
 
-            {/* Destination Inventory Location */}
-            <div className="space-y-2 rounded-md border p-3">
+            {/* Destination Inventory Location + Smart Sequential Suggestion */}
+            <div className="space-y-2.5 rounded-md border border-primary/25 bg-primary/[0.03] p-3">
               <div className="flex items-center justify-between gap-2">
-                <label className="text-xs font-medium flex items-center gap-1.5">
-                  <MapPin className="h-3.5 w-3.5 text-muted-foreground" />
-                  Destination Inventory Location
-                </label>
+                <div>
+                  <label className="text-xs font-semibold flex items-center gap-1.5">
+                    <MapPin className="h-3.5 w-3.5 text-primary" />
+                    Specify Storage Location for This Batch
+                  </label>
+                  <p className="text-[11px] text-muted-foreground mt-0.5">
+                    Assign a box, shelf, or binder so pick lists can locate these cards immediately.
+                  </p>
+                </div>
                 <Button
                   type="button"
                   size="xs"
                   variant="ghost"
-                  className="h-6 text-[11px]"
+                  className="h-6 text-[11px] shrink-0"
                   onClick={() => setShowCreateLocation((v) => !v)}
                 >
                   <Plus className="mr-1 h-3 w-3" />
@@ -381,32 +515,155 @@ export function AddToInventoryDialog({
                 </Button>
               </div>
 
-              {locations.length > 0 ? (
-                <Select
-                  value={selectedLocationId}
-                  onValueChange={(v) => {
-                    if (v) setSelectedLocationId(v);
-                  }}
-                >
-                  <SelectTrigger className="h-8 text-xs w-full">
-                    <SelectValue placeholder="Choose location (optional)" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="none">
-                      Keep per-card location / Unassigned
-                    </SelectItem>
-                    {locations.map((loc) => (
-                      <SelectItem key={loc.id} value={loc.id}>
-                        {loc.path} ({loc.code})
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+              {hasMultipleGames && (
+                <div className="space-y-2 rounded-md border bg-background p-2.5">
+                  <p className="text-[11px] font-medium text-foreground">
+                    Multiple games in this scan session ({gamesInBatch.map((g) => g.name).join(", ")})
+                  </p>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant={routingMode === "single" ? "default" : "outline"}
+                      onClick={() => setRoutingMode("single")}
+                    >
+                      Same Location for All
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant={routingMode === "per_game" ? "default" : "outline"}
+                      onClick={() => setRoutingMode("per_game")}
+                    >
+                      Location per Game
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {hasMultipleGames && routingMode === "per_game" ? (
+                <div className="space-y-2">
+                  {gamesInBatch.map((g) => (
+                    <div
+                      key={g.slug}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-background px-2.5 py-2"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-xs font-medium">{g.name}</p>
+                        <p className="text-[10px] text-muted-foreground">
+                          {g.count} card{g.count === 1 ? "" : "s"}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <Select
+                          value={perGameLocations[g.slug] || "none"}
+                          onValueChange={(v) => {
+                            if (v) {
+                              setPerGameLocations((prev) => ({
+                                ...prev,
+                                [g.slug]: v,
+                              }));
+                            }
+                          }}
+                        >
+                          <SelectTrigger className="h-7 w-48 text-xs">
+                            <SelectValue placeholder="Choose location" />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="none">Unassigned</SelectItem>
+                            {locations.map((loc) => (
+                              <SelectItem key={loc.id} value={loc.id}>
+                                {loc.path} ({loc.code})
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => {
+                            setCreateTargetGame(g.slug);
+                            setNewLocName(`${g.name} Box 01`);
+                            setShowCreateLocation(true);
+                          }}
+                        >
+                          <Plus className="h-3 w-3" />
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
               ) : (
-                <p className="text-[11px] text-muted-foreground">
-                  No inventory locations created yet. Create one below or import
-                  as Unassigned.
-                </p>
+                <>
+                  {smartSuggestion && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-primary/30 bg-background px-2.5 py-2 text-xs">
+                      <div className="min-w-0">
+                        <p className="flex items-center gap-1.5 font-medium text-foreground">
+                          <Sparkles className="h-3.5 w-3.5 text-primary shrink-0" />
+                          <span>
+                            Suggested next:{" "}
+                            <span className="font-semibold text-primary">
+                              {smartSuggestion.suggestedName}
+                            </span>
+                          </span>
+                        </p>
+                        <p className="text-[10px] text-muted-foreground">
+                          Based on previous location ({smartSuggestion.basisName})
+                        </p>
+                      </div>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant={
+                          smartSuggestion.existingLocation &&
+                          selectedLocationId === smartSuggestion.existingLocation.id
+                            ? "default"
+                            : "secondary"
+                        }
+                        disabled={creatingLoc}
+                        onClick={handleApplySmartSuggestion}
+                      >
+                        {creatingLoc && (
+                          <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                        )}
+                        {smartSuggestion.existingLocation
+                          ? selectedLocationId === smartSuggestion.existingLocation.id
+                            ? "Selected ✓"
+                            : `Use ${smartSuggestion.suggestedName}`
+                          : `Create & Use ${smartSuggestion.suggestedName}`}
+                      </Button>
+                    </div>
+                  )}
+
+                  {locations.length > 0 ? (
+                    <Select
+                      value={selectedLocationId}
+                      onValueChange={(v) => {
+                        if (v) setSelectedLocationId(v);
+                      }}
+                    >
+                      <SelectTrigger className="h-8 text-xs w-full bg-background">
+                        <SelectValue placeholder="Choose storage location" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="none">
+                          Keep per-card location / Unassigned
+                        </SelectItem>
+                        {locations.map((loc) => (
+                          <SelectItem key={loc.id} value={loc.id}>
+                            {loc.path} ({loc.code})
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  ) : (
+                    <p className="text-[11px] text-muted-foreground">
+                      No storage locations created yet. Create your first location below (e.g.{" "}
+                      <span className="font-mono">Box A 01</span>).
+                    </p>
+                  )}
+                </>
               )}
 
               {showCreateLocation && (

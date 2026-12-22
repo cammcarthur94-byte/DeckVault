@@ -109,9 +109,21 @@ async function searchCatalogInPriorityOrder(
         const key = `${c.externalProvider}:${c.externalId}:${c.finish ?? ""}:${c.edition ?? ""}`;
         if (!mergedMap.has(key)) mergedMap.set(key, c);
       }
-      // If we got candidates from an exact (name+number+set) or (number+set) lookup,
-      // stop immediately unless we only queried with a set that had 0 results.
-      if (mergedMap.size >= 1) {
+      // Stop early only when at least one returned card shares a name token with
+      // the extracted card name (prevents a wrong-name collector-number hit like
+      // "01/30 -> Exeggcute" from blocking the name-based fallback for "Pikachu").
+      const extTokens = (extraction.cardName ?? "")
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter((t) => t.length >= 2);
+      const hasNameAlignedCandidate =
+        extTokens.length === 0 ||
+        Array.from(mergedMap.values()).some((c) => {
+          const cn = c.cardName.toLowerCase();
+          return extTokens.some((t) => cn.includes(t));
+        });
+
+      if (mergedMap.size >= 1 && hasNameAlignedCandidate) {
         return {
           ...response,
           provider: primaryProvider,
@@ -166,13 +178,14 @@ export async function runHybridRecognitionPipeline(input: {
     scanSignature = null;
   }
 
-  // 2: Phase 3 Vision extraction (full normalized card + enlarged identifier crops) + local OCR cross-check.
+  // 2: Phase 3 Vision extraction. Gemini receives the full uncropped recognition
+  // image (plus enlarged identifier crops) and the same image feeds local OCR.
   const extraction = await extractCardWithVision({
     frontImageBase64: preprocessed
-      ? preprocessed.normalizedBase64
+      ? preprocessed.recognitionBase64
       : input.frontImageBase64,
     frontMimeType: preprocessed
-      ? preprocessed.normalizedMimeType
+      ? preprocessed.recognitionMimeType
       : input.frontMimeType,
     backImageBase64: input.backImageBase64,
     backMimeType: input.backMimeType,
@@ -306,13 +319,13 @@ export async function runHybridRecognitionPipeline(input: {
   }
 
   // 6: Phase 5 Perceptual artwork & layout comparison on genuine catalog reference images.
-  // Runs for candidate disambiguation (2..5) AND to visually verify single-candidate matches
-  // when set/printing certainty benefits from artwork comparison.
+  // Runs for candidate disambiguation (2..5) AND whenever set certainty is low or setCode is absent.
   if (
     decision.candidates.length >= 1 &&
     decision.candidates.length <= 5 &&
     (decision.status === "needs_review" ||
-      (decision.confidenceBreakdown?.setConfidence ?? 0) < 0.9)
+      (decision.confidenceBreakdown?.setConfidence ?? 0) < 0.9 ||
+      (!setCode && decision.candidates.length > 1))
   ) {
     const enrichedCards = await Promise.all(
       decision.candidates.map(async (c) => {
@@ -444,6 +457,13 @@ export async function runHybridRecognitionPipeline(input: {
       originalBytes: preprocessed?.diagnostics.originalBytes ?? rawFrontBuffer.length,
       processedBytes: preprocessed?.diagnostics.processedBytes ?? null,
       jpegQuality: preprocessed?.diagnostics.jpegQuality ?? null,
+      storedUploadSha256: preprocessed?.diagnostics.originalSha256 ?? null,
+      originalCaptureSha256: preprocessed?.diagnostics.originalSha256 ?? null,
+      geminiImageSha256: preprocessed?.diagnostics.processedSha256 ?? null,
+      geminiImageDimensions: preprocessed
+        ? `${preprocessed.diagnostics.processedWidth}x${preprocessed.diagnostics.processedHeight}`
+        : null,
+      analysisTrimUsed: preprocessed?.diagnostics.wasTrimmedForAnalysis ?? false,
       sharpnessScore: preprocessed?.quality.sharpnessScore ?? null,
       glareRatio: preprocessed?.quality.glareRatio ?? null,
       processingTimeMs: decision.processingTimeMs,

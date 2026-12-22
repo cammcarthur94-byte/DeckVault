@@ -3,10 +3,10 @@
  * perceptual frame stability hashing, and duplicate detection for Desktop & Mobile scanning.
  *
  * Key invariants:
- * - Preserves up to 2048px longest edge at 0.92 JPEG quality so 6pt collector numbers,
- *   set codes, and rarity symbols stay razor-sharp for OCR & Gemini Vision.
+ * - Uploads the original camera image unchanged when it is within the 15 MB limit,
+ *   so the original resolution, small text, and symbols are preserved.
+ * - Only recompresses images that exceed the upload limit (one encode, max 2048px).
  * - Never upscales low-resolution frames.
- * - Never double-compresses already-sized JPEG camera captures.
  * - Evaluates resolution, sharpness, glare, and exposure BEFORE upload.
  */
 
@@ -37,15 +37,26 @@ export interface ClientImageQualityReport {
   sharpness: number;
   glareRatio: number;
   meanBrightness: number;
+  /** Estimated card bounding-box area as a fraction of the frame (0..1). */
+  cardCoverage: number;
   issue: CaptureQualityIssue | null;
   userMessage: string;
 }
 
 export const RECOGNITION_MAX_DIMENSION = 2048;
 export const RECOGNITION_JPEG_QUALITY = 0.92;
+export const CAPTURE_JPEG_QUALITY = 0.95;
 export const MIN_ACCEPTABLE_SHORT_EDGE = 540;
 export const MIN_ACCEPTABLE_LONG_EDGE = 760;
-const SKIP_RECOMPRESSION_MAX_BYTES = 1_400 * 1024; // Avoid double-compressing clean JPEGs <= 1.4 MB
+/** Matches the server upload limit (MAX_SCAN_UPLOAD_BYTES = 15 MB). */
+export const MAX_ORIGINAL_UPLOAD_BYTES = 15 * 1024 * 1024;
+const ACCEPTED_UPLOAD_MIME = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "image/heic",
+  "image/heif",
+]);
 
 export async function computeBlobFingerprint(blob: Blob): Promise<string> {
   const buffer = await blob.arrayBuffer();
@@ -107,6 +118,41 @@ export function evaluateRgbaFrameQuality(input: {
   const meanBrightness = Number((sumBright / Math.max(1, centerCount)).toFixed(1));
   const glareRatio = Number((clippedBright / Math.max(1, centerCount)).toFixed(3));
 
+  // Estimate card visibility from the outer background vs the foreground
+  // bounding box. This catches captures where the card is too small or mostly out of frame.
+  const borderW = Math.max(2, Math.floor(w * 0.05));
+  let borderSum = 0;
+  let borderCount = 0;
+  for (let y = 0; y < h; y += 1) {
+    for (let x = 0; x < w; x += 1) {
+      const onBorder =
+        x < borderW || x >= w - borderW || y < borderW || y >= h - borderW;
+      if (!onBorder) continue;
+      borderSum += luma[y * w + x];
+      borderCount += 1;
+    }
+  }
+  const backgroundLuma = borderSum / Math.max(1, borderCount);
+  let fgCount = 0;
+  let minX = w;
+  let minY = h;
+  let maxX = -1;
+  let maxY = -1;
+  for (let y = 0; y < h; y += 1) {
+    for (let x = 0; x < w; x += 1) {
+      if (Math.abs(luma[y * w + x] - backgroundLuma) <= 38) continue;
+      fgCount += 1;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+  }
+  const cardCoverage =
+    fgCount === 0 || maxX < 0
+      ? 0
+      : Number((((maxX - minX + 1) * (maxY - minY + 1)) / (w * h)).toFixed(3));
+
   // Laplacian variance on center card area (sharpness proxy)
   let lapSum = 0;
   let lapSqSum = 0;
@@ -139,8 +185,10 @@ export function evaluateRgbaFrameQuality(input: {
       sharpness,
       glareRatio,
       meanBrightness,
+      cardCoverage,
       issue: "low_resolution",
-      userMessage: "Move closer to the card or use Native Single Photo for higher resolution.",
+      userMessage:
+        "Move closer to the card. Keep the entire card visible inside the frame.",
     };
   }
   if (meanBrightness < 42) {
@@ -151,8 +199,9 @@ export function evaluateRgbaFrameQuality(input: {
       sharpness,
       glareRatio,
       meanBrightness,
+      cardCoverage,
       issue: "too_dark",
-      userMessage: "Too dark. Move to brighter lighting.",
+      userMessage: "Improve lighting. Move to a brighter spot.",
     };
   }
   if (meanBrightness > 235) {
@@ -163,8 +212,9 @@ export function evaluateRgbaFrameQuality(input: {
       sharpness,
       glareRatio,
       meanBrightness,
+      cardCoverage,
       issue: "overexposed",
-      userMessage: "Image is overexposed. Reduce direct light.",
+      userMessage: "Reduce glare and direct light on the card.",
     };
   }
   if (glareRatio > 0.24) {
@@ -175,6 +225,7 @@ export function evaluateRgbaFrameQuality(input: {
       sharpness,
       glareRatio,
       meanBrightness,
+      cardCoverage,
       issue: "glare",
       userMessage: "Reduce glare by tilting the card slightly.",
     };
@@ -187,8 +238,23 @@ export function evaluateRgbaFrameQuality(input: {
       sharpness,
       glareRatio,
       meanBrightness,
+      cardCoverage,
       issue: "blurry",
-      userMessage: "Hold your phone steady so the card text is sharp.",
+      userMessage: "Hold your phone steady. Keep the card text in focus.",
+    };
+  }
+  if (cardCoverage < 0.16) {
+    return {
+      ok: false,
+      width: captureWidth,
+      height: captureHeight,
+      sharpness,
+      glareRatio,
+      meanBrightness,
+      cardCoverage,
+      issue: "too_far",
+      userMessage:
+        "Move closer to the card. Keep the entire card visible inside the frame.",
     };
   }
 
@@ -199,6 +265,7 @@ export function evaluateRgbaFrameQuality(input: {
     sharpness,
     glareRatio,
     meanBrightness,
+    cardCoverage,
     issue: null,
     userMessage: "Ready to capture",
   };
@@ -278,6 +345,7 @@ export async function optimizeCardImageForUpload(
   file: File,
   options?: { preserveOriginalIfAlreadySized?: boolean }
 ): Promise<OptimizedCardImage> {
+  void options;
   const originalBytes = file.size;
   const fingerprint = await computeBlobFingerprint(file);
 
@@ -294,23 +362,23 @@ export async function optimizeCardImageForUpload(
     };
   }
 
+  let bitmap: ImageBitmap | null = null;
   try {
     // Respect EXIF orientation on iOS/Android camera captures
-    const bitmap = await createImageBitmap(file, {
+    bitmap = await createImageBitmap(file, {
       imageOrientation: "from-image",
     });
     const { width, height } = bitmap;
     const longest = Math.max(width, height);
 
-    // Avoid double-compressing clean JPEGs that are already within our recognition target
-    const isJpeg = file.type === "image/jpeg" || /\.jpe?g$/i.test(file.name);
+    // Preserve the original camera image (resolution, EXIF, small text) whenever
+    // it fits the server limit. This removes the extra lossy JPEG generation.
     if (
-      (options?.preserveOriginalIfAlreadySized !== false) &&
-      isJpeg &&
-      longest <= RECOGNITION_MAX_DIMENSION &&
-      originalBytes <= SKIP_RECOMPRESSION_MAX_BYTES
+      ACCEPTED_UPLOAD_MIME.has(file.type) &&
+      originalBytes <= MAX_ORIGINAL_UPLOAD_BYTES
     ) {
       bitmap.close();
+      bitmap = null;
       return {
         file,
         fingerprint,
@@ -324,7 +392,7 @@ export async function optimizeCardImageForUpload(
       };
     }
 
-    // Never upscale — only downscale oversized photos (> 2048px)
+    // Only oversized or unsupported files are compressed (one encode, never upscaled)
     const scale = longest > RECOGNITION_MAX_DIMENSION ? RECOGNITION_MAX_DIMENSION / longest : 1;
     const targetW = Math.max(1, Math.round(width * scale));
     const targetH = Math.max(1, Math.round(height * scale));
@@ -335,6 +403,7 @@ export async function optimizeCardImageForUpload(
     const ctx = canvas.getContext("2d");
     if (!ctx) {
       bitmap.close();
+      bitmap = null;
       return {
         file,
         fingerprint,
@@ -352,6 +421,7 @@ export async function optimizeCardImageForUpload(
     ctx.imageSmoothingQuality = "high";
     ctx.drawImage(bitmap, 0, 0, targetW, targetH);
     bitmap.close();
+    bitmap = null;
 
     const compressedBlob = await new Promise<Blob | null>((resolve) =>
       canvas.toBlob(resolve, "image/jpeg", RECOGNITION_JPEG_QUALITY)
@@ -388,6 +458,7 @@ export async function optimizeCardImageForUpload(
       wasCompressed: true,
     };
   } catch {
+    bitmap?.close();
     return {
       file,
       fingerprint,

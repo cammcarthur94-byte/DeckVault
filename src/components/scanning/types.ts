@@ -44,6 +44,7 @@ export interface ManualCardOverrides {
   cardNumber?: string | null;
   rarity?: string | null;
   quantity?: number | null;
+  acquisitionCost?: number | null;
 }
 
 export interface ScanItemRecord {
@@ -241,6 +242,7 @@ export interface EffectiveCardFields {
   finish: string;
   condition: string;
   quantity: number;
+  acquisitionCost: number | null;
   topCandidate: ScanCandidateRow | null;
   isSuggestedOnly: boolean;
   overriddenFields: {
@@ -253,6 +255,7 @@ export interface EffectiveCardFields {
     finish: boolean;
     condition: boolean;
     quantity: boolean;
+    acquisitionCost: boolean;
   };
   hasAnyOverride: boolean;
 }
@@ -307,6 +310,12 @@ export function resolveEffectiveCardFields(
     manual.quantity >= 1
       ? manual.quantity
       : 1;
+  const acquisitionCost =
+    typeof manual?.acquisitionCost === "number" &&
+    Number.isFinite(manual.acquisitionCost) &&
+    manual.acquisitionCost >= 0
+      ? manual.acquisitionCost
+      : null;
 
   const overriddenFields = {
     cardName: Boolean(manual?.cardName?.trim()),
@@ -318,6 +327,7 @@ export function resolveEffectiveCardFields(
     finish: Boolean(item.finish_override?.trim()),
     condition: Boolean(item.condition_override),
     quantity: Boolean(manual?.quantity && manual.quantity !== 1),
+    acquisitionCost: acquisitionCost !== null,
   };
 
   return {
@@ -330,6 +340,7 @@ export function resolveEffectiveCardFields(
     finish,
     condition,
     quantity,
+    acquisitionCost,
     topCandidate,
     isSuggestedOnly,
     overriddenFields,

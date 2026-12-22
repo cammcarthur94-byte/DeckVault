@@ -1,4 +1,5 @@
-import sharp from "sharp";
+import { createHash } from "crypto";
+import sharp, { type OutputInfo } from "sharp";
 
 export interface ImageQualityMetrics {
   width: number;
@@ -18,32 +19,59 @@ export interface ImageQualityMetrics {
 }
 
 export interface PreprocessedCardImage {
-  /** Normalized upright full-card JPEG (conservatively trimmed + sharpened, max 2048px tall) */
+  /** Normalized upright card JPEG (trimmed copy used only for local analysis; max 2048px tall) */
   normalizedBuffer: Buffer;
   normalizedBase64: string;
   normalizedMimeType: "image/jpeg";
-  /** Enlarged, contrast-enhanced bottom 24% strip (collector #, set code, rarity symbol, copyright) */
+  /**
+   * Full uncropped card frame normalized to max 2048px. This is the image sent
+   * to Gemini and used for identifier crops, so card edges can never be cut off.
+   */
+  recognitionBuffer: Buffer;
+  recognitionBase64: string;
+  recognitionMimeType: "image/jpeg";
+  /** Enlarged, contrast-enhanced bottom strip (collector #, set code, rarity symbol, copyright) */
   footerCropBase64: string | null;
-  /** Enlarged, contrast-enhanced top 20% strip (card name & header identifiers) */
+  /** Enlarged, contrast-enhanced top strip (card name & header identifiers) */
   headerCropBase64: string | null;
   /** Enlarged right-mid strip (vintage Pokémon/MTG set symbol & Yu-Gi-Oh set code) */
   midRightSymbolCropBase64: string | null;
-  /** Diagnostic dimensions & byte metrics (PII-free) */
+  /** Diagnostic dimensions, hashes, and byte metrics (PII-free) */
   diagnostics: {
     originalWidth: number;
     originalHeight: number;
     originalBytes: number;
+    originalSha256: string;
     processedWidth: number;
     processedHeight: number;
     processedBytes: number;
+    processedSha256: string;
     jpegQuality: number;
+    wasTrimmedForAnalysis: boolean;
   };
   quality: ImageQualityMetrics;
 }
 
-const MAX_NORMALIZED_HEIGHT = 2048;
+const MAX_NORMALIZED_DIMENSION = 2048;
 const NORMALIZED_JPEG_QUALITY = 92;
 const MIN_IDENTIFIABLE_EDGE = 260;
+
+interface RawImage {
+  data: Buffer;
+  width: number;
+  height: number;
+  channels: 3 | 4;
+}
+
+function rawOptions(raw: RawImage) {
+  return {
+    raw: { width: raw.width, height: raw.height, channels: raw.channels },
+  };
+}
+
+function sha256Hex(data: Buffer): string {
+  return createHash("sha256").update(data).digest("hex");
+}
 
 /**
  * Estimates image sharpness using a fast 3x3 Laplacian variance on a 256px grayscale proxy,
@@ -143,24 +171,27 @@ async function measureImageQuality(
 }
 
 /**
- * Attempts safe uniform-background trimming (e.g. desk/mat around a card)
- * without cropping into actual card artwork. Only accepts a trim when the
- * resulting bounding box stays within a realistic trading card aspect ratio
- * and retains at least 35% of the frame.
+ * Finds a plausible card bounding box for local analysis (artwork signature and
+ * foil regions) only. The trimmed image is never sent to Gemini; Gemini receives
+ * the full uncropped frame so collector numbers, set symbols, and rarity marks
+ * can never be cut off.
  */
-async function detectAndTrimCardBoundary(
-  uprightBuf: Buffer,
-  origWidth: number,
-  origHeight: number
-): Promise<{ buffer: Buffer; width: number; height: number; wasTrimmed: boolean }> {
+async function detectAnalysisTrimBox(
+  raw: RawImage
+): Promise<{ left: number; top: number; width: number; height: number } | null> {
   try {
-    const trimmed = await sharp(uprightBuf, { failOn: "none" })
+    const trimmed = await sharp(raw.data, rawOptions(raw))
       .trim({ threshold: 22 })
+      .raw()
       .toBuffer({ resolveWithObject: true });
 
-    const tw = trimmed.info.width;
-    const th = trimmed.info.height;
-    const areaRatio = (tw * th) / Math.max(1, origWidth * origHeight);
+    const info = trimmed.info as OutputInfo & {
+      trimOffsetLeft?: number;
+      trimOffsetTop?: number;
+    };
+    const tw = info.width;
+    const th = info.height;
+    const areaRatio = (tw * th) / Math.max(1, raw.width * raw.height);
     const aspect = th / Math.max(1, tw);
 
     // Standard TCG card aspect ratio is ~1.39 (63x88mm) to ~1.45 (59x86mm).
@@ -169,23 +200,16 @@ async function detectAndTrimCardBoundary(
     const plausibleCardAspect = aspect >= 1.15 && aspect <= 1.75;
 
     if (removedMeaningfulMargin && plausibleCardAspect && tw >= 220 && th >= 300) {
-      return {
-        buffer: trimmed.data,
-        width: tw,
-        height: th,
-        wasTrimmed: true,
-      };
+      const left = Math.max(0, -(info.trimOffsetLeft ?? 0));
+      const top = Math.max(0, -(info.trimOffsetTop ?? 0));
+      if (left + tw <= raw.width && top + th <= raw.height) {
+        return { left, top, width: tw, height: th };
+      }
     }
   } catch {
     // Trim failed (e.g. solid image or noisy background); fall back to full image.
   }
-
-  return {
-    buffer: uprightBuf,
-    width: origWidth,
-    height: origHeight,
-    wasTrimmed: false,
-  };
+  return null;
 }
 
 async function extractEnhancedCrop(
@@ -208,50 +232,59 @@ async function extractEnhancedCrop(
 }
 
 /**
- * Phase 2 Image Preprocessing Pipeline:
- * 1. EXIF auto-orientation + upright portrait normalization
- * 2. Safe card boundary detection / background trimming
- * 3. Resolution preservation (up to 1400px tall) + mild unsharp mask
+ * Image Preprocessing Pipeline:
+ * 1. Decode once: EXIF auto-orientation + alpha flatten + upright portrait normalization (lossless raw)
+ * 2. Build the full uncropped recognition image (max 2048px, single JPEG encode at 92, 4:4:4)
+ *    and the enlarged identifier crops from that uncropped image
+ * 3. Build a separate trimmed copy for local artwork/foil analysis only (never sent to Gemini)
  * 4. Deterministic image quality validation (sharpness, glare, brightness, resolution)
- * 5. Targeted enlarged crops of the title band, bottom identifier strip, and mid-right set symbol
+ * 5. PII-free diagnostics with original/recognition SHA-256 hashes
  */
 export async function preprocessCardImageForRecognition(
   inputBuffer: Buffer
 ): Promise<PreprocessedCardImage> {
-  // 1. Auto-orient via EXIF and flatten alpha
+  const originalSha256 = sha256Hex(inputBuffer);
+  const originalBytes = inputBuffer.length;
+
+  // 1. Auto-orient via EXIF, flatten alpha, and decode to raw once so no lossy
+  // JPEG generation happens between steps.
   const oriented = await sharp(inputBuffer, { failOn: "none" })
     .rotate()
     .flatten({ background: "#ffffff" })
+    .raw()
     .toBuffer({ resolveWithObject: true });
 
   const originalWidth = oriented.info.width;
   const originalHeight = oriented.info.height;
-  const originalBytes = inputBuffer.length;
-
-  let workingBuf = oriented.data;
-  let workingW = originalWidth;
-  let workingH = originalHeight;
+  let raw: RawImage = {
+    data: oriented.data,
+    width: oriented.info.width,
+    height: oriented.info.height,
+    channels: oriented.info.channels === 4 ? 4 : 3,
+  };
   let wasRotatedUpright = false;
 
   // If image is clearly landscape (card photographed sideways), rotate 90° clockwise to upright portrait
-  if (workingW > workingH * 1.18) {
-    const rotated = await sharp(workingBuf, { failOn: "none" })
+  if (raw.width > raw.height * 1.18) {
+    const rotated = await sharp(raw.data, rawOptions(raw))
       .rotate(90)
+      .raw()
       .toBuffer({ resolveWithObject: true });
-    workingBuf = rotated.data;
-    workingW = rotated.info.width;
-    workingH = rotated.info.height;
+    raw = {
+      data: rotated.data,
+      width: rotated.info.width,
+      height: rotated.info.height,
+      channels: rotated.info.channels === 4 ? 4 : 3,
+    };
     wasRotatedUpright = true;
   }
 
-  // 2. Safe card boundary detection & background trimming
-  const trimmed = await detectAndTrimCardBoundary(workingBuf, workingW, workingH);
-
-  // 3. Preserve high-resolution detail (up to 2048px, 4:4:4 chroma subsampling for tiny colored icons)
-  const normalized = await sharp(trimmed.buffer, { failOn: "none" })
+  // 2. Full uncropped recognition image. One lossy encode, high quality, 4:4:4
+  // chroma so tiny colored rarity symbols and set marks survive.
+  const recognition = await sharp(raw.data, rawOptions(raw))
     .resize({
-      height: MAX_NORMALIZED_HEIGHT,
-      width: MAX_NORMALIZED_HEIGHT,
+      height: MAX_NORMALIZED_DIMENSION,
+      width: MAX_NORMALIZED_DIMENSION,
       fit: "inside",
       withoutEnlargement: true,
     })
@@ -259,43 +292,65 @@ export async function preprocessCardImageForRecognition(
     .jpeg({ quality: NORMALIZED_JPEG_QUALITY, chromaSubsampling: "4:4:4" })
     .toBuffer({ resolveWithObject: true });
 
-  const normW = normalized.info.width;
-  const normH = normalized.info.height;
+  const normW = recognition.info.width;
+  const normH = recognition.info.height;
 
-  // 4. Quality metrics on the normalized card image
+  // 3. Conservative analysis copy. Trimming is used only for local visual
+  // comparison, never for what Gemini sees.
+  const trimBox = await detectAnalysisTrimBox(raw);
+  let analysisBuffer: Buffer;
+  let wasTrimmedForAnalysis = false;
+  if (trimBox) {
+    analysisBuffer = await sharp(raw.data, rawOptions(raw))
+      .extract(trimBox)
+      .resize({
+        height: MAX_NORMALIZED_DIMENSION,
+        width: MAX_NORMALIZED_DIMENSION,
+        fit: "inside",
+        withoutEnlargement: true,
+      })
+      .jpeg({ quality: NORMALIZED_JPEG_QUALITY, chromaSubsampling: "4:4:4" })
+      .toBuffer();
+    wasTrimmedForAnalysis = true;
+  } else {
+    analysisBuffer = recognition.data;
+  }
+
+  // 4. Quality metrics on the exact image Gemini will receive
   const quality = await measureImageQuality(
-    normalized.data,
+    recognition.data,
     normW,
     normH,
-    trimmed.wasTrimmed,
+    wasTrimmedForAnalysis,
     wasRotatedUpright
   );
 
-  // 5. Targeted enlarged identifier crops (run in parallel)
-  const footerTop = Math.max(0, Math.floor(normH * 0.76));
+  // 5. Targeted enlarged identifier crops from the full uncropped frame.
+  // Wider strips keep identifiers visible even when the card has desk margins.
+  const footerTop = Math.max(0, Math.floor(normH * 0.70));
   const footerHeight = Math.max(1, normH - footerTop);
 
-  const headerHeight = Math.max(1, Math.floor(normH * 0.2));
+  const headerHeight = Math.max(1, Math.floor(normH * 0.26));
 
-  const midRightLeft = Math.max(0, Math.floor(normW * 0.52));
-  const midRightTop = Math.max(0, Math.floor(normH * 0.44));
+  const midRightLeft = Math.max(0, Math.floor(normW * 0.48));
+  const midRightTop = Math.max(0, Math.floor(normH * 0.38));
   const midRightWidth = Math.max(1, normW - midRightLeft);
-  const midRightHeight = Math.max(1, Math.min(normH - midRightTop, Math.floor(normH * 0.34)));
+  const midRightHeight = Math.max(1, Math.min(normH - midRightTop, Math.floor(normH * 0.42)));
 
   const [footerCropBase64, headerCropBase64, midRightSymbolCropBase64] =
     await Promise.all([
       extractEnhancedCrop(
-        normalized.data,
+        recognition.data,
         { left: 0, top: footerTop, width: normW, height: footerHeight },
         960
       ),
       extractEnhancedCrop(
-        normalized.data,
+        recognition.data,
         { left: 0, top: 0, width: normW, height: headerHeight },
         960
       ),
       extractEnhancedCrop(
-        normalized.data,
+        recognition.data,
         {
           left: midRightLeft,
           top: midRightTop,
@@ -307,9 +362,12 @@ export async function preprocessCardImageForRecognition(
     ]);
 
   return {
-    normalizedBuffer: normalized.data,
-    normalizedBase64: normalized.data.toString("base64"),
+    normalizedBuffer: analysisBuffer,
+    normalizedBase64: analysisBuffer.toString("base64"),
     normalizedMimeType: "image/jpeg",
+    recognitionBuffer: recognition.data,
+    recognitionBase64: recognition.data.toString("base64"),
+    recognitionMimeType: "image/jpeg",
     footerCropBase64,
     headerCropBase64,
     midRightSymbolCropBase64,
@@ -317,10 +375,13 @@ export async function preprocessCardImageForRecognition(
       originalWidth,
       originalHeight,
       originalBytes,
+      originalSha256,
       processedWidth: normW,
       processedHeight: normH,
-      processedBytes: normalized.data.length,
+      processedBytes: recognition.data.length,
+      processedSha256: sha256Hex(recognition.data),
       jpegQuality: NORMALIZED_JPEG_QUALITY,
+      wasTrimmedForAnalysis,
     },
     quality,
   };

@@ -37,8 +37,8 @@ export async function GET(request: Request) {
     .select(
       `
       *,
-      connection:marketplace_connections(id, provider, region, status, account_identifier, shop_domain),
-      inventory_item:inventory_items(id, card_name, game_slug, set_name, card_number, condition, quantity, reserved_quantity, image_url, card_catalog:card_catalog(image_url))
+      connection:marketplace_connections(id, provider, region, status, account_identifier, shop_domain, settings, policies),
+      inventory_item:inventory_items(id, card_name, game_slug, set_name, card_number, condition, quantity, reserved_quantity, acquisition_cost, image_url, card_catalog:card_catalog(image_url))
     `
     )
     .eq("business_id", tenant.activeBusiness.id)

@@ -42,6 +42,7 @@ const manualOverridesSchema = z
     cardNumber: z.string().trim().max(64).nullable().optional(),
     rarity: z.string().trim().max(80).nullable().optional(),
     quantity: z.number().int().min(1).max(9999).nullable().optional(),
+    acquisitionCost: z.number().min(0).max(999999).nullable().optional(),
   })
   .nullable();
 

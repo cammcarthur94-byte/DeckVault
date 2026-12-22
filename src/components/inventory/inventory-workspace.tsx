@@ -757,6 +757,16 @@ export function InventoryWorkspace({
                 <Download className="mr-1.5 h-3.5 w-3.5" />
                 Export CSV
               </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-9"
+                nativeButton={false}
+                render={<Link href="/listings/studio" />}
+              >
+                <Layers className="mr-1.5 h-3.5 w-3.5" />
+                Listing Studio
+              </Button>
               <Button size="sm" className="h-9" onClick={() => setAddOpen(true)}>
                 <Plus className="mr-1.5 h-3.5 w-3.5" />
                 Add Card

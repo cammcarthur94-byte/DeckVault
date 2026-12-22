@@ -315,40 +315,63 @@ async function DashboardContent() {
             <div>
               <CardTitle className="text-sm font-semibold">Recent Scanning Activity</CardTitle>
               <CardDescription className="text-xs">
-                Latest captures and recognition results.
+                Scan sessions with pending actions and unimported cards.
               </CardDescription>
             </div>
             <SectionLink href="/scanning" label="Open scanner" />
           </CardHeader>
           <CardContent className="pt-0">
-            {activity && activity.recentScans.length > 0 ? (
+            {activity && activity.recentScanSessions.length > 0 ? (
               <div className="divide-y">
-                {activity.recentScans.slice(0, 5).map((scan) => (
-                  <div key={scan.id} className="flex items-center justify-between gap-2 py-2 first:pt-0 last:pb-0">
-                    <div className="min-w-0">
-                      <p className="truncate text-xs font-medium">
-                        {scan.cardName || "Unidentified card"}
-                      </p>
-                      <p className="truncate text-[11px] text-muted-foreground">
-                        {[scan.setName, scan.gameSlug?.toUpperCase(), scan.sourceType === "mobile_qr" ? "Mobile QR" : scan.sourceType === "desktop_upload" ? "Desktop" : "Mobile"]
-                          .filter(Boolean)
-                          .join(" · ")}
-                      </p>
+                {activity.recentScanSessions.slice(0, 5).map((sess) => (
+                  <Link
+                    key={sess.sessionId}
+                    href={`/scanning?session=${encodeURIComponent(sess.sessionId)}`}
+                    className="flex items-start justify-between gap-2 py-2.5 first:pt-0 last:pb-0 rounded-md transition-colors hover:bg-accent/40 -mx-1.5 px-1.5"
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex items-center gap-1.5">
+                        <p className="truncate text-xs font-semibold">
+                          {sess.name}
+                        </p>
+                        <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                          #{sess.shortId}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                        <span className="text-muted-foreground tabular-nums">
+                          {sess.totalCards} card{sess.totalCards === 1 ? "" : "s"}
+                        </span>
+                        {sess.needsActionCount > 0 && (
+                          <span className="rounded-full bg-amber-500/12 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300 tabular-nums">
+                            {sess.needsActionCount} need action
+                          </span>
+                        )}
+                        {sess.notInInventoryCount > 0 ? (
+                          <span className="rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-medium text-primary tabular-nums">
+                            {sess.notInInventoryCount} not in inventory
+                          </span>
+                        ) : sess.totalCards > 0 ? (
+                          <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
+                            All in inventory
+                          </span>
+                        ) : null}
+                      </div>
                     </div>
                     <div className="flex shrink-0 flex-col items-end gap-1">
-                      <StatusBadge status={scan.status} />
+                      <StatusBadge status={sess.status} />
                       <span className="text-[10px] text-muted-foreground">
-                        {formatDateTime(scan.createdAt)}
+                        {formatDateTime(sess.updatedAt)}
                       </span>
                     </div>
-                  </div>
+                  </Link>
                 ))}
               </div>
             ) : (
               <EmptyState
                 compact
                 icon={<ScanLine className="h-4 w-4" />}
-                title="No scans yet"
+                title="No scan sessions yet"
                 description="Start a session, upload images, or pair a phone with the mobile QR code."
                 action={
                   <Button size="xs" nativeButton={false} render={<Link href="/scanning" />}>

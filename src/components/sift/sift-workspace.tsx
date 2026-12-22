@@ -1,6 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import Link from "next/link";
 import {
   AlertTriangle,
   ArrowDown,
@@ -285,17 +286,29 @@ export function SiftWorkspace({
           { label: "Scan & Sift" },
         ]}
         actions={
-          <Button
-            size="sm"
-            className="h-9"
-            onClick={() => {
-              setEditingRule(null);
-              setEditorOpen(true);
-            }}
-          >
-            <Plus className="mr-1.5 h-3.5 w-3.5" />
-            Create Rule
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-9"
+              nativeButton={false}
+              render={<Link href="/listings/studio" />}
+            >
+              <Sparkles className="mr-1.5 h-3.5 w-3.5" />
+              Listing Studio
+            </Button>
+            <Button
+              size="sm"
+              className="h-9"
+              onClick={() => {
+                setEditingRule(null);
+                setEditorOpen(true);
+              }}
+            >
+              <Plus className="mr-1.5 h-3.5 w-3.5" />
+              Create Rule
+            </Button>
+          </div>
         }
       />
 

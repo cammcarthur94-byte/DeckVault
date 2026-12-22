@@ -14,6 +14,7 @@ const manualOverridesSchema = z.object({
   cardNumber: z.string().trim().max(64).nullable().optional(),
   rarity: z.string().trim().max(80).nullable().optional(),
   quantity: z.number().int().min(1).max(9999).nullable().optional(),
+  acquisitionCost: z.number().min(0).max(999999).nullable().optional(),
 });
 
 const bulkEditSchema = z.object({
@@ -37,6 +38,7 @@ const bulkEditSchema = z.object({
 const addToInventorySchema = z.object({
   itemIds: z.array(z.string().uuid()).min(1).max(1000),
   locationId: z.string().uuid().nullable().optional(),
+  locationByGame: z.record(z.string(), z.string().uuid().nullable()).optional(),
 });
 
 export async function PATCH(request: Request) {
@@ -194,18 +196,25 @@ export async function POST(request: Request) {
   }
 
   const requestedLocationId = parsed.data.locationId ?? null;
-  if (requestedLocationId) {
-    const { data: loc } = await supabase
+  const locationByGame = parsed.data.locationByGame ?? null;
+  const locIdsToValidate = Array.from(
+    new Set(
+      [
+        requestedLocationId,
+        ...(locationByGame ? Object.values(locationByGame) : []),
+      ].filter((id): id is string => Boolean(id))
+    )
+  );
+  if (locIdsToValidate.length > 0) {
+    const { data: validLocs } = await supabase
       .from("inventory_locations")
       .select("id")
-      .eq("id", requestedLocationId)
       .eq("business_id", tenant.activeBusiness.id)
       .eq("is_archived", false)
-      .maybeSingle();
-
-    if (!loc) {
+      .in("id", locIdsToValidate);
+    if ((validLocs ?? []).length !== locIdsToValidate.length) {
       return NextResponse.json(
-        { error: "Selected inventory location was not found or is archived." },
+        { error: "One or more selected inventory locations were not found or are archived." },
         { status: 400 }
       );
     }
@@ -301,11 +310,25 @@ export async function POST(request: Request) {
       continue;
     }
 
-    const effectiveCondition =
+    const rawCondition =
       item.condition_override ||
       (item.condition_estimate && item.condition_estimate !== "review_required"
         ? item.condition_estimate
         : "near_mint");
+    const conditionMap: Record<string, string> = {
+      near_mint: "near_mint",
+      lightly_played: "lightly_played",
+      moderately_played: "moderately_played",
+      heavily_played: "heavily_played",
+      damaged: "damaged",
+      nm: "near_mint",
+      lp: "lightly_played",
+      mp: "moderately_played",
+      hp: "heavily_played",
+      dmg: "damaged",
+    };
+    const effectiveCondition =
+      conditionMap[String(rawCondition).toLowerCase().trim()] ?? "near_mint";
 
     const effectiveCardName =
       (typeof manual.cardName === "string" && manual.cardName.trim()) ||
@@ -328,8 +351,18 @@ export async function POST(request: Request) {
       manual.quantity >= 1
         ? manual.quantity
         : 1;
+    const effectiveAcquisitionCost =
+      typeof manual.acquisitionCost === "number" &&
+      Number.isFinite(manual.acquisitionCost) &&
+      manual.acquisitionCost >= 0
+        ? manual.acquisitionCost
+        : null;
+    const gameSpecificLocation =
+      locationByGame && effectiveGameSlug
+        ? locationByGame[effectiveGameSlug] ?? null
+        : null;
     const effectiveLocationId =
-      requestedLocationId ?? item.target_location_id ?? null;
+      gameSpecificLocation ?? requestedLocationId ?? item.target_location_id ?? null;
 
     const skuToken = randomBytes(3).toString("hex").toUpperCase();
     const gameCode = String(effectiveGameSlug || "TCG")
@@ -364,15 +397,13 @@ export async function POST(request: Request) {
         condition: effectiveCondition,
         quantity: effectiveQuantity,
         reserved_quantity: 0,
+        acquisition_cost: effectiveAcquisitionCost,
         estimated_market_value: finishUnconfirmed
           ? null
           : item.market_price_snapshot,
         currency: item.currency || tenant.activeBusiness.base_currency || "USD",
         location_id: effectiveLocationId,
         listing_status: "unlisted",
-        notes: finishUnconfirmed
-          ? "Finish needs confirmation — exact variant pricing and automatic repricing paused."
-          : null,
       })
       .select("id")
       .single();
@@ -394,7 +425,9 @@ export async function POST(request: Request) {
       movement_type: "scan_in",
       reference_type: "scan_item",
       reference_id: item.id,
-      notes: `Added from scan session ${item.session_id}`,
+      notes: finishUnconfirmed
+        ? `Added from scan session ${item.session_id} (Finish needs confirmation — exact variant pricing paused)`
+        : `Added from scan session ${item.session_id}`,
       performed_by: tenant.user.id,
     });
 

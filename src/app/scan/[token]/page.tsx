@@ -1,4 +1,5 @@
 import { Suspense } from "react";
+import { headers } from "next/headers";
 import { MobileScanner } from "@/components/scanning/mobile-scanner";
 
 export const metadata = {
@@ -11,7 +12,13 @@ async function MobileScannerLoader({
   params: Promise<{ token: string }>;
 }) {
   const { token } = await params;
-  return <MobileScanner token={token} />;
+  const userAgent = (await headers()).get("user-agent") ?? "";
+  return (
+    <MobileScanner
+      token={token}
+      initialIsAndroid={/Android/i.test(userAgent)}
+    />
+  );
 }
 
 export default function MobileScanPage({

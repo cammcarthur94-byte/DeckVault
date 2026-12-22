@@ -175,8 +175,21 @@ export interface DashboardGameBreakdown {
   value: number;
 }
 
+export interface DashboardScanSessionActivity {
+  sessionId: string;
+  shortId: string;
+  name: string;
+  status: string;
+  totalCards: number;
+  needsActionCount: number;
+  notInInventoryCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface DashboardActivity {
   recentScans: DashboardScanActivityItem[];
+  recentScanSessions: DashboardScanSessionActivity[];
   recentOrders: DashboardOrderActivityItem[];
   inventoryByGame: DashboardGameBreakdown[];
   salesByMarketplace: Array<{ marketplace: string; orders: number; revenue: number }>;
@@ -185,6 +198,7 @@ export interface DashboardActivity {
 
 const EMPTY_ACTIVITY: DashboardActivity = {
   recentScans: [],
+  recentScanSessions: [],
   recentOrders: [],
   inventoryByGame: [],
   salesByMarketplace: [],
@@ -201,33 +215,90 @@ export async function getDashboardActivity(
   }
 
   try {
-    const [scansRes, ordersRes, inventoryRes, connectionsRes] = await Promise.all([
-      supabase
+    const [scansRes, sessionsRes, ordersRes, inventoryRes, connectionsRes] =
+      await Promise.all([
+        supabase
+          .from("scan_items")
+          .select(
+            "id, status, source_type, confidence_score, created_at, matched_card:card_catalog(card_name, game_slug, set_name)"
+          )
+          .eq("business_id", businessId)
+          .order("created_at", { ascending: false })
+          .limit(6),
+        supabase
+          .from("scan_sessions")
+          .select("id, name, status, total_items, needs_review_items, created_at, updated_at")
+          .eq("business_id", businessId)
+          .order("updated_at", { ascending: false })
+          .limit(6),
+        supabase
+          .from("orders")
+          .select(
+            "id, marketplace, external_order_id, order_status, total_value, currency, order_date, customer_reference"
+          )
+          .eq("business_id", businessId)
+          .order("order_date", { ascending: false }),
+        supabase
+          .from("inventory_items")
+          .select("game_slug, quantity, estimated_market_value")
+          .eq("business_id", businessId),
+        supabase
+          .from("marketplace_connections")
+          .select("id, provider, status, last_synced_at")
+          .eq("business_id", businessId)
+          .order("created_at", { ascending: false })
+          .limit(8),
+      ]);
+
+    const sessionRows = sessionsRes.data ?? [];
+    const sessionIds = sessionRows.map((s) => String(s.id));
+    const sessionItemsMap = new Map<
+      string,
+      { total: number; needsAction: number; notInInventory: number }
+    >();
+
+    if (sessionIds.length > 0) {
+      const { data: sessionItems } = await supabase
         .from("scan_items")
-        .select(
-          "id, status, source_type, confidence_score, created_at, matched_card:card_catalog(card_name, game_slug, set_name)"
-        )
+        .select("session_id, status, inventory_item_id")
         .eq("business_id", businessId)
-        .order("created_at", { ascending: false })
-        .limit(6),
-      supabase
-        .from("orders")
-        .select(
-          "id, marketplace, external_order_id, order_status, total_value, currency, order_date, customer_reference"
-        )
-        .eq("business_id", businessId)
-        .order("order_date", { ascending: false }),
-      supabase
-        .from("inventory_items")
-        .select("game_slug, quantity, estimated_market_value")
-        .eq("business_id", businessId),
-      supabase
-        .from("marketplace_connections")
-        .select("id, provider, status, last_synced_at")
-        .eq("business_id", businessId)
-        .order("created_at", { ascending: false })
-        .limit(8),
-    ]);
+        .in("session_id", sessionIds);
+
+      for (const row of sessionItems ?? []) {
+        const sid = String(row.session_id);
+        const cur = sessionItemsMap.get(sid) ?? {
+          total: 0,
+          needsAction: 0,
+          notInInventory: 0,
+        };
+        cur.total += 1;
+        if (row.status === "needs_review" || row.status === "failed") {
+          cur.needsAction += 1;
+        }
+        if (!row.inventory_item_id) {
+          cur.notInInventory += 1;
+        }
+        sessionItemsMap.set(sid, cur);
+      }
+    }
+
+    const recentScanSessions: DashboardScanSessionActivity[] = sessionRows.map(
+      (s) => {
+        const sid = String(s.id);
+        const stats = sessionItemsMap.get(sid);
+        return {
+          sessionId: sid,
+          shortId: sid.slice(0, 8).toUpperCase(),
+          name: String(s.name || "Scan Session"),
+          status: String(s.status || "active"),
+          totalCards: stats?.total ?? Number(s.total_items ?? 0),
+          needsActionCount: stats?.needsAction ?? Number(s.needs_review_items ?? 0),
+          notInInventoryCount: stats?.notInInventory ?? 0,
+          createdAt: String(s.created_at),
+          updatedAt: String(s.updated_at || s.created_at),
+        };
+      }
+    );
 
     const recentScans: DashboardScanActivityItem[] = (scansRes.data ?? []).map((row) => {
       const card = Array.isArray(row.matched_card) ? row.matched_card[0] : row.matched_card;
@@ -292,6 +363,7 @@ export async function getDashboardActivity(
     return {
       activity: {
         recentScans,
+        recentScanSessions,
         recentOrders: allOrders.slice(0, 5),
         inventoryByGame,
         salesByMarketplace,

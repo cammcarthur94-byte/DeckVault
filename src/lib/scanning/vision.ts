@@ -377,6 +377,11 @@ function parseVisionJson(
   };
 }
 
+// Short circuit-breaker cooldown for Gemini models that hit 429 quota exceeded
+// so batch scans don't burn 1-2s per card retrying an exhausted model bucket.
+const geminiModelCooldownUntil = new Map<string, number>();
+const QUOTA_COOLDOWN_MS = 5 * 60 * 1000;
+
 export function getConfiguredVisionProvider(): "gemini" | "openai" | "none" {
   if (process.env.GEMINI_API_KEY?.trim()) return "gemini";
   if (process.env.OPENAI_API_KEY?.trim()) return "openai";
@@ -522,13 +527,19 @@ export async function extractCardWithVision(input: {
       const apiKey = process.env.GEMINI_API_KEY!.trim();
       const primaryModel =
         process.env.GEMINI_VISION_MODEL?.trim() || "gemini-3-flash-preview";
-      const fallbackModels = Array.from(
+      const allModels = Array.from(
         new Set([
           primaryModel,
+          "gemini-2.5-flash",
           "gemini-3.5-flash-lite",
           "gemini-3.1-flash-lite",
         ])
       );
+      const nowMs = Date.now();
+      const nonCooled = allModels.filter(
+        (m) => (geminiModelCooldownUntil.get(m) ?? 0) <= nowMs
+      );
+      const fallbackModels = nonCooled.length > 0 ? nonCooled : allModels;
       const prompt = buildVisionExtractionPrompt(input.gameHint, input.languageHint);
 
       const extraCrops: Array<{ label: string; base64: string; mimeType: string }> = [];
@@ -614,6 +625,9 @@ export async function extractCardWithVision(input: {
               error: err instanceof Error ? err.message.slice(0, 160) : String(err),
             })
           );
+          if (status === 429) {
+            geminiModelCooldownUntil.set(model, Date.now() + QUOTA_COOLDOWN_MS);
+          }
           if (
             !status ||
             status === 429 ||

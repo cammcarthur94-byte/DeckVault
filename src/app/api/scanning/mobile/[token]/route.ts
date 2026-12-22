@@ -396,6 +396,7 @@ export async function POST(
       captureDimensions,
       uploadBytes: frontBuffer.length,
       mimeType: frontMime,
+      imageSha256: createHash("sha256").update(frontBuffer).digest("hex"),
       reprocessed: Boolean(existing),
     })
   );

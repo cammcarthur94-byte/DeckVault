@@ -1,9 +1,8 @@
+import { Suspense } from "react";
 import type { Metadata } from "next";
 import { getPublicEnv } from "@/lib/config/env";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { LandingPage } from "@/components/landing/landing-page";
-
-export const instant = false;
 
 export const metadata: Metadata = {
   title: "DeckLedger — The Operating System for Modern TCG Businesses",
@@ -11,7 +10,7 @@ export const metadata: Metadata = {
     "Scan thousands of trading cards with AI, sift automatically by value, track bin-level warehouse locations, reprice with margin guardrails, and sync across 9 marketplaces.",
 };
 
-export default async function HomePage() {
+async function AuthAwareLandingPage() {
   let isAuthenticated = false;
   const env = getPublicEnv();
 
@@ -26,4 +25,12 @@ export default async function HomePage() {
   }
 
   return <LandingPage isAuthenticated={isAuthenticated} />;
+}
+
+export default function HomePage() {
+  return (
+    <Suspense fallback={<LandingPage isAuthenticated={false} />}>
+      <AuthAwareLandingPage />
+    </Suspense>
+  );
 }

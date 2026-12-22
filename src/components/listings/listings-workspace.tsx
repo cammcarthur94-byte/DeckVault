@@ -27,6 +27,15 @@ import {
 import { ListingLimitsFields } from "@/components/marketplaces/listing-limits-fields";
 import { MarketplaceIcon } from "@/components/marketplaces/marketplace-icon";
 import {
+  FeeBreakdownDialog,
+  type FeeBreakdownListingTarget,
+} from "@/components/listings/fee-breakdown-dialog";
+import {
+  calculateMarketplaceEstimatedFees,
+  extractConnectionFeeOverride,
+  formatCurrencyAmount,
+} from "@/lib/marketplaces/fee-schedules";
+import {
   EMPTY_LISTING_LIMITS,
   formatListingLimitsSummary,
   getListingLimitBlockMessage,
@@ -78,6 +87,8 @@ interface ConnectionOption {
   status: string;
   account_identifier?: string | null;
   shop_domain?: string | null;
+  settings?: Record<string, unknown> | null;
+  policies?: Record<string, unknown> | null;
 }
 
 interface CatalogImageRef {
@@ -107,6 +118,7 @@ interface ListingInventoryItem {
   set_name: string | null;
   card_number: string | null;
   condition: string;
+  acquisition_cost?: number | null;
   image_url?: string | null;
   card_catalog?: CatalogImageRef | CatalogImageRef[] | null;
 }
@@ -144,6 +156,7 @@ type SortField =
   | "title"
   | "sku"
   | "price"
+  | "fees"
   | "quantity"
   | "status";
 
@@ -340,6 +353,8 @@ export function ListingsWorkspace({
   const [editListing, setEditListing] = useState<ListingRow | null>(null);
   const [editTitle, setEditTitle] = useState("");
   const [editPrice, setEditPrice] = useState("");
+  const [feeBreakdownTarget, setFeeBreakdownTarget] =
+    useState<FeeBreakdownListingTarget | null>(null);
   const [editQty, setEditQty] = useState("");
 
   async function refreshListings() {
@@ -673,6 +688,31 @@ export function ListingsWorkspace({
     }
   }
 
+  // Memoized per-listing marketplace fee estimates (recalculates automatically on any listing change)
+  const feeEstimateById = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof calculateMarketplaceEstimatedFees>>();
+    for (const l of listings) {
+      const conn = unwrapSingle(l.connection);
+      const inv = unwrapSingle(l.inventory_item);
+      const acqCost =
+        inv?.acquisition_cost !== null && inv?.acquisition_cost !== undefined
+          ? Number(inv.acquisition_cost)
+          : null;
+      map.set(
+        l.id,
+        calculateMarketplaceEstimatedFees({
+          provider: conn?.provider,
+          region: conn?.region || "US",
+          currency: l.currency || "USD",
+          listingPrice: Number(l.listing_price),
+          acquisitionCost: acqCost,
+          connectionOverride: extractConnectionFeeOverride(conn?.settings),
+        })
+      );
+    }
+    return map;
+  }, [listings]);
+
   // Build marketplace filter pills from both active connections and existing listings
   const marketplaceCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -743,6 +783,11 @@ export function ListingsWorkspace({
       if (sortField === "price") {
         return (Number(a.listing_price) - Number(b.listing_price)) * dir;
       }
+      if (sortField === "fees") {
+        const fA = feeEstimateById.get(a.id)?.totalEstimatedFees ?? -1;
+        const fB = feeEstimateById.get(b.id)?.totalEstimatedFees ?? -1;
+        return (fA - fB) * dir;
+      }
       if (sortField === "quantity") {
         return (a.quantity - b.quantity) * dir;
       }
@@ -782,7 +827,10 @@ export function ListingsWorkspace({
     } else {
       setSortField(field);
       setSortDirection(
-        field === "price" || field === "quantity" || field === "newest"
+        field === "price" ||
+          field === "fees" ||
+          field === "quantity" ||
+          field === "newest"
           ? "desc"
           : "asc"
       );
@@ -831,6 +879,8 @@ export function ListingsWorkspace({
     "sku:desc": "SKU (Z–A)",
     "price:desc": "Price: High to Low",
     "price:asc": "Price: Low to High",
+    "fees:desc": "Estimated Fees: High to Low",
+    "fees:asc": "Estimated Fees: Low to High",
     "quantity:desc": "Qty: High to Low",
     "quantity:asc": "Qty: Low to High",
     "status:asc": "Status (A–Z)",
@@ -878,6 +928,15 @@ export function ListingsWorkspace({
         ]}
         actions={
           <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              className="h-9"
+              nativeButton={false}
+              render={<Link href="/listings/studio" />}
+            >
+              <Send className="mr-1.5 h-3.5 w-3.5" />
+              Open Listing Studio
+            </Button>
             <Select
               items={exportProviderItems}
               value={exportProvider}
@@ -1257,8 +1316,27 @@ export function ListingsWorkspace({
                       onClick={() => toggleColumnSort("price")}
                       className="inline-flex items-center hover:text-foreground"
                     >
-                      Price
+                      Listing Price
                       {renderSortIcon("price")}
+                    </button>
+                  </th>
+                  <th
+                    className="px-3 py-2.5 text-right font-medium"
+                    aria-sort={
+                      sortField === "fees"
+                        ? sortDirection === "asc"
+                          ? "ascending"
+                          : "descending"
+                        : "none"
+                    }
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleColumnSort("fees")}
+                      className="inline-flex items-center hover:text-foreground"
+                    >
+                      Estimated Fees
+                      {renderSortIcon("fees")}
                     </button>
                   </th>
                   <th
@@ -1307,7 +1385,7 @@ export function ListingsWorkspace({
               <tbody className="divide-y">
                 {visibleListings.length === 0 ? (
                   <TableEmptyRow
-                    colSpan={8}
+                    colSpan={9}
                     title={
                       listings.length === 0
                         ? "No listings yet"
@@ -1427,6 +1505,72 @@ export function ListingsWorkspace({
                         </td>
                         <td className="px-3 py-2.5 align-middle text-right text-xs font-medium tabular-nums whitespace-nowrap">
                           {l.currency} ${Number(l.listing_price).toFixed(2)}
+                        </td>
+                        <td className="px-3 py-2.5 align-middle text-right text-xs tabular-nums whitespace-nowrap">
+                          {(() => {
+                            const feeEst = feeEstimateById.get(l.id);
+                            const openBreakdown = () =>
+                              setFeeBreakdownTarget({
+                                id: l.id,
+                                title: l.title,
+                                sku: l.sku,
+                                provider: conn?.provider ?? null,
+                                providerLabel: providerName,
+                                region: conn?.region || "US",
+                                currency: l.currency || "USD",
+                                listingPrice: Number(l.listing_price),
+                                acquisitionCost:
+                                  inv?.acquisition_cost !== null &&
+                                  inv?.acquisition_cost !== undefined
+                                    ? Number(inv.acquisition_cost)
+                                    : null,
+                                connectionOverride:
+                                  extractConnectionFeeOverride(conn?.settings),
+                              });
+
+                            if (!feeEst || feeEst.status === "unavailable" || feeEst.totalEstimatedFees === null) {
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={openBreakdown}
+                                  className="text-[11px] text-muted-foreground underline decoration-dotted hover:text-foreground"
+                                  title={
+                                    feeEst?.unavailableReason ??
+                                    "Click for fee estimate details"
+                                  }
+                                >
+                                  Estimate unavailable
+                                </button>
+                              );
+                            }
+
+                            return (
+                              <button
+                                type="button"
+                                onClick={openBreakdown}
+                                className="group inline-flex flex-col items-end text-right focus:outline-none"
+                                title="Click to inspect full fee breakdown & estimated profit"
+                              >
+                                <span className="font-medium text-foreground underline decoration-dotted decoration-muted-foreground/60 underline-offset-2 group-hover:text-primary group-hover:decoration-primary">
+                                  {formatCurrencyAmount(
+                                    feeEst.totalEstimatedFees,
+                                    feeEst.currency
+                                  )}
+                                  {feeEst.status === "partial" ? " *" : ""}
+                                </span>
+                                <span className="text-[10px] text-muted-foreground">
+                                  {feeEst.profit.estimatedProfit !== null
+                                    ? `Est. Profit ${formatCurrencyAmount(
+                                        feeEst.profit.estimatedProfit,
+                                        feeEst.currency
+                                      )}`
+                                    : feeEst.effectiveFeeRatePct !== null
+                                      ? `${feeEst.effectiveFeeRatePct}% est.`
+                                      : ""}
+                                </span>
+                              </button>
+                            );
+                          })()}
                         </td>
                         <td className="px-3 py-2.5 align-middle text-right text-xs tabular-nums">
                           {l.quantity}
@@ -1848,6 +1992,11 @@ export function ListingsWorkspace({
         onPublished={() => {
           void Promise.all([refreshListings(), refreshLimitStatuses()]);
         }}
+      />
+
+      <FeeBreakdownDialog
+        listing={feeBreakdownTarget}
+        onClose={() => setFeeBreakdownTarget(null)}
       />
     </div>
   );

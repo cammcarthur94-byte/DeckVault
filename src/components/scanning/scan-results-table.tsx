@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import {
   ArrowDown,
   ArrowUp,
@@ -75,6 +76,7 @@ export type SortColumn =
   | "finish"
   | "condition"
   | "price"
+  | "cost"
   | "status";
 
 type ToggleableColumnKey =
@@ -85,21 +87,23 @@ type ToggleableColumnKey =
   | "rarity"
   | "finish"
   | "condition"
-  | "price";
+  | "price"
+  | "cost";
 
 const DEFAULT_COLUMN_WIDTHS: Record<string, number> = {
-  select: 32,
-  card: 176,
-  game: 80,
-  set: 96,
-  number: 64,
-  language: 84,
-  rarity: 80,
-  finish: 70,
-  condition: 96,
-  price: 100,
-  status: 100,
-  actions: 152,
+  select: 34,
+  card: 210,
+  game: 118,
+  set: 148,
+  number: 102,
+  language: 74,
+  rarity: 126,
+  finish: 126,
+  condition: 122,
+  price: 108,
+  cost: 104,
+  status: 112,
+  actions: 136,
 };
 
 const STATUS_FILTER_LABELS: Record<string, string> = {
@@ -120,15 +124,6 @@ function getGameDisplayName(slug: string): string {
   );
 }
 
-function isFoilFinish(finish: string): boolean {
-  const f = finish.toLowerCase();
-  return (
-    (f.includes("holo") || f.includes("foil") || f.includes("etched")) &&
-    !f.includes("non-foil") &&
-    !f.includes("nonfoil")
-  );
-}
-
 const TOGGLEABLE_COLUMNS: Array<{ key: ToggleableColumnKey; label: string }> = [
   { key: "game", label: "Game" },
   { key: "set", label: "Set" },
@@ -138,6 +133,7 @@ const TOGGLEABLE_COLUMNS: Array<{ key: ToggleableColumnKey; label: string }> = [
   { key: "finish", label: "Finish" },
   { key: "condition", label: "Condition" },
   { key: "price", label: "Market Price" },
+  { key: "cost", label: "Acquisition Cost" },
 ];
 
 interface ScanResultsTableProps {
@@ -184,6 +180,9 @@ export function ScanResultsTable({
   const [rarityFilter, setRarityFilter] = useState<string>("all");
   const [finishFilter, setFinishFilter] = useState<string>("all");
   const [conditionFilter, setConditionFilter] = useState<string>("all");
+  const [priceFilter, setPriceFilter] = useState<string>("all");
+  const [savingCellKey, setSavingCellKey] = useState<string | null>(null);
+  const tableContainerRef = useRef<HTMLDivElement | null>(null);
 
   // Sorting
   const [sortCol, setSortCol] = useState<SortColumn>("created");
@@ -205,6 +204,7 @@ export function ScanResultsTable({
     finish: true,
     condition: true,
     price: true,
+    cost: true,
   });
   const [showColMenu, setShowColMenu] = useState(false);
   const [colWidths, setColWidths] = useState<Record<string, number>>(
@@ -318,6 +318,7 @@ export function ScanResultsTable({
     rarityFilter !== "all",
     finishFilter !== "all",
     conditionFilter !== "all",
+    priceFilter !== "all",
   ].filter(Boolean).length;
 
   function clearAllFilters() {
@@ -329,7 +330,112 @@ export function ScanResultsTable({
     setRarityFilter("all");
     setFinishFilter("all");
     setConditionFilter("all");
+    setPriceFilter("all");
     setPage(1);
+  }
+
+  async function saveInlineCell(
+    itemId: string,
+    cellKey: string,
+    payload: Record<string, unknown>
+  ) {
+    setSavingCellKey(`${itemId}:${cellKey}`);
+    try {
+      const res = await fetch(`/api/scanning/items/${itemId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        const json = await res.json().catch(() => ({}));
+        notify({
+          variant: "error",
+          title: "Could not save edit",
+          description: json.error || "Please try again.",
+        });
+        return;
+      }
+      await onRefresh();
+    } catch {
+      notify({ variant: "error", title: "Network error while saving edit" });
+    } finally {
+      setSavingCellKey((curr) => (curr === `${itemId}:${cellKey}` ? null : curr));
+    }
+  }
+
+  function handleSpreadsheetKeyDown(
+    e: React.KeyboardEvent<HTMLInputElement | HTMLSelectElement>,
+    rowIdx: number,
+    colIdx: number
+  ) {
+    const isSelect = e.currentTarget.tagName === "SELECT";
+    const container = tableContainerRef.current;
+    if (!container) return;
+
+    let nextEl: HTMLElement | null = null;
+
+    if (e.key === "ArrowDown" && !isSelect) {
+      nextEl = container.querySelector<HTMLElement>(
+        `[data-grid-row="${rowIdx + 1}"][data-grid-col="${colIdx}"]`
+      );
+    } else if (e.key === "ArrowUp" && !isSelect) {
+      nextEl = container.querySelector<HTMLElement>(
+        `[data-grid-row="${rowIdx - 1}"][data-grid-col="${colIdx}"]`
+      );
+    } else if (e.key === "ArrowRight") {
+      if (
+        isSelect ||
+        (e.currentTarget instanceof HTMLInputElement &&
+          (e.currentTarget.selectionStart === null ||
+            e.currentTarget.selectionStart === e.currentTarget.value.length))
+      ) {
+        const rowCells = Array.from(
+          container.querySelectorAll<HTMLElement>(
+            `[data-grid-row="${rowIdx}"][data-grid-col]`
+          )
+        );
+        nextEl =
+          rowCells.find((el) => Number(el.dataset.gridCol) > colIdx) ?? null;
+      } else {
+        return;
+      }
+    } else if (e.key === "ArrowLeft") {
+      if (
+        isSelect ||
+        (e.currentTarget instanceof HTMLInputElement &&
+          (e.currentTarget.selectionStart === null ||
+            e.currentTarget.selectionStart === 0))
+      ) {
+        const rowCells = Array.from(
+          container.querySelectorAll<HTMLElement>(
+            `[data-grid-row="${rowIdx}"][data-grid-col]`
+          )
+        );
+        for (let i = rowCells.length - 1; i >= 0; i--) {
+          if (Number(rowCells[i].dataset.gridCol) < colIdx) {
+            nextEl = rowCells[i];
+            break;
+          }
+        }
+      } else {
+        return;
+      }
+    } else if (e.key === "Enter" && !isSelect) {
+      e.currentTarget.blur();
+      nextEl = container.querySelector<HTMLElement>(
+        `[data-grid-row="${rowIdx + 1}"][data-grid-col="${colIdx}"]`
+      );
+    } else {
+      return;
+    }
+
+    if (nextEl) {
+      e.preventDefault();
+      nextEl.focus();
+      if (nextEl instanceof HTMLInputElement) {
+        nextEl.select();
+      }
+    }
   }
 
   // Filter & sort
@@ -346,6 +452,14 @@ export function ScanResultsTable({
       if (finishFilter !== "all" && fields.finish !== finishFilter) return false;
       if (conditionFilter !== "all" && fields.condition !== conditionFilter)
         return false;
+      if (priceFilter !== "all") {
+        const p = item.market_price_snapshot;
+        if (priceFilter === "no_price" && p !== null) return false;
+        if (priceFilter === "under_5" && (p === null || p >= 5)) return false;
+        if (priceFilter === "5_to_25" && (p === null || p < 5 || p >= 25)) return false;
+        if (priceFilter === "25_to_100" && (p === null || p < 25 || p >= 100)) return false;
+        if (priceFilter === "100_plus" && (p === null || p < 100)) return false;
+      }
 
       if (!q) return true;
       const hay = [
@@ -399,6 +513,12 @@ export function ScanResultsTable({
               (b.item.market_price_snapshot ?? -1)) *
             dir
           );
+        case "cost":
+          return (
+            ((a.fields.acquisitionCost ?? -1) -
+              (b.fields.acquisitionCost ?? -1)) *
+            dir
+          );
         case "status":
           return a.status.label.localeCompare(b.status.label) * dir;
         case "created":
@@ -416,6 +536,7 @@ export function ScanResultsTable({
     rarityFilter,
     finishFilter,
     conditionFilter,
+    priceFilter,
     sortCol,
     sortDir,
   ]);
@@ -648,6 +769,25 @@ export function ScanResultsTable({
                 size="sm"
                 variant="outline"
                 className="h-8 text-xs"
+                nativeButton={false}
+                render={
+                  <Link
+                    href={
+                      items[0]?.session_id
+                        ? `/listings/studio?sessionId=${encodeURIComponent(items[0].session_id)}`
+                        : "/listings/studio"
+                    }
+                  />
+                }
+              >
+                List in Studio →
+              </Button>
+
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-8 text-xs"
                 disabled={filteredRows.length === 0}
                 onClick={() =>
                   handleExportCsv(filteredRows.map((r) => r.item))
@@ -872,6 +1012,7 @@ export function ScanResultsTable({
                           finish: true,
                           condition: true,
                           price: true,
+                          cost: true,
                         });
                         setColWidths(DEFAULT_COLUMN_WIDTHS);
                       }}
@@ -917,9 +1058,9 @@ export function ScanResultsTable({
             )}
           </div>
 
-          {/* Expandable Column-Specific Filter Row */}
+          {/* Expandable Column-Specific Filter Row (Game, Set, Language, Rarity, Finish, Condition, Market Price) */}
           {showFilters && (
-            <div className="grid gap-2 grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 rounded-md border bg-muted/30 p-2.5">
+            <div className="grid gap-2 grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 rounded-md border bg-muted/30 p-2.5">
               <Select
                 value={gameFilter}
                 onValueChange={(v) => {
@@ -1073,13 +1214,50 @@ export function ScanResultsTable({
                   ))}
                 </SelectContent>
               </Select>
+
+              <Select
+                value={priceFilter}
+                onValueChange={(v) => {
+                  if (v) {
+                    setPriceFilter(v);
+                    setPage(1);
+                  }
+                }}
+              >
+                <SelectTrigger className="h-7 text-xs">
+                  <SelectValue>
+                    {priceFilter === "all"
+                      ? "All Prices"
+                      : priceFilter === "under5"
+                        ? "Under $5"
+                        : priceFilter === "5to25"
+                          ? "$5 – $25"
+                          : priceFilter === "25to100"
+                            ? "$25 – $100"
+                            : priceFilter === "over100"
+                              ? "$100+"
+                              : "No Price"}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">All Prices</SelectItem>
+                  <SelectItem value="under5">Under $5</SelectItem>
+                  <SelectItem value="5to25">$5 – $25</SelectItem>
+                  <SelectItem value="25to100">$25 – $100</SelectItem>
+                  <SelectItem value="over100">$100+</SelectItem>
+                  <SelectItem value="none">No Price</SelectItem>
+                </SelectContent>
+              </Select>
             </div>
           )}
         </CardHeader>
 
         <CardContent className="p-0">
-          {/* Desktop Resizable Scrollable Table */}
-          <div className="hidden md:block w-full max-w-full overflow-x-auto max-h-[640px] overflow-y-auto">
+          {/* Desktop Resizable Scrollable Spreadsheet Table */}
+          <div
+            ref={tableContainerRef}
+            className="hidden md:block w-full max-w-full overflow-x-auto max-h-[640px] overflow-y-auto"
+          >
             <table
               style={{ minWidth: totalTableWidth }}
               className="w-full table-fixed border-collapse text-xs"
@@ -1095,6 +1273,7 @@ export function ScanResultsTable({
                 {visibleCols.finish && <col style={{ width: colWidths.finish }} />}
                 {visibleCols.condition && <col style={{ width: colWidths.condition }} />}
                 {visibleCols.price && <col style={{ width: colWidths.price }} />}
+                {visibleCols.cost && <col style={{ width: colWidths.cost }} />}
                 <col style={{ width: colWidths.status }} />
                 <col style={{ width: colWidths.actions }} />
               </colgroup>
@@ -1291,6 +1470,26 @@ export function ScanResultsTable({
                     </th>
                   )}
 
+                  {/* 10B. Acquisition Cost */}
+                  {visibleCols.cost && (
+                    <th
+                      style={{ width: colWidths.cost }}
+                      className="relative px-2 py-2.5 text-right font-medium select-none"
+                    >
+                      <button
+                        type="button"
+                        className="ml-auto inline-flex items-center gap-1 whitespace-nowrap hover:text-foreground"
+                        onClick={() => toggleSort("cost")}
+                      >
+                        Acq. Cost {renderSortIcon("cost")}
+                      </button>
+                      <div
+                        onMouseDown={(e) => startResize("cost", e)}
+                        className="absolute right-0 top-0 h-full w-1.5 cursor-col-resize hover:bg-primary/40"
+                      />
+                    </th>
+                  )}
+
                   {/* 11. Status */}
                   <th
                     style={{ width: colWidths.status }}
@@ -1336,33 +1535,52 @@ export function ScanResultsTable({
                     }
                   />
                 ) : (
-                  pagedRows.map(({ item, fields, status }) => {
+                  pagedRows.map(({ item, fields, status }, rowIdx) => {
                     const card = item.matched_card ?? fields.topCandidate?.card ?? null;
                     const subtitleParts = [
                       fields.quantity > 1 ? `Qty ${fields.quantity}` : null,
                       fields.hasAnyOverride ? "Edited" : null,
                       fields.isSuggestedOnly
-                        ? "Suggested match · confirm"
+                        ? "Suggested match"
                         : item.matched_card
                           ? item.source_type.replace("_", " ")
                           : item.vision_raw?.cardName
-                            ? "Partial match · review"
+                            ? "Partial match"
                             : item.error_message || item.review_reason || null,
                       item.confidence_score !== null
-                        ? `${Math.round(item.confidence_score * 100)}%${item.vision_raw?.userConfirmed ? " (AI, user confirmed)" : ""}`
+                        ? `${Math.round(item.confidence_score * 100)}%`
                         : item.vision_raw?.userConfirmed
-                          ? "User confirmed"
+                          ? "Confirmed"
                           : null,
                     ].filter(Boolean);
 
                     const isSelected = activeSelectedIds.has(item.id);
-                    const formattedRarity = formatRarityLabel(fields.rarity);
-                    const formattedFinish = formatFinishLabel(fields.finish);
-                    const foilHighlight =
-                      Boolean(fields.finish) && isFoilFinish(fields.finish);
                     const shortPriceSource = formatPriceSourceShort(
                       item.price_source
                     );
+                    const cellInputClass =
+                      "h-7 w-full rounded border border-transparent bg-transparent px-1.5 text-xs text-foreground transition-colors hover:border-border/80 focus:border-primary focus:bg-background focus:outline-none focus:ring-1 focus:ring-primary/30";
+                    const cellSelectClass =
+                      "h-7 w-full rounded border border-transparent bg-transparent px-1 text-xs text-foreground transition-colors hover:border-border/80 focus:border-primary focus:bg-background focus:outline-none focus:ring-1 focus:ring-primary/30 cursor-pointer";
+
+                    const finishOptions = Array.from(
+                      new Set([
+                        ...(fields.finish ? [fields.finish] : []),
+                        ...((item.vision_raw?.foilDetection?.available_finishes
+                          ?.length ?? 0) > 0
+                          ? item.vision_raw!.foilDetection!.available_finishes
+                          : [
+                              "normal",
+                              "holofoil",
+                              "reverseHolofoil",
+                              "etched",
+                              "foil",
+                            ]),
+                      ])
+                    );
+
+                    const thumbSrc =
+                      item.front_signed_url || card?.image_url || null;
 
                     return (
                       <tr
@@ -1372,7 +1590,7 @@ export function ScanResultsTable({
                         }`}
                       >
                         {/* 1. Checkbox */}
-                        <td className="px-2 py-2.5 align-middle">
+                        <td className="px-2 py-2 align-middle">
                           <input
                             type="checkbox"
                             checked={isSelected}
@@ -1381,204 +1599,329 @@ export function ScanResultsTable({
                           />
                         </td>
 
-                        {/* 2. Card (Image + Name) */}
-                        <td className="overflow-hidden border-r border-border/60 px-2 py-2.5 align-middle">
-                          <CardPreview
-                            imageUrl={item.front_signed_url}
-                            backImageUrl={item.back_signed_url}
-                            secondaryImageUrl={card?.image_url}
-                            title={fields.cardName}
-                            subtitle={subtitleParts.join(" · ")}
-                            wrapTitle
-                            wrapSubtitle
-                            onTitleClick={() => onReviewItem(item)}
-                            titleClickHint="Click to review & compare card"
-                            className="max-w-full"
-                          />
-                        </td>
-
-                        {/* 3. Game */}
-                        {visibleCols.game && (
-                          <td className="px-2 py-2.5 align-middle">
-                            <span
-                              className="block break-words font-medium text-[11px]"
-                              title={getGameDisplayName(fields.gameSlug)}
+                        {/* 2. Card (Thumbnail + Inline Editable Name) */}
+                        <td className="overflow-hidden border-r border-border/60 px-2 py-2 align-middle">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <button
+                              type="button"
+                              onClick={() => onReviewItem(item)}
+                              title="Click to inspect & compare card"
+                              className="relative h-10 w-7 shrink-0 overflow-hidden rounded border bg-muted/40 hover:ring-2 hover:ring-primary/40 transition-all"
                             >
-                              {getGameDisplayName(fields.gameSlug)}
-                            </span>
-                            {fields.overriddenFields.gameSlug && (
-                              <span className="block text-[9px] text-amber-500">
-                                Edited
-                              </span>
-                            )}
-                          </td>
-                        )}
-
-                        {/* 4. Set */}
-                        {visibleCols.set && (
-                          <td className="px-2 py-2.5 align-middle">
-                            <span
-                              className="block break-words font-medium text-foreground/90"
-                              title={fields.setName || undefined}
-                            >
-                              {fields.setName || "—"}
-                            </span>
-                            {fields.overriddenFields.setName && (
-                              <span className="block text-[9px] text-amber-500">
-                                Edited
-                              </span>
-                            )}
-                          </td>
-                        )}
-
-                        {/* 5. Card # */}
-                        {visibleCols.number && (
-                          <td className="px-2 py-2.5 align-middle">
-                            <span className="break-words font-mono text-[11px] text-muted-foreground">
-                              {fields.cardNumber || "—"}
-                            </span>
-                            {fields.overriddenFields.cardNumber && (
-                              <span className="block text-[9px] text-amber-500">
-                                Edited
-                              </span>
-                            )}
-                          </td>
-                        )}
-
-                        {/* 6. Language */}
-                        {visibleCols.language && (
-                          <td className="px-2 py-2.5 align-middle">
-                            <Badge
-                              variant="outline"
-                              className="text-[10px] font-medium uppercase px-1.5 py-0 h-5"
-                            >
-                              {fields.language || "—"}
-                            </Badge>
-                            {fields.overriddenFields.language && (
-                              <span className="block text-[9px] text-amber-500 mt-0.5">
-                                Edited
-                              </span>
-                            )}
-                          </td>
-                        )}
-
-                        {/* 7. Rarity */}
-                        {visibleCols.rarity && (
-                          <td className="px-2 py-2.5 align-middle">
-                            <span
-                              className="block break-words"
-                              title={formattedRarity}
-                            >
-                              {formattedRarity}
-                            </span>
-                            {fields.overriddenFields.rarity && (
-                              <span className="block text-[9px] text-amber-500">
-                                Edited
-                              </span>
-                            )}
-                          </td>
-                        )}
-
-                        {/* 8. Finish */}
-                        {visibleCols.finish && (
-                          <td className="px-2 py-2.5 align-middle">
-                            {fields.finish ? (
-                              <Badge
-                                variant={foilHighlight ? "secondary" : "outline"}
-                                className="h-auto min-h-5 max-w-full whitespace-normal break-words px-1.5 py-0.5 text-left text-[10px] font-medium leading-tight"
-                                title={formattedFinish}
-                              >
-                                {formattedFinish}
-                              </Badge>
-                            ) : (
-                              <span className="text-muted-foreground">—</span>
-                            )}
-                            {isFinishUnconfirmed(item) && (
-                              <span className="block text-[9px] font-medium text-amber-600 dark:text-amber-400 mt-0.5">
-                                Finish needs confirmation
-                              </span>
-                            )}
-                            {fields.overriddenFields.finish && (
-                              <span className="block text-[9px] text-emerald-600 dark:text-emerald-400 mt-0.5">
-                                Confirmed
-                              </span>
-                            )}
-                            {item.matched_card && (
-                              <select
-                                aria-label="Change Finish"
-                                disabled={updatingFinishId === item.id}
-                                value=""
-                                onChange={(e) => {
-                                  const val = e.target.value;
-                                  if (val === "__unlisted__") {
-                                    const custom = window.prompt(
-                                      "Enter unlisted finish (e.g. Poké Ball Foil, Master Ball Foil, Cosmos Holo):"
-                                    );
-                                    if (custom && custom.trim()) {
-                                      handleQuickFinishChange(item.id, custom.trim());
-                                    }
-                                  } else if (val) {
-                                    handleQuickFinishChange(item.id, val);
+                              {thumbSrc ? (
+                                // eslint-disable-next-line @next/next/no-img-element
+                                <img
+                                  src={thumbSrc}
+                                  alt={fields.cardName}
+                                  className="h-full w-full object-cover"
+                                />
+                              ) : (
+                                <span className="flex h-full w-full items-center justify-center text-[9px] text-muted-foreground">
+                                  Img
+                                </span>
+                              )}
+                            </button>
+                            <div className="min-w-0 flex-1">
+                              <input
+                                key={`${item.id}-name-${fields.cardName}`}
+                                type="text"
+                                defaultValue={fields.cardName}
+                                aria-label="Card name"
+                                data-grid-row={rowIdx}
+                                data-grid-col={0}
+                                onKeyDown={(e) =>
+                                  handleSpreadsheetKeyDown(e, rowIdx, 0)
+                                }
+                                onBlur={(e) => {
+                                  const next = e.currentTarget.value.trim();
+                                  if (next && next !== fields.cardName) {
+                                    void saveInlineCell(item.id, "cardName", {
+                                      action: "update",
+                                      manualOverrides: { cardName: next },
+                                    });
                                   }
                                 }}
-                                className="mt-1 block w-full max-w-[115px] rounded border bg-background px-1 py-0.5 text-[10px] text-muted-foreground hover:text-foreground"
-                              >
-                                <option value="">
-                                  {updatingFinishId === item.id
-                                    ? "Saving..."
-                                    : "Change Finish"}
+                                className={`${cellInputClass} font-medium`}
+                              />
+                              {subtitleParts.length > 0 && (
+                                <p
+                                  className="truncate px-1.5 text-[10px] text-muted-foreground"
+                                  title={subtitleParts.join(" · ")}
+                                >
+                                  {subtitleParts.join(" · ")}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                        </td>
+
+                        {/* 3. Game (Inline Select) */}
+                        {visibleCols.game && (
+                          <td className="px-1.5 py-2 align-middle">
+                            <select
+                              aria-label="Game"
+                              value={fields.gameSlug || ""}
+                              data-grid-row={rowIdx}
+                              data-grid-col={1}
+                              disabled={savingCellKey === `${item.id}:gameSlug`}
+                              onKeyDown={(e) =>
+                                handleSpreadsheetKeyDown(e, rowIdx, 1)
+                              }
+                              onChange={(e) => {
+                                const next = e.target.value;
+                                if (next !== fields.gameSlug) {
+                                  void saveInlineCell(item.id, "gameSlug", {
+                                    action: "update",
+                                    manualOverrides: { gameSlug: next },
+                                  });
+                                }
+                              }}
+                              className={`${cellSelectClass} font-medium`}
+                            >
+                              {!fields.gameSlug && (
+                                <option value="">Select game...</option>
+                              )}
+                              {SUPPORTED_GAMES.map((g) => (
+                                <option key={g.slug} value={g.slug}>
+                                  {g.name}
                                 </option>
-                                {(
-                                  (item.vision_raw?.foilDetection?.available_finishes
-                                    ?.length ?? 0) > 0
-                                    ? item.vision_raw!.foilDetection!.available_finishes
-                                    : ["normal", "holofoil", "reverseHolofoil", "etched"]
-                                ).map((fin) => (
-                                  <option key={fin} value={fin}>
-                                    {formatFinishLabel(fin)}
+                              ))}
+                            </select>
+                          </td>
+                        )}
+
+                        {/* 4. Set (Inline Input) */}
+                        {visibleCols.set && (
+                          <td className="px-1.5 py-2 align-middle">
+                            <input
+                              key={`${item.id}-set-${fields.setName}`}
+                              type="text"
+                              defaultValue={fields.setName || ""}
+                              placeholder="Set name"
+                              aria-label="Set name"
+                              data-grid-row={rowIdx}
+                              data-grid-col={2}
+                              onKeyDown={(e) =>
+                                handleSpreadsheetKeyDown(e, rowIdx, 2)
+                              }
+                              onBlur={(e) => {
+                                const next = e.currentTarget.value.trim();
+                                if (next !== (fields.setName || "")) {
+                                  void saveInlineCell(item.id, "setName", {
+                                    action: "update",
+                                    manualOverrides: { setName: next || null },
+                                  });
+                                }
+                              }}
+                              className={cellInputClass}
+                            />
+                          </td>
+                        )}
+
+                        {/* 5. Card # (Inline Input) */}
+                        {visibleCols.number && (
+                          <td className="px-1.5 py-2 align-middle">
+                            <input
+                              key={`${item.id}-num-${fields.cardNumber}`}
+                              type="text"
+                              defaultValue={fields.cardNumber || ""}
+                              placeholder="#"
+                              aria-label="Card number"
+                              data-grid-row={rowIdx}
+                              data-grid-col={3}
+                              onKeyDown={(e) =>
+                                handleSpreadsheetKeyDown(e, rowIdx, 3)
+                              }
+                              onBlur={(e) => {
+                                const next = e.currentTarget.value.trim();
+                                if (next !== (fields.cardNumber || "")) {
+                                  void saveInlineCell(item.id, "cardNumber", {
+                                    action: "update",
+                                    manualOverrides: {
+                                      cardNumber: next || null,
+                                    },
+                                  });
+                                }
+                              }}
+                              className={`${cellInputClass} font-mono text-[11px]`}
+                            />
+                          </td>
+                        )}
+
+                        {/* 6. Language (Inline Select) */}
+                        {visibleCols.language && (
+                          <td className="px-1.5 py-2 align-middle">
+                            <select
+                              aria-label="Language"
+                              value={(fields.language || "EN").toUpperCase()}
+                              data-grid-row={rowIdx}
+                              data-grid-col={4}
+                              disabled={savingCellKey === `${item.id}:language`}
+                              onKeyDown={(e) =>
+                                handleSpreadsheetKeyDown(e, rowIdx, 4)
+                              }
+                              onChange={(e) => {
+                                const next = e.target.value;
+                                if (
+                                  next !==
+                                  (fields.language || "EN").toUpperCase()
+                                ) {
+                                  void saveInlineCell(item.id, "language", {
+                                    action: "update",
+                                    languageOverride: next,
+                                  });
+                                }
+                              }}
+                              className={`${cellSelectClass} uppercase font-medium`}
+                            >
+                              {["EN", "JA", "FR", "DE", "ES", "IT", "PT", "KO", "ZH"].map(
+                                (lang) => (
+                                  <option key={lang} value={lang}>
+                                    {lang}
                                   </option>
-                                ))}
-                                <option value="__unlisted__">
-                                  Other / Unlisted...
+                                )
+                              )}
+                            </select>
+                          </td>
+                        )}
+
+                        {/* 7. Rarity (Inline Input) */}
+                        {visibleCols.rarity && (
+                          <td className="px-1.5 py-2 align-middle">
+                            <input
+                              key={`${item.id}-rarity-${fields.rarity}`}
+                              type="text"
+                              defaultValue={fields.rarity || ""}
+                              placeholder="Rarity"
+                              aria-label="Rarity"
+                              data-grid-row={rowIdx}
+                              data-grid-col={5}
+                              onKeyDown={(e) =>
+                                handleSpreadsheetKeyDown(e, rowIdx, 5)
+                              }
+                              onBlur={(e) => {
+                                const next = e.currentTarget.value.trim();
+                                if (next !== (fields.rarity || "")) {
+                                  void saveInlineCell(item.id, "rarity", {
+                                    action: "update",
+                                    manualOverrides: { rarity: next || null },
+                                  });
+                                }
+                              }}
+                              className={cellInputClass}
+                            />
+                          </td>
+                        )}
+
+                        {/* 8. Finish (Single Clean Inline Select) */}
+                        {visibleCols.finish && (
+                          <td className="px-1.5 py-2 align-middle">
+                            <select
+                              aria-label="Finish"
+                              value={fields.finish || ""}
+                              data-grid-row={rowIdx}
+                              data-grid-col={6}
+                              disabled={
+                                updatingFinishId === item.id ||
+                                savingCellKey === `${item.id}:finish`
+                              }
+                              onKeyDown={(e) =>
+                                handleSpreadsheetKeyDown(e, rowIdx, 6)
+                              }
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                if (val === "__unlisted__") {
+                                  const custom = window.prompt(
+                                    "Enter custom finish (e.g. Poké Ball Foil, Master Ball Foil, Cosmos Holo):"
+                                  );
+                                  if (custom && custom.trim()) {
+                                    void handleQuickFinishChange(
+                                      item.id,
+                                      custom.trim()
+                                    );
+                                  }
+                                } else if (val && val !== fields.finish) {
+                                  void handleQuickFinishChange(item.id, val);
+                                }
+                              }}
+                              className={`${cellSelectClass} ${
+                                isFinishUnconfirmed(item)
+                                  ? "border-amber-500/40 bg-amber-500/5 text-amber-700 dark:text-amber-300"
+                                  : ""
+                              }`}
+                            >
+                              {!fields.finish && (
+                                <option value="">Select finish...</option>
+                              )}
+                              {finishOptions.map((fin) => (
+                                <option key={fin} value={fin}>
+                                  {formatFinishLabel(fin)}
                                 </option>
-                              </select>
+                              ))}
+                              <option value="__unlisted__">
+                                Other / Custom...
+                              </option>
+                            </select>
+                            {isFinishUnconfirmed(item) && (
+                              <span className="block px-1 text-[9px] font-medium text-amber-600 dark:text-amber-400">
+                                Confirm finish
+                              </span>
                             )}
                           </td>
                         )}
 
-                        {/* 9. Condition */}
+                        {/* 9. Condition (Inline Select) */}
                         {visibleCols.condition && (
-                          <td className="px-2 py-2.5 align-middle">
-                            <span className="block break-words font-medium">
-                              {formatConditionLabel(fields.condition)}
-                            </span>
-                            <span
-                              className={`block text-[10px] ${
-                                fields.overriddenFields.condition
-                                  ? "text-amber-500"
-                                  : "text-muted-foreground"
-                              }`}
+                          <td className="px-1.5 py-2 align-middle">
+                            <select
+                              aria-label="Condition"
+                              value={fields.condition || "near_mint"}
+                              data-grid-row={rowIdx}
+                              data-grid-col={7}
+                              disabled={savingCellKey === `${item.id}:condition`}
+                              onKeyDown={(e) =>
+                                handleSpreadsheetKeyDown(e, rowIdx, 7)
+                              }
+                              onChange={(e) => {
+                                const next = e.target.value;
+                                if (next !== fields.condition) {
+                                  void saveInlineCell(item.id, "condition", {
+                                    action: "update",
+                                    conditionOverride: next,
+                                  });
+                                }
+                              }}
+                              className={`${cellSelectClass} font-medium`}
                             >
-                              {fields.overriddenFields.condition
-                                ? "Manual override"
-                                : "Estimate"}
-                            </span>
+                              {fields.condition === "review_required" && (
+                                <option value="review_required">
+                                  Review Required
+                                </option>
+                              )}
+                              <option value="near_mint">Near Mint</option>
+                              <option value="lightly_played">Lightly Played</option>
+                              <option value="moderately_played">
+                                Moderately Played
+                              </option>
+                              <option value="heavily_played">Heavily Played</option>
+                              <option value="damaged">Damaged</option>
+                            </select>
                           </td>
                         )}
 
                         {/* 10. Market Price */}
                         {visibleCols.price && (
-                          <td className="px-2 py-2.5 align-middle text-right tabular-nums">
+                          <td className="px-2 py-2 align-middle text-right tabular-nums">
                             {item.market_price_snapshot !== null ? (
                               <div title={item.price_source || undefined}>
-                                <p className="font-semibold text-foreground">
+                                <p className="font-semibold text-foreground whitespace-nowrap">
                                   ${Number(item.market_price_snapshot).toFixed(2)}
                                   {item.currency && item.currency !== "USD"
                                     ? ` ${item.currency}`
                                     : ""}
                                 </p>
                                 {shortPriceSource && (
-                                  <p className="break-words text-[10px] text-muted-foreground">
+                                  <p className="truncate text-[10px] text-muted-foreground">
                                     {shortPriceSource}
                                   </p>
                                 )}
@@ -1586,11 +1929,11 @@ export function ScanResultsTable({
                             ) : isFinishUnconfirmed(item) ? (
                               <div title="Confirm the exact physical finish to unlock variant pricing">
                                 <span className="block text-[10px] font-medium text-amber-600 dark:text-amber-400">
-                                  Price needs confirmation
+                                  Confirm finish
                                 </span>
                                 {item.vision_raw?.referencePriceRange && (
-                                  <span className="block text-[10px] text-muted-foreground">
-                                    Ref: $
+                                  <span className="block text-[10px] text-muted-foreground whitespace-nowrap">
+                                    $
                                     {item.vision_raw.referencePriceRange.min.toFixed(2)}
                                     {item.vision_raw.referencePriceRange.max >
                                     item.vision_raw.referencePriceRange.min
@@ -1600,15 +1943,69 @@ export function ScanResultsTable({
                                 )}
                               </div>
                             ) : (
-                              <div title="No market price available yet">
-                                <span className="text-muted-foreground font-medium">
-                                  —
-                                </span>
-                                <span className="block text-[10px] text-muted-foreground/70">
-                                  No price
-                                </span>
-                              </div>
+                              <span className="text-muted-foreground font-medium">
+                                —
+                              </span>
                             )}
+                          </td>
+                        )}
+
+                        {/* 10B. Acquisition Cost (Inline Editable Decimal Input) */}
+                        {visibleCols.cost && (
+                          <td className="px-1.5 py-2 align-middle text-right tabular-nums">
+                            <div className="relative flex items-center">
+                              <span className="pointer-events-none absolute left-1.5 text-[11px] text-muted-foreground">
+                                $
+                              </span>
+                              <input
+                                key={`${item.id}-cost-${fields.acquisitionCost ?? ""}`}
+                                type="text"
+                                inputMode="decimal"
+                                defaultValue={
+                                  fields.acquisitionCost !== null &&
+                                  fields.acquisitionCost !== undefined
+                                    ? Number(fields.acquisitionCost).toFixed(2)
+                                    : ""
+                                }
+                                placeholder="0.00"
+                                aria-label="Acquisition cost"
+                                data-grid-row={rowIdx}
+                                data-grid-col={8}
+                                onKeyDown={(e) =>
+                                  handleSpreadsheetKeyDown(e, rowIdx, 8)
+                                }
+                                onBlur={(e) => {
+                                  const raw = e.currentTarget.value
+                                    .replace(/[$,\s]/g, "")
+                                    .trim();
+                                  if (!raw) {
+                                    if (fields.acquisitionCost !== null) {
+                                      void saveInlineCell(item.id, "cost", {
+                                        action: "update",
+                                        manualOverrides: {
+                                          acquisitionCost: null,
+                                        },
+                                      });
+                                    }
+                                    return;
+                                  }
+                                  const num = Number(raw);
+                                  if (
+                                    Number.isFinite(num) &&
+                                    num >= 0 &&
+                                    num !== fields.acquisitionCost
+                                  ) {
+                                    void saveInlineCell(item.id, "cost", {
+                                      action: "update",
+                                      manualOverrides: {
+                                        acquisitionCost: Number(num.toFixed(2)),
+                                      },
+                                    });
+                                  }
+                                }}
+                                className={`${cellInputClass} pl-4 text-right font-mono`}
+                              />
+                            </div>
                           </td>
                         )}
 
