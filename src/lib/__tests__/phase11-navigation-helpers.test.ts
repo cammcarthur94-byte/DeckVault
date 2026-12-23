@@ -37,8 +37,7 @@ describe("sidebar navigation structure", () => {
     ]);
     expect(getNavItemsBySection("selling").map((i) => i.label)).toEqual([
       "Listings",
-      "Orders",
-      "Pick Lists",
+      "Order Management",
       "Repricing",
       "Marketplaces",
     ]);

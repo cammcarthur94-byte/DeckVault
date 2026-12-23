@@ -299,13 +299,15 @@ export const HELP_TOPICS: readonly HelpTopic[] = [
   },
   {
     id: "orders-pick-lists",
-    title: "Process orders and generate pick lists",
+    title: "Process orders and pick batches",
     category: "Selling",
     summary:
-      "Orders tracks marketplace orders and stock reservations; Pick Lists group the items you need to pull by location.",
+      "Order Management combines marketplace orders, pick batches, and the picking workflow in one workspace.",
     keywords: [
       "orders",
+      "order management",
       "pick list",
+      "pick batch",
       "fulfillment",
       "reserve",
       "pack",
@@ -314,14 +316,14 @@ export const HELP_TOPICS: readonly HelpTopic[] = [
       "pick",
     ],
     steps: [
-      "Open Orders to review new orders, customer references, totals, and fulfillment status.",
-      "Advance orders through their statuses (reserve, pick, pack, fulfill, or cancel/restock) from the order row.",
-      "Open Pick Lists to create picking sheets grouped by inventory location, making it faster to pull cards for open orders.",
-      "After packing, mark the order fulfilled so reserved stock is properly deducted.",
+      "Open Order Management to review marketplace orders, payment status, fulfillment status, and picking status.",
+      "Use the Ready to Pick tab to select eligible orders and create a pick batch. Active batches block duplicate assignments.",
+      "Print the pick list, start picking, enter picked quantities (including partial picks and shortages), then mark picked and packed.",
+      "Picking status is internal and does not change marketplace payment or fulfillment status. Use the compact order actions menu to update marketplace status when needed.",
     ],
     links: [
-      { label: "Open Orders", href: "/orders" },
-      { label: "Open Pick Lists", href: "/pick-lists" },
+      { label: "Open Order Management", href: "/orders" },
+      { label: "Open Ready to Pick", href: "/orders?tab=ready" },
     ],
   },
   {

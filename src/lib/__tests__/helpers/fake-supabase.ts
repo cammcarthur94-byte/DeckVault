@@ -51,10 +51,18 @@ function cloneRow(row: Row): Row {
   return { ...row, payload: row.payload ? { ...(row.payload as Row) } : row.payload };
 }
 
+export interface FakeUniqueConstraint {
+  table: string;
+  columns: string[];
+  where?: (row: Row) => boolean;
+  name?: string;
+}
+
 export function createFakeSupabase(options?: {
   tables?: Record<string, Row[]>;
   storedFiles?: Record<string, { bytes: Uint8Array; contentType?: string }>;
   rpc?: RpcHandler;
+  uniqueConstraints?: FakeUniqueConstraint[];
 }): FakeSupabase {
   const tables: Record<string, Row[]> = {};
   for (const [name, rows] of Object.entries(options?.tables ?? {})) {
@@ -224,13 +232,40 @@ export function createFakeSupabase(options?: {
 
         if (mode === "insert") {
           const incoming = Array.isArray(payload) ? payload : [payload as Row];
-          const inserted = incoming.map((row) => {
-            const next: Row = {
-              id: row.id ?? `${table}-${++idCounter}`,
-              created_at: row.created_at ?? now,
-              updated_at: row.updated_at ?? now,
-              ...row,
-            };
+          const prepared: Row[] = incoming.map((row) => ({
+            id: row.id ?? `${table}-${++idCounter}`,
+            created_at: row.created_at ?? now,
+            updated_at: row.updated_at ?? now,
+            ...row,
+          }));
+          const constraints = (options?.uniqueConstraints ?? []).filter(
+            (constraint) => constraint.table === table
+          );
+          for (const constraint of constraints) {
+            const seen = new Set<string>();
+            for (const row of tableRows) {
+              if (constraint.where && !constraint.where(row)) continue;
+              seen.add(
+                constraint.columns.map((column) => String(row[column] ?? "")).join("|")
+              );
+            }
+            for (const row of prepared) {
+              if (constraint.where && !constraint.where(row)) continue;
+              const key = constraint.columns
+                .map((column) => String(row[column] ?? ""))
+                .join("|");
+              if (seen.has(key)) {
+                return {
+                  data: null,
+                  error: {
+                    message: `duplicate key value violates unique constraint "${constraint.name ?? `${table}_unique`}"`,
+                  },
+                };
+              }
+              seen.add(key);
+            }
+          }
+          const inserted = prepared.map((next) => {
             tableRows.push(next);
             return cloneRow(next);
           });

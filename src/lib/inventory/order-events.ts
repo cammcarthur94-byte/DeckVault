@@ -1,3 +1,5 @@
+import { normalizePaymentStatus, type PaymentStatus } from "@/lib/orders/helpers";
+
 export interface NormalizedOrderLine {
   lineId: string;
   sku: string | null;
@@ -28,6 +30,7 @@ export interface NormalizedMarketplaceOrder {
   fulfillmentStatus: "canceled" | "unfulfilled" | "shipped";
   totalValue: number;
   currency: string;
+  paymentStatus?: PaymentStatus;
   customerReference: string | null;
   isCanceled: boolean;
   isEligibleForStockDeduction: boolean;
@@ -185,6 +188,7 @@ export function normalizeShopifyOrder(rawInput: unknown): NormalizedMarketplaceO
   const isEligibleForStockDeduction =
     !isCanceled &&
     ["PAID", "PARTIALLY_PAID", "PARTIALLY_REFUNDED"].includes(financial);
+  const normalizedPaymentStatus = normalizePaymentStatus(financial);
 
   const totalSource = raw.totalPriceSet ?? raw.total_price ?? raw.total_price_set;
   const totalValue =
@@ -249,6 +253,7 @@ export function normalizeShopifyOrder(rawInput: unknown): NormalizedMarketplaceO
     fulfillmentStatus,
     totalValue,
     currency,
+    paymentStatus: normalizedPaymentStatus,
     customerReference,
     isCanceled,
     isEligibleForStockDeduction,
@@ -297,6 +302,7 @@ export function normalizeEbayOrder(rawInput: unknown): NormalizedMarketplaceOrde
 
   const isEligibleForStockDeduction =
     !isCanceled && !["PENDING", "FAILED"].includes(paymentStatus);
+  const normalizedPaymentStatus = normalizePaymentStatus(paymentStatus);
 
   const lineById = new Map(lines.map((line) => [line.lineId, line] as const));
   const refundLines: NormalizedOrderRefundLine[] = asArray(raw.refundLineItems).map(
@@ -328,6 +334,7 @@ export function normalizeEbayOrder(rawInput: unknown): NormalizedMarketplaceOrde
     fulfillmentStatus,
     totalValue: moneyAmount(totalSource),
     currency: moneyCurrency(totalSource, "USD"),
+    paymentStatus: normalizedPaymentStatus,
     customerReference: str(buyer.username) || null,
     isCanceled,
     isEligibleForStockDeduction,
@@ -507,6 +514,7 @@ export function normalizeWixOrder(rawInput: unknown): NormalizedMarketplaceOrder
     !["NOT_PAID", "PENDING", "FAILED", "DECLINED", "CANCELED", "UNPAID"].includes(
       paymentStatus
     );
+  const normalizedPaymentStatus = normalizePaymentStatus(paymentStatus);
 
   const priceSummary = asRecord(raw.priceSummary ?? raw.price_summary);
   const totalSource = priceSummary.total ?? raw.total ?? priceSummary.totalPrice;
@@ -568,6 +576,7 @@ export function normalizeWixOrder(rawInput: unknown): NormalizedMarketplaceOrder
     fulfillmentStatus,
     totalValue,
     currency,
+    paymentStatus: normalizedPaymentStatus,
     // Do not copy buyer email or contact data into the order record.
     customerReference: null,
     isCanceled,
@@ -726,6 +735,11 @@ export function normalizeSquareOrder(rawInput: unknown): NormalizedMarketplaceOr
     !isCanceled &&
     !["DRAFT", "PROPOSED", "FAILED", "CANCELED"].includes(state) &&
     totalValue >= 0;
+  const normalizedPaymentStatus = isCanceled
+    ? "voided"
+    : tenders.length > 0
+      ? "paid"
+      : normalizePaymentStatus(state);
 
   const safeRaw = {
     id: externalOrderId || null,
@@ -769,6 +783,7 @@ export function normalizeSquareOrder(rawInput: unknown): NormalizedMarketplaceOr
     fulfillmentStatus,
     totalValue,
     currency,
+    paymentStatus: normalizedPaymentStatus,
     // Do not copy customer contact details into the order record.
     customerReference: null,
     isCanceled,

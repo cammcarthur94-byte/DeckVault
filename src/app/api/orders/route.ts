@@ -4,6 +4,13 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import { checkAvailableStockForOrder } from "@/lib/orders/helpers";
+import {
+  DEFAULT_ORDER_SORT,
+  filterAndSortOrders,
+  type OrderFilters,
+  type OrderSortKey,
+  type OrderTab,
+} from "@/lib/orders/workspace";
 import { buildPaginationMeta, parsePagination } from "@/lib/api/pagination";
 
 const createOrderSchema = z.object({
@@ -34,35 +41,65 @@ export async function GET(request: Request) {
   }
 
   const url = new URL(request.url);
-  const status = (url.searchParams.get("status") || "all").trim();
   const pagination = parsePagination(url, {
     defaultPageSize: 150,
     maxPageSize: 500,
   });
+  const status = (url.searchParams.get("status") || "all").trim();
+  const tabParam = (url.searchParams.get("tab") || "all").trim();
+  const tab: OrderTab =
+    tabParam === "ready" || tabParam === "picking" || tabParam === "completed"
+      ? tabParam
+      : "all";
+  const filters: OrderFilters = {
+    search: url.searchParams.get("search") || "",
+    marketplace: (url.searchParams.get("marketplace") || "all").toLowerCase(),
+    paymentStatus: (url.searchParams.get("payment_status") || "all").toLowerCase(),
+    fulfillmentStatus: (url.searchParams.get("fulfillment_status") || "all").toLowerCase(),
+    pickingStatus: (url.searchParams.get("picking_status") || "all").toLowerCase(),
+    dateFrom: url.searchParams.get("date_from") || "",
+    dateTo: url.searchParams.get("date_to") || "",
+    orderStatus: status !== "all" ? status : (url.searchParams.get("order_status") || "all"),
+  };
+  const sortKeyRaw = (url.searchParams.get("sort") || DEFAULT_ORDER_SORT.key) as OrderSortKey;
+  const sortKey: OrderSortKey = [
+    "order_date",
+    "external_order_id",
+    "marketplace",
+    "item_count",
+    "total_value",
+    "payment_status",
+    "fulfillment_status",
+    "picking_status",
+    "customer_reference",
+  ].includes(sortKeyRaw)
+    ? sortKeyRaw
+    : DEFAULT_ORDER_SORT.key;
+  const sort = {
+    key: sortKey,
+    direction: url.searchParams.get("dir") === "asc" ? ("asc" as const) : ("desc" as const),
+  };
 
-  let query = supabase
+  // Load the real database rows and apply filters/sorting against stored values
+  // (including raw marketplace payload fallbacks for payment status).
+  const { data, error } = await supabase
     .from("orders")
-    .select("*, items:order_items(*)", { count: "exact" })
+    .select("*, items:order_items(*)")
     .eq("business_id", tenant.activeBusiness.id)
     .order("order_date", { ascending: false })
-    .range(pagination.from, pagination.to);
-
-  if (status !== "all") {
-    query = query.eq("order_status", status);
-  }
-
-  const { data, error, count } = await query;
+    .limit(500);
   if (error) {
     return NextResponse.json({ error: error.message }, { status: 500 });
   }
 
-  const orders = data ?? [];
+  const filtered = filterAndSortOrders((data ?? []) as never, filters, sort, tab);
+  const orders = filtered.slice(pagination.from, pagination.to + 1);
   return NextResponse.json({
     orders,
     pagination: buildPaginationMeta({
       page: pagination.page,
       pageSize: pagination.pageSize,
-      total: count ?? null,
+      total: filtered.length,
       rowCount: orders.length,
     }),
   });

@@ -137,21 +137,13 @@ export const SIDEBAR_NAVIGATION: readonly NavItem[] = [
   },
   {
     id: "orders",
-    label: "Orders",
+    label: "Order Management",
     href: "/orders",
     icon: "shopping-cart",
     section: "selling",
-    description: "Centralized marketplace orders, stock allocation, and fulfillment.",
+    description: "Unified orders, pick batches, and picking workflow.",
     badgeKey: "orders",
     badgeTitle: "open orders",
-  },
-  {
-    id: "pick-lists",
-    label: "Pick Lists",
-    href: "/pick-lists",
-    icon: "clipboard-list",
-    section: "selling",
-    description: "Location-grouped individual and batch picking sheets.",
   },
   {
     id: "repricing",

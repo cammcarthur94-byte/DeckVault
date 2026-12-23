@@ -218,25 +218,38 @@ export async function processMarketplaceOrder(
   );
 
   if (!existingOrder) {
-    const { data: inserted, error: insertErr } = await supabase
+    const orderInsert: Record<string, unknown> = {
+      business_id: businessId,
+      connection_id: connectionId,
+      marketplace,
+      external_order_id: externalOrderId,
+      order_date: order.orderDate,
+      customer_reference: order.customerReference,
+      total_value: Number(order.totalValue.toFixed(2)),
+      currency: order.currency,
+      payment_status: order.paymentStatus,
+      order_status: order.orderStatus,
+      fulfillment_status: order.fulfillmentStatus,
+      raw_payload: order.raw,
+      stock_deducted: false,
+      stock_restored: false,
+    };
+    let insertResult = await supabase
       .from("orders")
-      .insert({
-        business_id: businessId,
-        connection_id: connectionId,
-        marketplace,
-        external_order_id: externalOrderId,
-        order_date: order.orderDate,
-        customer_reference: order.customerReference,
-        total_value: Number(order.totalValue.toFixed(2)),
-        currency: order.currency,
-        order_status: order.orderStatus,
-        fulfillment_status: order.fulfillmentStatus,
-        raw_payload: order.raw,
-        stock_deducted: false,
-        stock_restored: false,
-      })
+      .insert(orderInsert)
       .select("id")
       .single();
+    if (insertResult.error && isMissingColumnError(insertResult.error)) {
+      const fallbackInsert = { ...orderInsert };
+      delete fallbackInsert.payment_status;
+      insertResult = await supabase
+        .from("orders")
+        .insert(fallbackInsert)
+        .select("id")
+        .single();
+    }
+    const inserted = insertResult.data;
+    const insertErr = insertResult.error;
     if (insertErr || !inserted) {
       return {
         ok: false,
@@ -259,19 +272,30 @@ export async function processMarketplaceOrder(
       order_status: string | null;
       fulfillment_status: string | null;
     };
-    const { error: updateErr } = await supabase
+    const updateValues: Record<string, unknown> = {
+      connection_id: connectionId,
+      order_date: order.orderDate,
+      customer_reference: order.customerReference,
+      total_value: Number(order.totalValue.toFixed(2)),
+      currency: order.currency,
+      payment_status: order.paymentStatus,
+      order_status: order.orderStatus,
+      fulfillment_status: order.fulfillmentStatus,
+      raw_payload: order.raw,
+    };
+    let updateResult = await supabase
       .from("orders")
-      .update({
-        connection_id: connectionId,
-        order_date: order.orderDate,
-        customer_reference: order.customerReference,
-        total_value: Number(order.totalValue.toFixed(2)),
-        currency: order.currency,
-        order_status: order.orderStatus,
-        fulfillment_status: order.fulfillmentStatus,
-        raw_payload: order.raw,
-      })
+      .update(updateValues)
       .eq("id", existing.id);
+    if (updateResult.error && isMissingColumnError(updateResult.error)) {
+      const fallbackUpdate = { ...updateValues };
+      delete fallbackUpdate.payment_status;
+      updateResult = await supabase
+        .from("orders")
+        .update(fallbackUpdate)
+        .eq("id", existing.id);
+    }
+    const updateErr = updateResult.error;
     if (updateErr) {
       return {
         ok: false,

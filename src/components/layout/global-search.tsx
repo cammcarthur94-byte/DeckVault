@@ -59,11 +59,11 @@ const QUICK_ACTIONS: readonly SearchEntry[] = [
   },
   {
     id: "action-pick-list",
-    label: "Pick Lists",
-    href: "/pick-lists",
-    description: "Create and work through picking sheets",
+    label: "Order Management & Pick Lists",
+    href: "/orders?tab=ready",
+    description: "Create and work through pick batches",
     group: "Quick actions",
-    keywords: "pick list order fulfillment",
+    keywords: "pick list pick batch order management fulfillment",
   },
   {
     id: "action-location",

@@ -29,9 +29,9 @@ const ITEMS = [
   },
   {
     label: "New Pick List",
-    href: "/pick-lists",
+    href: "/orders?tab=ready",
     icon: ClipboardList,
-    description: "Open pick lists for orders",
+    description: "Select orders and create a pick batch",
   },
   {
     label: "Import Inventory",
