@@ -18,6 +18,8 @@ const bulkEditSchema = z.object({
     ])
     .optional(),
   acquisitionCost: z.number().min(0).nullable().optional(),
+  listingPrice: z.number().min(0).nullable().optional(),
+  estimatedMarketValue: z.number().min(0).nullable().optional(),
   tags: z.array(z.string().trim().min(1).max(40)).max(20).optional(),
   tagMode: z.enum(["add", "replace"]).optional(),
   needsReview: z.boolean().optional(),
@@ -47,6 +49,8 @@ export async function PATCH(request: Request) {
   const hasLocationChange = data.targetLocationId !== undefined;
   const hasConditionChange = data.condition !== undefined;
   const hasCostChange = data.acquisitionCost !== undefined;
+  const hasListingPriceChange = data.listingPrice !== undefined;
+  const hasMarketValueChange = data.estimatedMarketValue !== undefined;
   const hasTagChange = data.tags !== undefined;
   const hasReviewChange = data.needsReview !== undefined;
 
@@ -54,6 +58,8 @@ export async function PATCH(request: Request) {
     !hasLocationChange &&
     !hasConditionChange &&
     !hasCostChange &&
+    !hasListingPriceChange &&
+    !hasMarketValueChange &&
     !hasTagChange &&
     !hasReviewChange
   ) {
@@ -134,6 +140,10 @@ export async function PATCH(request: Request) {
   if (hasLocationChange) baseUpdate.location_id = data.targetLocationId;
   if (hasConditionChange) baseUpdate.condition = data.condition;
   if (hasCostChange) baseUpdate.acquisition_cost = data.acquisitionCost;
+  if (hasListingPriceChange) baseUpdate.listing_price = data.listingPrice;
+  if (hasMarketValueChange) {
+    baseUpdate.estimated_market_value = data.estimatedMarketValue;
+  }
   if (hasReviewChange) baseUpdate.needs_review = data.needsReview;
 
   if (hasTagChange && data.tagMode === "add") {
@@ -182,11 +192,24 @@ export async function PATCH(request: Request) {
         });
       }
     }
-  } else if (hasConditionChange || hasCostChange || hasTagChange || hasReviewChange) {
+  } else if (
+    hasConditionChange ||
+    hasCostChange ||
+    hasListingPriceChange ||
+    hasMarketValueChange ||
+    hasTagChange ||
+    hasReviewChange
+  ) {
     const changedFields = [
       hasConditionChange ? `condition → ${data.condition}` : null,
       hasCostChange
         ? `cost basis → ${data.acquisitionCost === null ? "cleared" : data.acquisitionCost}`
+        : null,
+      hasListingPriceChange
+        ? `listing price → ${data.listingPrice === null ? "cleared" : data.listingPrice}`
+        : null,
+      hasMarketValueChange
+        ? `market value → ${data.estimatedMarketValue === null ? "cleared" : data.estimatedMarketValue}`
         : null,
       hasTagChange ? `tags updated` : null,
       hasReviewChange

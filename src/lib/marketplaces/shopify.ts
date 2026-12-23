@@ -44,7 +44,29 @@ export const SHOPIFY_REQUIRED_WEBHOOK_TOPICS: readonly ShopifyRequiredWebhookTop
   { restTopic: "orders/cancelled", graphqlTopic: "ORDERS_CANCELLED", label: "Order cancelled" },
   { restTopic: "refunds/create", graphqlTopic: "REFUNDS_CREATE", label: "Refund created" },
   { restTopic: "app/uninstalled", graphqlTopic: "APP_UNINSTALLED", label: "App uninstalled" },
+  // Mandatory Shopify privacy webhooks (Protected Customer Data compliance).
+  {
+    restTopic: "customers/data_request",
+    graphqlTopic: "CUSTOMERS_DATA_REQUEST",
+    label: "Customer data request",
+  },
+  {
+    restTopic: "customers/redact",
+    graphqlTopic: "CUSTOMERS_REDACT",
+    label: "Customer redact",
+  },
+  {
+    restTopic: "shop/redact",
+    graphqlTopic: "SHOP_REDACT",
+    label: "Shop redact",
+  },
 ] as const;
+
+export const SHOPIFY_PRIVACY_WEBHOOK_TOPICS = new Set<string>([
+  "customers/data_request",
+  "customers/redact",
+  "shop/redact",
+]);
 
 export function parseShopifyScopes(raw: string | null | undefined): string[] {
   if (!raw) return [];

@@ -25,7 +25,10 @@ import {
 } from "@/lib/config/navigation";
 import type { TenantContext } from "@/types/database";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
-import { canMutateOperationalData } from "@/lib/tenant/permissions";
+import {
+  canManageBusinessSettings,
+  canMutateOperationalData,
+} from "@/lib/tenant/permissions";
 import { cn } from "@/lib/utils";
 import { NavIcon } from "@/components/layout/nav-icon";
 import { BusinessSwitcher } from "@/components/layout/business-switcher";
@@ -52,6 +55,7 @@ import {
   SheetTrigger,
 } from "@/components/ui/sheet";
 import { Separator } from "@/components/ui/separator";
+import { PrivacyRequestBanner } from "@/components/layout/privacy-request-banner";
 
 interface DashboardShellProps {
   tenant: TenantContext;
@@ -599,6 +603,9 @@ export function DashboardShell({ tenant, children }: DashboardShellProps) {
         </header>
 
         <main className="flex-1 p-4 lg:p-6 max-w-[1600px] w-full mx-auto">
+          <PrivacyRequestBanner
+            enabled={canManageBusinessSettings(tenant.activeRole)}
+          />
           {children}
         </main>
       </div>

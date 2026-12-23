@@ -1,10 +1,17 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import {
+  SHOPIFY_PRIVACY_WEBHOOK_TOPICS,
   getShopifyConfig,
   normalizeShopifyDomain,
   verifyShopifyWebhookHmac,
 } from "@/lib/marketplaces/shopify";
+import {
+  handleShopifyCustomerDataRequest,
+  handleShopifyCustomerRedact,
+  handleShopifyShopRedact,
+  parseShopifyPrivacyPayload,
+} from "@/lib/marketplaces/shopify-privacy";
 import {
   processShopifyOrderPayload,
   recordShopifyWebhookDelivery,
@@ -30,7 +37,9 @@ const ORDER_TOPICS = new Set([
 ]);
 
 /**
- * Official Shopify Webhook receiver (`orders/*`, `refunds/create`, `app/uninstalled`).
+ * Official Shopify Webhook receiver (`orders/*`, `refunds/create`,
+ * `app/uninstalled`, and the mandatory privacy topics `customers/data_request`,
+ * `customers/redact`, `shop/redact`).
  * Verifies X-Shopify-Hmac-Sha256 before processing any payload, processes the
  * order event idempotently through the central inventory engine, then processes
  * the inventory sync queue to update other marketplaces immediately.
@@ -69,6 +78,47 @@ export async function POST(request: Request) {
     payload = rawBody ? JSON.parse(rawBody) : null;
   } catch {
     payload = null;
+  }
+
+  // Mandatory Shopify privacy webhooks. They apply to every shop that once
+  // installed the app, including disconnected shops, so handle them before the
+  // connected-connection filter below.
+  if (SHOPIFY_PRIVACY_WEBHOOK_TOPICS.has(topic)) {
+    const privacyPayload = parseShopifyPrivacyPayload(payload);
+    if (!privacyPayload.shopDomain) {
+      return NextResponse.json(
+        { error: "Missing or invalid shop domain in privacy webhook." },
+        { status: 400 }
+      );
+    }
+    const privacyResult =
+      topic === "customers/data_request"
+        ? await handleShopifyCustomerDataRequest(supabase, privacyPayload)
+        : topic === "customers/redact"
+          ? await handleShopifyCustomerRedact(supabase, privacyPayload)
+          : await handleShopifyShopRedact(supabase, privacyPayload);
+    if (!privacyResult.ok) {
+      await recordOperationalError(
+        {
+          category: "webhook",
+          event: "shopify_privacy_webhook_failed",
+          message: privacyResult.error || "Shopify privacy webhook failed.",
+          provider: "shopify",
+          metadata: { topic, shopDomain },
+        },
+        supabase
+      );
+      return NextResponse.json(
+        { error: privacyResult.error || "Shopify privacy webhook failed." },
+        { status: 500 }
+      );
+    }
+    return NextResponse.json({
+      ...privacyResult,
+      ok: true,
+      topic,
+      shopDomain,
+    });
   }
 
   const { data: connections } = await supabase

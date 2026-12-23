@@ -1,32 +1,20 @@
 "use client";
 
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   AlertTriangle,
-  Bookmark,
   Boxes,
   CheckCircle2,
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
   CircleDollarSign,
-  Copy,
-  GitMerge,
   Download,
   History,
   Layers,
   Loader2,
   MapPin,
-  Pencil,
-  PencilLine,
   Plus,
-  RotateCcw,
-  Save,
   ScanLine,
-  Search,
   Upload,
-  X,
 } from "lucide-react";
 import {
   CURRENCY_OPTIONS,
@@ -35,26 +23,32 @@ import {
   type UserPreferences,
 } from "@/lib/settings/preferences";
 import { exportInventoryToCsv } from "@/lib/inventory/csv";
-import { formatConditionLabel } from "@/components/scanning/types";
 import { CsvImportDialog } from "@/components/inventory/csv-import-dialog";
 import { CombineCardsDialog } from "@/components/inventory/combine-cards-dialog";
 import { DuplicateManagementView } from "@/components/inventory/duplicate-management-view";
 import { BulkEditDialog } from "@/components/inventory/bulk-edit-dialog";
 import { LocationBreakdownDialog } from "@/components/inventory/location-breakdown-dialog";
 import { ActivityHistoryDialog } from "@/components/inventory/activity-history-dialog";
+import { InventoryBrowser } from "@/components/inventory/inventory-browser";
+import {
+  buildInventorySearchParams,
+  DEFAULT_INVENTORY_FILTERS,
+  DEFAULT_INVENTORY_LAYOUT,
+  DEFAULT_INVENTORY_SORT,
+  normalizeInventoryTableLayout,
+  normalizePersistedInventoryState,
+  type InventoryFilterOptions,
+  type InventoryFilterState,
+  type InventorySortState,
+  type InventoryTableLayout,
+  type SavedInventoryView,
+} from "@/lib/inventory/table";
 import { PageHeader } from "@/components/shared/page-header";
 import { MetricCard } from "@/components/shared/metric-card";
-import { TableEmptyRow } from "@/components/shared/table-empty-row";
-import { CardPreview } from "@/components/shared/card-preview";
-import { StatusBadge } from "@/components/shared/status-badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import {
-  Card,
-  CardContent,
-  CardHeader,
-} from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -146,6 +140,7 @@ interface InventoryWorkspaceProps {
   businessName: string;
   baseCurrency: string;
   preferences: UserPreferences;
+  userId?: string;
   initialDuplicatesOpen?: boolean;
   initialSearch?: string;
 }
@@ -163,32 +158,6 @@ interface InventorySummary {
   valueCurrency: string;
 }
 
-interface SavedView {
-  id: string;
-  name: string;
-  q: string;
-  game: string;
-  status: string;
-  locationFilter: string;
-  sort: string;
-}
-
-
-const STATUS_FILTER_ITEMS: Record<string, string> = {
-  all: "All Statuses",
-  unlisted: "Unlisted",
-  draft: "Draft",
-  listed: "Listed",
-  partially_listed: "Partially Listed",
-  sold_out: "Sold Out",
-  excluded: "Excluded",
-};
-const SORT_ITEMS: Record<string, string> = {
-  newest: "Newest",
-  name: "Card Name",
-  qty_desc: "Quantity (High)",
-  price_desc: "Price (High)",
-};
 const CONDITION_ITEMS: Record<string, string> = {
   near_mint: "Near Mint",
   lightly_played: "Lightly Played",
@@ -215,6 +184,7 @@ export function InventoryWorkspace({
   businessName,
   baseCurrency,
   preferences,
+  userId = "anonymous",
   initialDuplicatesOpen = false,
   initialSearch = "",
 }: InventoryWorkspaceProps) {
@@ -245,12 +215,27 @@ export function InventoryWorkspace({
   const pageSize = 25;
   const [loading, setLoading] = useState(true);
 
-  // Filters
-  const [q, setQ] = useState(initialSearch);
-  const [game, setGame] = useState("all");
-  const [status, setStatus] = useState("all");
-  const [locationFilter, setLocationFilter] = useState("all");
-  const [sort, setSort] = useState("newest");
+  // Filters, sorting, and table layout (persisted per user + workspace)
+  const storageKey = `deckledger:inventory-table:v2:${userId}:${businessName}`;
+  const legacyViewsKey = `deckledger:inventory-views:${businessName}`;
+  const [filters, setFilters] = useState<InventoryFilterState>(() => ({
+    ...DEFAULT_INVENTORY_FILTERS,
+    q: initialSearch,
+  }));
+  const [sort, setSort] = useState<InventorySortState>(DEFAULT_INVENTORY_SORT);
+  const [layout, setLayout] = useState<InventoryTableLayout>(
+    DEFAULT_INVENTORY_LAYOUT
+  );
+  const [savedViews, setSavedViews] = useState<SavedInventoryView[]>([]);
+  const [filterOptions, setFilterOptions] = useState<InventoryFilterOptions>({
+    marketplaces: [],
+    conditions: [],
+    sets: [],
+    rarities: [],
+    finishes: [],
+    printings: [],
+  });
+  const [prefsReady, setPrefsReady] = useState(false);
 
   // Selection & alerts
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -261,27 +246,6 @@ export function InventoryWorkspace({
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [bulkBusy, setBulkBusy] = useState(false);
-
-  // Saved views (stored locally per workspace)
-  const storageKey = `deckledger:inventory-views:${businessName}`;
-  const [savedViews, setSavedViews] = useState<SavedView[]>([]);
-  const [saveViewOpen, setSaveViewOpen] = useState(false);
-  const [viewName, setViewName] = useState("");
-
-  // Inline quick edit
-  const [quickEditId, setQuickEditId] = useState<string | null>(null);
-  const [quickForm, setQuickForm] = useState({
-    quantity: "0",
-    acquisition_cost: "",
-    listing_price: "",
-    location_id: "none",
-  });
-  const [quickSaving, setQuickSaving] = useState(false);
-
-  // Direct inline Cost Basis cell edit
-  const [costEditId, setCostEditId] = useState<string | null>(null);
-  const [costDraft, setCostDraft] = useState("");
-  const [costSavingId, setCostSavingId] = useState<string | null>(null);
 
   // Dialogs
   const [importOpen, setImportOpen] = useState(false);
@@ -321,21 +285,17 @@ export function InventoryWorkspace({
     notes: "",
   });
 
+  const queryString = useMemo(
+    () =>
+      buildInventorySearchParams({ filters, sort, page, pageSize }).toString(),
+    [filters, sort, page]
+  );
+
   const fetchInventory = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const qs = new URLSearchParams({
-        page: String(page),
-        pageSize: String(pageSize),
-        game,
-        status,
-        locationId: locationFilter,
-        sort,
-      });
-      if (q.trim()) qs.set("q", q.trim());
-
-      const res = await fetch(`/api/inventory?${qs.toString()}`);
+      const res = await fetch(`/api/inventory?${queryString}`);
       const json = await res.json();
       if (!res.ok) {
         setError(json.error || "Failed to load inventory.");
@@ -344,66 +304,125 @@ export function InventoryWorkspace({
       setItems(json.items ?? []);
       setTotalCount(json.totalCount ?? 0);
       if (json.summary) setSummary(json.summary);
+      if (json.filterOptions) setFilterOptions(json.filterOptions);
     } catch {
       setError("Network error while loading inventory.");
     } finally {
       setLoading(false);
     }
-  }, [page, game, status, locationFilter, sort, q]);
+  }, [queryString]);
 
   useEffect(() => {
     let cancelled = false;
-    const qs = new URLSearchParams({
-      page: String(page),
-      pageSize: String(pageSize),
-      game,
-      status,
-      locationId: locationFilter,
-      sort,
+    const run = async () => {
+      const res = await fetch(`/api/inventory?${queryString}`);
+      const json = await res.json().catch(() => ({}));
+      if (cancelled) return;
+      if (!res.ok) {
+        setError(json.error || "Failed to load inventory.");
+        setLoading(false);
+        return;
+      }
+      setItems(json.items ?? []);
+      setTotalCount(json.totalCount ?? 0);
+      if (json.summary) setSummary(json.summary);
+      if (json.filterOptions) setFilterOptions(json.filterOptions);
+      setLoading(false);
+    };
+    run().catch(() => {
+      if (!cancelled) {
+        setError("Network error while loading inventory.");
+        setLoading(false);
+      }
     });
-    if (q.trim()) qs.set("q", q.trim());
-
-    fetch(`/api/inventory?${qs.toString()}`)
-      .then((res) => res.json().then((json) => ({ ok: res.ok, json })))
-      .then(({ ok, json }) => {
-        if (cancelled) return;
-        if (!ok) {
-          setError(json.error || "Failed to load inventory.");
-          return;
-        }
-        setItems(json.items ?? []);
-        setTotalCount(json.totalCount ?? 0);
-        if (json.summary) setSummary(json.summary);
-      })
-      .catch(() => {
-        if (!cancelled) setError("Network error while loading inventory.");
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-
     return () => {
       cancelled = true;
     };
-  }, [page, game, status, locationFilter, sort, q]);
+  }, [queryString]);
 
+  // Load persisted filters, sort, layout, saved views, and legacy saved views.
   useEffect(() => {
-    let timer: number | undefined;
-    try {
-      const raw = window.localStorage.getItem(storageKey);
-      if (raw) {
-        const parsed = JSON.parse(raw) as SavedView[];
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          timer = window.setTimeout(() => setSavedViews(parsed), 0);
+    const timer = window.setTimeout(() => {
+      let legacyViews: SavedInventoryView[] = [];
+      try {
+        const raw = window.localStorage.getItem(storageKey);
+        if (raw) {
+          const persisted = normalizePersistedInventoryState(JSON.parse(raw));
+          if (!initialSearch) setFilters(persisted.filters);
+          setSort(persisted.sort);
+          setLayout(persisted.layout);
+          if (persisted.savedViews.length > 0) setSavedViews(persisted.savedViews);
         }
+        const legacyRaw = window.localStorage.getItem(legacyViewsKey);
+        if (legacyRaw) {
+          const parsed = JSON.parse(legacyRaw) as Array<{
+            id?: string;
+            name?: string;
+            q?: string;
+            game?: string;
+            status?: string;
+            locationFilter?: string;
+            sort?: string;
+          }>;
+          if (Array.isArray(parsed)) {
+            legacyViews = parsed
+              .filter((v) => v && typeof v.name === "string")
+              .map((v, index) => {
+                const legacySort = String(v.sort ?? "newest");
+                return {
+                  id: v.id || `legacy-${index}`,
+                  name: String(v.name),
+                  filters: {
+                    ...DEFAULT_INVENTORY_FILTERS,
+                    q: String(v.q ?? ""),
+                    game: String(v.game ?? "all"),
+                    status: String(v.status ?? "all"),
+                    locationId: String(v.locationFilter ?? "all"),
+                  },
+                  sort:
+                    legacySort === "newest"
+                      ? { key: "date_added" as const, direction: "desc" as const }
+                      : legacySort === "name"
+                        ? { key: "name" as const, direction: "asc" as const }
+                        : legacySort === "qty_desc"
+                          ? { key: "quantity" as const, direction: "desc" as const }
+                          : legacySort === "price_desc"
+                            ? { key: "market_value" as const, direction: "desc" as const }
+                            : { key: "date_added" as const, direction: "desc" as const },
+                  layout: DEFAULT_INVENTORY_LAYOUT,
+                } satisfies SavedInventoryView;
+              });
+            if (legacyViews.length > 0) {
+              setSavedViews((prev) => {
+                const names = new Set(prev.map((v) => v.name.toLowerCase()));
+                return [...prev, ...legacyViews.filter((v) => !names.has(v.name.toLowerCase()))];
+              });
+            }
+          }
+        }
+      } catch {
+        // Ignore unavailable or malformed local storage.
       }
-    } catch {
-      // Ignore unavailable or malformed local storage.
-    }
-    return () => {
-      if (timer !== undefined) window.clearTimeout(timer);
-    };
-  }, [storageKey]);
+      setPrefsReady(true);
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [storageKey, legacyViewsKey, initialSearch]);
+
+  // Persist preferences and saved views per user + workspace.
+  useEffect(() => {
+    if (!prefsReady) return;
+    const timer = window.setTimeout(() => {
+      try {
+        window.localStorage.setItem(
+          storageKey,
+          JSON.stringify({ filters, sort, layout, savedViews })
+        );
+      } catch {
+        // Ignore local storage failures; preferences remain in memory.
+      }
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [prefsReady, storageKey, filters, sort, layout, savedViews]);
 
   useEffect(() => {
     if (!info) return;
@@ -641,178 +660,43 @@ export function InventoryWorkspace({
     }),
     [locations]
   );
-  const bulkMoveItems = useMemo(
-    () => ({
-      unassigned: "Clear Location (Unassigned)",
-      ...Object.fromEntries(locations.map((loc) => [loc.id, `${loc.code} — ${loc.path}`])),
-    }),
-    [locations]
-  );
-
-  function clearFilters() {
-    setQ("");
-    setGame("all");
-    setStatus("all");
-    setLocationFilter("all");
-    setSort("newest");
+  function handleFiltersChange(next: InventoryFilterState) {
+    setFilters(next);
     setPage(1);
   }
 
-  function applySavedView(view: SavedView) {
-    setQ(view.q);
-    setGame(view.game);
-    setStatus(view.status);
-    setLocationFilter(view.locationFilter);
-    setSort(view.sort);
+  function handleSortChange(next: InventorySortState) {
+    setSort(next);
     setPage(1);
   }
 
-  function persistViews(next: SavedView[]) {
-    setSavedViews(next);
-    try {
-      window.localStorage.setItem(storageKey, JSON.stringify(next));
-    } catch {
-      // Ignore local storage failures; views remain in memory for this session.
-    }
-  }
-
-  function handleSaveView(e: React.FormEvent) {
-    e.preventDefault();
-    const name = viewName.trim();
-    if (!name) return;
-    const view: SavedView = {
+  function handleSaveView(name: string) {
+    const view: SavedInventoryView = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       name,
-      q,
-      game,
-      status,
-      locationFilter,
+      filters,
       sort,
+      layout,
     };
-    const withoutSame = savedViews.filter(
-      (v) => v.name.toLowerCase() !== name.toLowerCase()
-    );
-    persistViews([...withoutSame, view]);
-    setViewName("");
-    setSaveViewOpen(false);
+    setSavedViews((prev) => [
+      ...prev.filter((v) => v.name.toLowerCase() !== name.toLowerCase()),
+      view,
+    ]);
     setInfo(`Saved view "${name}".`);
   }
 
+  function handleApplyView(view: SavedInventoryView) {
+    setFilters({ ...DEFAULT_INVENTORY_FILTERS, ...view.filters });
+    setSort(view.sort);
+    if (view.layout) setLayout(normalizeInventoryTableLayout(view.layout));
+    setPage(1);
+  }
+
   function handleDeleteView(id: string) {
-    persistViews(savedViews.filter((v) => v.id !== id));
+    setSavedViews((prev) => prev.filter((v) => v.id !== id));
   }
 
-  function startQuickEdit(row: InventoryRow) {
-    setCostEditId(null);
-    setQuickEditId(row.id);
-    setQuickForm({
-      quantity: String(row.quantity),
-      acquisition_cost:
-        row.acquisition_cost !== null ? String(row.acquisition_cost) : "",
-      listing_price:
-        row.listing_price !== null ? String(row.listing_price) : "",
-      location_id: row.location_id || "none",
-    });
-  }
-
-  async function saveCostBasisInline(row: InventoryRow) {
-    const trimmed = costDraft.trim();
-    const parsed = trimmed === "" ? null : Number(trimmed);
-    if (parsed !== null && (Number.isNaN(parsed) || parsed < 0)) {
-      setError("Cost basis must be a valid non-negative number.");
-      return;
-    }
-    const existing =
-      row.acquisition_cost !== null ? Number(row.acquisition_cost) : null;
-    if (parsed === existing) {
-      setCostEditId(null);
-      return;
-    }
-    setCostSavingId(row.id);
-    setError(null);
-    try {
-      const res = await fetch(`/api/inventory/${row.id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          acquisition_cost: parsed,
-          notes: "Updated cost basis",
-        }),
-      });
-      const json = await res.json();
-      if (!res.ok) {
-        setError(json.error || "Could not save cost basis.");
-        return;
-      }
-      setCostEditId(null);
-      setInfo(
-        parsed !== null
-          ? `Updated cost basis for ${row.sku} to ${formatSummaryMoney(parsed, row.currency)}.`
-          : `Cleared cost basis for ${row.sku}.`
-      );
-      await fetchInventory();
-    } finally {
-      setCostSavingId(null);
-    }
-  }
-
-  async function saveQuickEdit(row: InventoryRow) {
-    const quantity = Math.max(0, Number(quickForm.quantity) || 0);
-    if (quantity < row.reserved_quantity) {
-      setError(
-        `Quantity cannot be less than reserved stock (${row.reserved_quantity}) for SKU ${row.sku}.`
-      );
-      return;
-    }
-    setQuickSaving(true);
-    setError(null);
-    try {
-      const res = await fetch(`/api/inventory/${row.id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          quantity,
-          acquisition_cost:
-            quickForm.acquisition_cost.trim() === ""
-              ? null
-              : Number(quickForm.acquisition_cost),
-          listing_price:
-            quickForm.listing_price.trim() === ""
-              ? null
-              : Number(quickForm.listing_price),
-          location_id:
-            quickForm.location_id === "none" ? null : quickForm.location_id,
-          notes: "Inline quick edit",
-        }),
-      });
-      const json = await res.json();
-      if (!res.ok) {
-        setError(json.error || "Could not save inline changes.");
-        return;
-      }
-      setQuickEditId(null);
-      setInfo(`Updated SKU ${row.sku} inline.`);
-      await fetchInventory();
-    } finally {
-      setQuickSaving(false);
-    }
-  }
-
-  const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
-  const allSelected =
-    items.length > 0 && items.every((i) => selectedIds.has(i.id));
-  const activeFilters = Boolean(
-    q.trim() || game !== "all" || status !== "all" || locationFilter !== "all"
-  );
   const isEmptyInventory = !loading && summary !== null && summary.totalSkus === 0;
-  const matchingSavedView = savedViews.find(
-    (v) =>
-      v.q === q &&
-      v.game === game &&
-      v.status === status &&
-      v.locationFilter === locationFilter &&
-      v.sort === sort
-  );
 
   return (
     <div className="space-y-4">
@@ -977,838 +861,43 @@ export function InventoryWorkspace({
           </CardContent>
         </Card>
       ) : (
-      <Card className="shadow-xs">
-        <CardHeader className="space-y-3 pb-3">
-          {/* Filters */}
-          <div className="grid gap-2 sm:grid-cols-12">
-            <div className="relative sm:col-span-4">
-              <Search className="absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted-foreground" />
-              <Input
-                className="h-8 pl-8 pr-7 text-xs"
-                placeholder="Search SKU, card name, set, card #..."
-                aria-label="Search inventory"
-                value={q}
-                onChange={(e) => {
-                  setQ(e.target.value);
-                  setPage(1);
-                }}
-              />
-              {q && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setQ("");
-                    setPage(1);
-                  }}
-                  aria-label="Clear search"
-                  className="absolute right-2 top-2 rounded-sm text-muted-foreground hover:text-foreground"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              )}
-            </div>
-            <div className="sm:col-span-2">
-              <Select
-                items={gameItems}
-                value={game}
-                onValueChange={(v) => {
-                  if (v) {
-                    setGame(v);
-                    setPage(1);
-                  }
-                }}
-              >
-                <SelectTrigger className="h-8 w-full text-xs" aria-label="Filter by game">
-                  <SelectValue placeholder="Game" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="all">All Games</SelectItem>
-                  {orderedGames.map((g) => (
-                    <SelectItem key={g.slug} value={g.slug}>
-                      {g.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="sm:col-span-2">
-              <Select
-                items={STATUS_FILTER_ITEMS}
-                value={status}
-                onValueChange={(v) => {
-                  if (v) {
-                    setStatus(v);
-                    setPage(1);
-                  }
-                }}
-              >
-                <SelectTrigger className="h-8 w-full text-xs" aria-label="Filter by listing status">
-                  <SelectValue placeholder="Status" />
-                </SelectTrigger>
-                <SelectContent>
-                  {Object.entries(STATUS_FILTER_ITEMS).map(([value, label]) => (
-                    <SelectItem key={value} value={value}>
-                      {label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="sm:col-span-2">
-              <Select
-                items={locationItems}
-                value={locationFilter}
-                onValueChange={(v) => {
-                  if (v) {
-                    setLocationFilter(v);
-                    setPage(1);
-                  }
-                }}
-              >
-                <SelectTrigger className="h-8 w-full text-xs" aria-label="Filter by location">
-                  <SelectValue placeholder="Location" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="all">All Locations</SelectItem>
-                  <SelectItem value="unassigned">Unassigned</SelectItem>
-                  {locations.map((loc) => (
-                    <SelectItem key={loc.id} value={loc.id}>
-                      {loc.code} — {loc.path}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="sm:col-span-2">
-              <Select
-                items={SORT_ITEMS}
-                value={sort}
-                onValueChange={(v) => {
-                  if (v) setSort(v);
-                }}
-              >
-                <SelectTrigger className="h-8 w-full text-xs" aria-label="Sort inventory">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {Object.entries(SORT_ITEMS).map(([value, label]) => (
-                    <SelectItem key={value} value={value}>
-                      {label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-          </div>
-
-          {/* Saved views + active filter actions */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
-              <Bookmark className="h-3 w-3" />
-              Saved views
-            </span>
-            {savedViews.length === 0 ? (
-              <span className="text-[11px] text-muted-foreground">
-                Save a search and filter combination for quick access.
-              </span>
-            ) : (
-              savedViews.map((view) => {
-                const isActive = matchingSavedView?.id === view.id;
-                return (
-                  <span
-                    key={view.id}
-                    className={`inline-flex items-center overflow-hidden rounded-full border text-[11px] ${
-                      isActive
-                        ? "border-primary/40 bg-primary/10 text-primary"
-                        : "bg-background text-muted-foreground"
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => applySavedView(view)}
-                      className="px-2 py-0.5 font-medium hover:text-foreground"
-                    >
-                      {view.name}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteView(view.id)}
-                      aria-label={`Delete saved view ${view.name}`}
-                      className="px-1 py-0.5 hover:text-destructive"
-                    >
-                      <X className="h-3 w-3" />
-                    </button>
-                  </span>
-                );
-              })
-            )}
-            <Button
-              type="button"
-              size="xs"
-              variant="outline"
-              className="h-6 text-[11px]"
-              onClick={() => setSaveViewOpen(true)}
-              disabled={isEmptyInventory}
-            >
-              <Save className="mr-1 h-3 w-3" />
-              Save current view
-            </Button>
-            {activeFilters && (
-              <Button
-                type="button"
-                size="xs"
-                variant="ghost"
-                className="h-6 text-[11px]"
-                onClick={clearFilters}
-              >
-                <RotateCcw className="mr-1 h-3 w-3" />
-                Clear filters
-              </Button>
-            )}
-            <div className="ml-auto flex items-center gap-1.5">
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="h-8"
-                nativeButton={false}
-                render={<Link href="/inventory/cleanup" />}
-              >
-                Cleanup
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="h-8"
-                nativeButton={false}
-                render={<Link href="/inventory/duplicates" />}
-              >
-                <Copy className="mr-1.5 h-3.5 w-3.5" />
-                Find Duplicates
-              </Button>
-            </div>
-          </div>
-
-          {/* Bulk Action Bar */}
-          {selectedIds.size > 0 && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/40 px-3 py-2">
-              <span className="text-xs font-medium">
-                {selectedIds.size} item(s) selected
-              </span>
-              <div className="flex flex-wrap items-center gap-2">
-                {selectedIds.size >= 2 && (
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    onClick={() => setMergeItemIds(Array.from(selectedIds))}
-                    disabled={bulkBusy}
-                  >
-                    <GitMerge className="mr-1 h-3 w-3" />
-                    Combine Cards
-                  </Button>
-                )}
-                <Button
-                  size="xs"
-                  variant="outline"
-                  onClick={() => setBulkEditOpen(true)}
-                  disabled={bulkBusy}
-                >
-                  <PencilLine className="mr-1 h-3 w-3" />
-                  Bulk Edit
-                </Button>
-                <Select
-                  items={bulkMoveItems}
-                  onValueChange={(v) => {
-                    if (typeof v === "string" && v) handleBulkMove(v);
-                  }}
-                  disabled={bulkBusy}
-                >
-                  <SelectTrigger className="h-7 w-52 text-xs">
-                    <SelectValue placeholder="Move selected to location..." />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="unassigned">
-                      Clear Location (Unassigned)
-                    </SelectItem>
-                    {locations.map((loc) => (
-                      <SelectItem key={loc.id} value={loc.id}>
-                        {loc.code} — {loc.path}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                <Button
-                  size="xs"
-                  variant="outline"
-                  onClick={() => handleExportCsv("selected")}
-                >
-                  <Download className="mr-1 h-3 w-3" /> Export Selected
-                </Button>
-              </div>
-            </div>
-          )}
-        </CardHeader>
-
-        <CardContent className="p-0">
-          <div className="overflow-x-auto max-h-[640px] overflow-y-auto">
-            <table className="w-full text-sm">
-              <thead className="sticky top-0 z-10 border-y bg-muted/95 backdrop-blur text-xs text-muted-foreground">
-                <tr>
-                  <th className="w-10 px-3 py-2 text-left">
-                    <input
-                      type="checkbox"
-                      checked={allSelected}
-                      onChange={() => {
-                        if (allSelected) setSelectedIds(new Set());
-                        else setSelectedIds(new Set(items.map((i) => i.id)));
-                      }}
-                      aria-label="Select all inventory items"
-                    />
-                  </th>
-                  <th className="px-3 py-2 text-left font-medium">SKU</th>
-                  <th className="px-3 py-2 text-left font-medium">
-                    Card / Set
-                  </th>
-                  <th className="px-3 py-2 text-left font-medium">Condition</th>
-                  <th className="px-3 py-2 text-right font-medium">
-                    Qty (Res)
-                  </th>
-                  <th className="px-3 py-2 text-right font-medium">
-                    Cost Basis
-                  </th>
-                  <th className="px-3 py-2 text-right font-medium">
-                    Market / List
-                  </th>
-                  <th className="px-3 py-2 text-left font-medium">Location</th>
-                  <th className="px-3 py-2 text-left font-medium">Status</th>
-                  <th className="px-3 py-2 text-right font-medium">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y">
-                {loading && items.length === 0 ? (
-                  <tr>
-                    <td colSpan={10} className="py-10 text-center">
-                      <Loader2 className="h-5 w-5 animate-spin mx-auto text-muted-foreground" />
-                    </td>
-                  </tr>
-                ) : items.length === 0 ? (
-                  <TableEmptyRow
-                    colSpan={10}
-                    icon={<Search className="h-4 w-4" />}
-                    title="No inventory records match this view"
-                    description="Adjust your search or filters to see more stock."
-                    action={
-                      activeFilters ? (
-                        <Button size="xs" variant="outline" onClick={clearFilters}>
-                          <RotateCcw className="mr-1 h-3 w-3" />
-                          Clear filters
-                        </Button>
-                      ) : undefined
-                    }
-                  />
-                ) : (
-                  items.map((row) => {
-                    const isQuickEditing = quickEditId === row.id;
-                    const isExpanded = expandedIds.has(row.id);
-                    const allocations =
-                      row.location_allocations && row.location_allocations.length > 0
-                        ? row.location_allocations
-                        : row.location && row.quantity > 0
-                          ? [
-                              {
-                                location_id: row.location_id,
-                                quantity: row.quantity,
-                                location: row.location,
-                              },
-                            ]
-                          : [];
-                    const listings = row.marketplace_listings ?? [];
-                    return (
-                    <Fragment key={row.id}>
-                    <tr className="hover:bg-muted/30">
-                      <td className="px-3 py-2.5">
-                        <div className="flex items-center gap-1">
-                          <input
-                            type="checkbox"
-                            checked={selectedIds.has(row.id)}
-                            onChange={() => {
-                              setSelectedIds((prev) => {
-                                const next = new Set(prev);
-                                if (next.has(row.id)) next.delete(row.id);
-                                else next.add(row.id);
-                                return next;
-                              });
-                            }}
-                            aria-label={`Select ${row.sku}`}
-                          />
-                          <button
-                            type="button"
-                            onClick={() => toggleExpandedRow(row.id)}
-                            className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
-                            aria-label={
-                              isExpanded
-                                ? `Hide locations and marketplace details for ${row.sku}`
-                                : `Show locations and marketplace details for ${row.sku}`
-                            }
-                            aria-expanded={isExpanded}
-                          >
-                            {isExpanded ? (
-                              <ChevronDown className="h-3.5 w-3.5" />
-                            ) : (
-                              <ChevronRight className="h-3.5 w-3.5" />
-                            )}
-                          </button>
-                        </div>
-                      </td>
-                      <td className="px-3 py-2.5 font-mono text-xs">
-                        {row.sku}
-                      </td>
-                      <td className="px-3 py-2.5 text-xs">
-                        <CardPreview
-                          imageUrl={row.image_url || row.card_catalog?.image_url}
-                          primaryLabel="Card Image"
-                          title={row.card_name}
-                          subtitle={[
-                            row.game_slug.toUpperCase(),
-                            row.set_name || null,
-                            row.card_number ? `#${row.card_number}` : null,
-                            row.finish || null,
-                          ]
-                            .filter(Boolean)
-                            .join(" · ")}
-                          wrapTitle
-                          hidePlaceholder
-                        />
-                      </td>
-                      <td className="px-3 py-2.5 text-xs">
-                        {formatConditionLabel(row.condition)}
-                      </td>
-                      <td className="px-3 py-2.5 text-right text-xs font-medium tabular-nums">
-                        {isQuickEditing ? (
-                          <Input
-                            type="number"
-                            min={row.reserved_quantity}
-                            aria-label={`Quantity for ${row.sku}`}
-                            className="ml-auto h-7 w-16 text-right text-xs"
-                            value={quickForm.quantity}
-                            onChange={(e) =>
-                              setQuickForm({ ...quickForm, quantity: e.target.value })
-                            }
-                          />
-                        ) : (
-                          <>
-                            {row.quantity}
-                            {row.reserved_quantity > 0 && (
-                              <span className="font-normal text-muted-foreground">
-                                {" "}
-                                ({row.reserved_quantity})
-                              </span>
-                            )}
-                          </>
-                        )}
-                      </td>
-                      <td className="px-3 py-2.5 text-right text-xs tabular-nums">
-                        {isQuickEditing ? (
-                          <Input
-                            type="number"
-                            step="0.01"
-                            min={0}
-                            placeholder="Cost paid"
-                            aria-label={`Cost basis for ${row.sku}`}
-                            className="ml-auto h-7 w-24 text-right text-xs"
-                            value={quickForm.acquisition_cost}
-                            onChange={(e) =>
-                              setQuickForm({
-                                ...quickForm,
-                                acquisition_cost: e.target.value,
-                              })
-                            }
-                          />
-                        ) : costEditId === row.id ? (
-                          <div className="flex items-center justify-end gap-1">
-                            <Input
-                              type="number"
-                              step="0.01"
-                              min={0}
-                              placeholder="0.00"
-                              aria-label={`Cost basis for ${row.sku}`}
-                              className="h-7 w-24 text-right text-xs"
-                              value={costDraft}
-                              autoFocus
-                              disabled={costSavingId === row.id}
-                              onChange={(e) => setCostDraft(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter") {
-                                  e.preventDefault();
-                                  void saveCostBasisInline(row);
-                                } else if (e.key === "Escape") {
-                                  setCostEditId(null);
-                                }
-                              }}
-                              onBlur={() => void saveCostBasisInline(row)}
-                            />
-                          </div>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setQuickEditId(null);
-                              setCostEditId(row.id);
-                              setCostDraft(
-                                row.acquisition_cost !== null
-                                  ? String(row.acquisition_cost)
-                                  : ""
-                              );
-                            }}
-                            title="Click to enter acquisition cost / cost basis"
-                            className="group/cost inline-flex flex-col items-end rounded px-1.5 py-0.5 -mr-1.5 hover:bg-muted transition-colors text-right"
-                          >
-                            {row.acquisition_cost !== null ? (
-                              <>
-                                <span className="font-medium text-foreground">
-                                  {row.currency} $
-                                  {Number(row.acquisition_cost).toFixed(2)}
-                                </span>
-                                {row.quantity > 1 && (
-                                  <span className="text-[10px] text-muted-foreground">
-                                    Total: $
-                                    {(
-                                      Number(row.acquisition_cost) * row.quantity
-                                    ).toFixed(2)}
-                                  </span>
-                                )}
-                              </>
-                            ) : (
-                              <span className="inline-flex items-center gap-1 rounded border border-dashed px-1.5 py-0.5 text-[11px] text-muted-foreground group-hover/cost:border-primary/50 group-hover/cost:text-foreground">
-                                <Pencil className="h-2.5 w-2.5" />
-                                Add cost
-                              </span>
-                            )}
-                          </button>
-                        )}
-                      </td>
-                      <td className="px-3 py-2.5 text-right text-xs tabular-nums">
-                        {isQuickEditing ? (
-                          <div className="flex flex-col items-end gap-1">
-                            <Input
-                              type="number"
-                              step="0.01"
-                              min={0}
-                              placeholder="Listing price"
-                              aria-label={`Listing price for ${row.sku}`}
-                              className="h-7 w-24 text-right text-xs"
-                              value={quickForm.listing_price}
-                              onChange={(e) =>
-                                setQuickForm({ ...quickForm, listing_price: e.target.value })
-                              }
-                            />
-                            <span className="text-[10px] text-muted-foreground">
-                              Market:{" "}
-                              {row.estimated_market_value !== null
-                                ? `${row.currency} $${Number(row.estimated_market_value).toFixed(2)}`
-                                : "—"}
-                            </span>
-                          </div>
-                        ) : (
-                          <>
-                            <p>
-                              {row.estimated_market_value !== null
-                                ? `${row.currency} $${Number(row.estimated_market_value).toFixed(2)}`
-                                : "—"}
-                            </p>
-                            <p className="text-[11px] text-muted-foreground">
-                              List:{" "}
-                              {row.listing_price !== null
-                                ? `$${Number(row.listing_price).toFixed(2)}`
-                                : "—"}
-                            </p>
-                          </>
-                        )}
-                      </td>
-                      <td className="px-3 py-2.5 text-xs">
-                        {isQuickEditing ? (
-                          <Select
-                            items={locationItems}
-                            value={quickForm.location_id}
-                            onValueChange={(v) => {
-                              if (v) setQuickForm({ ...quickForm, location_id: v });
-                            }}
-                          >
-                            <SelectTrigger
-                              className="h-7 w-[135px] text-[11px]"
-                              aria-label={`Location for ${row.sku}`}
-                            >
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              <SelectItem value="none">Unassigned</SelectItem>
-                              {locations.map((loc) => (
-                                <SelectItem key={loc.id} value={loc.id}>
-                                  {loc.code} — {loc.path}
-                                </SelectItem>
-                              ))}
-                            </SelectContent>
-                          </Select>
-                        ) : allocations.length > 1 ? (
-                          <span
-                            className="inline-flex flex-col gap-0.5 font-mono text-[11px]"
-                            title={allocations
-                              .map(
-                                (alloc) =>
-                                  `${alloc.location?.code || "Unassigned"}: ${alloc.quantity}`
-                              )
-                              .join(" · ")}
-                          >
-                            {allocations.slice(0, 2).map((alloc, index) => (
-                              <span
-                                key={`${alloc.location_id ?? "none"}-${index}`}
-                                className="inline-flex items-center gap-1"
-                              >
-                                <MapPin className="h-3 w-3 text-muted-foreground" />
-                                {alloc.location?.code || "Unassigned"}{" "}
-                                <span className="text-muted-foreground">
-                                  ({alloc.quantity})
-                                </span>
-                              </span>
-                            ))}
-                            {allocations.length > 2 && (
-                              <span className="text-[10px] text-muted-foreground">
-                                +{allocations.length - 2} more
-                              </span>
-                            )}
-                          </span>
-                        ) : allocations.length === 1 ? (
-                          <span
-                            className="inline-flex items-center gap-1 font-mono text-[11px]"
-                            title={allocations[0].location?.path}
-                          >
-                            <MapPin className="h-3 w-3 text-muted-foreground" />
-                            {allocations[0].location?.code || "Unassigned"}
-                          </span>
-                        ) : row.location ? (
-                          <span
-                            className="inline-flex items-center gap-1 font-mono text-[11px]"
-                            title={row.location.path}
-                          >
-                            <MapPin className="h-3 w-3 text-muted-foreground" />
-                            {row.location.code}
-                          </span>
-                        ) : (
-                          <span className="text-muted-foreground">—</span>
-                        )}
-                      </td>
-                      <td className="px-3 py-2.5">
-                        <StatusBadge status={row.listing_status} />
-                      </td>
-                      <td className="px-3 py-2.5 text-right">
-                        {isQuickEditing ? (
-                          <div className="inline-flex items-center gap-1">
-                            <Button
-                              size="xs"
-                              disabled={quickSaving}
-                              onClick={() => saveQuickEdit(row)}
-                            >
-                              {quickSaving ? (
-                                <Loader2 className="mr-1 h-3 w-3 animate-spin" />
-                              ) : (
-                                <Save className="mr-1 h-3 w-3" />
-                              )}
-                              Save
-                            </Button>
-                            <Button
-                              size="xs"
-                              variant="outline"
-                              disabled={quickSaving}
-                              onClick={() => setQuickEditId(null)}
-                            >
-                              <X className="mr-1 h-3 w-3" />
-                              Cancel
-                            </Button>
-                          </div>
-                        ) : (
-                          <div className="inline-flex items-center gap-1">
-                            <Button
-                              size="xs"
-                              variant="outline"
-                              onClick={() => openEditDialog(row)}
-                            >
-                              <Pencil className="mr-1 h-3 w-3" />
-                              Manage
-                            </Button>
-                            <Button
-                              size="icon-xs"
-                              variant="ghost"
-                              title="Manage storage locations (transfer, split, combine)"
-                              aria-label={`Manage locations for ${row.sku}`}
-                              onClick={() => setLocationDialogItem(row)}
-                            >
-                              <MapPin className="h-3.5 w-3.5 text-muted-foreground" />
-                            </Button>
-                            <Button
-                              size="icon-xs"
-                              variant="ghost"
-                              title="View activity history"
-                              aria-label={`Activity history for ${row.sku}`}
-                              onClick={() => setHistoryItem(row)}
-                            >
-                              <History className="h-3.5 w-3.5 text-muted-foreground" />
-                            </Button>
-                            <Button
-                              size="icon-xs"
-                              variant="ghost"
-                              title="Quick edit quantity, price, and location"
-                              aria-label={`Quick edit ${row.sku}`}
-                              onClick={() => startQuickEdit(row)}
-                            >
-                              <PencilLine className="h-3.5 w-3.5 text-muted-foreground" />
-                            </Button>
-                          </div>
-                        )}
-                      </td>
-                    </tr>
-                    {isExpanded && (
-                      <tr className="bg-muted/10">
-                        <td colSpan={10} className="px-4 py-3">
-                          <div className="grid gap-3 md:grid-cols-2">
-                            <div className="rounded-lg border bg-background p-3">
-                              <div className="flex items-center justify-between gap-2">
-                                <p className="flex items-center gap-1.5 text-xs font-semibold">
-                                  <MapPin className="h-3.5 w-3.5 text-muted-foreground" />
-                                  Location quantities
-                                </p>
-                                <Button
-                                  type="button"
-                                  size="xs"
-                                  variant="outline"
-                                  className="h-6 text-[11px]"
-                                  onClick={() => setLocationDialogItem(row)}
-                                >
-                                  Transfer / Split
-                                </Button>
-                              </div>
-                              {allocations.length === 0 ? (
-                                <p className="mt-1.5 text-xs text-muted-foreground">
-                                  No stock allocated to a location.
-                                </p>
-                              ) : (
-                                <ul className="mt-2 space-y-1.5 text-xs">
-                                  {allocations.map((alloc, index) => (
-                                    <li
-                                      key={`${alloc.location_id ?? "none"}-${index}`}
-                                      className="flex items-center justify-between gap-3"
-                                    >
-                                      <span>
-                                        <span className="font-medium">
-                                          {alloc.location?.code || "Unassigned"}
-                                        </span>
-                                        {alloc.location?.path ? (
-                                          <span className="text-muted-foreground">
-                                            {" "}— {alloc.location.path}
-                                          </span>
-                                        ) : null}
-                                      </span>
-                                      <span className="font-medium tabular-nums">
-                                        {alloc.quantity} unit(s)
-                                      </span>
-                                    </li>
-                                  ))}
-                                </ul>
-                              )}
-                            </div>
-                            <div className="rounded-lg border bg-background p-3">
-                              <p className="flex items-center gap-1.5 text-xs font-semibold">
-                                <Layers className="h-3.5 w-3.5 text-muted-foreground" />
-                                Marketplace status
-                              </p>
-                              {listings.length === 0 ? (
-                                <p className="mt-1.5 text-xs text-muted-foreground">
-                                  Not listed on a connected marketplace.
-                                </p>
-                              ) : (
-                                <ul className="mt-2 space-y-1.5 text-xs">
-                                  {listings.map((listing) => {
-                                    const conn = Array.isArray(listing.connection)
-                                      ? listing.connection[0] ?? null
-                                      : listing.connection;
-                                    return (
-                                      <li
-                                        key={listing.id}
-                                        className="flex items-start justify-between gap-3"
-                                      >
-                                        <span>
-                                          <span className="font-medium capitalize">
-                                            {conn?.provider?.replace(/_/g, " ") ||
-                                              "Marketplace"}
-                                          </span>
-                                          {conn?.account_identifier ||
-                                          conn?.shop_domain ? (
-                                            <span className="text-muted-foreground">
-                                              {" "}
-                                              · {conn.account_identifier || conn.shop_domain}
-                                            </span>
-                                          ) : null}
-                                          <span className="block text-[11px] text-muted-foreground">
-                                            {listing.title}
-                                          </span>
-                                        </span>
-                                        <span className="shrink-0 text-right">
-                                          <span className="block capitalize">
-                                            {(listing.status || "unknown").replace(
-                                              /_/g,
-                                              " "
-                                            )}
-                                          </span>
-                                          <span className="text-[11px] text-muted-foreground">
-                                            Qty {Number(listing.quantity ?? 0)}
-                                          </span>
-                                        </span>
-                                      </li>
-                                    );
-                                  })}
-                                </ul>
-                              )}
-                            </div>
-                          </div>
-                        </td>
-                      </tr>
-                    )}
-                    </Fragment>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
-
-          {/* Pagination */}
-          <div className="flex items-center justify-between border-t px-4 py-3 text-xs text-muted-foreground">
-            <span>
-              Page {page} of {totalPages} ({totalCount} total)
-            </span>
-            <div className="flex items-center gap-1.5">
-              <Button
-                size="xs"
-                variant="outline"
-                disabled={page <= 1}
-                onClick={() => setPage((p) => Math.max(1, p - 1))}
-              >
-                <ChevronLeft className="h-3.5 w-3.5" />
-                Prev
-              </Button>
-              <Button
-                size="xs"
-                variant="outline"
-                disabled={page >= totalPages}
-                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-              >
-                Next
-                <ChevronRight className="h-3.5 w-3.5" />
-              </Button>
-            </div>
-          </div>
-        </CardContent>
-      </Card>
+      <InventoryBrowser
+        items={items}
+        loading={loading}
+        totalCount={totalCount}
+        page={page}
+        pageSize={pageSize}
+        onPageChange={setPage}
+        locations={locations}
+        gameItems={gameItems}
+        orderedGames={orderedGames}
+        filters={filters}
+        onFiltersChange={handleFiltersChange}
+        sort={sort}
+        onSortChange={handleSortChange}
+        layout={layout}
+        setLayout={setLayout}
+        savedViews={savedViews}
+        onSaveView={handleSaveView}
+        onApplyView={handleApplyView}
+        onDeleteView={handleDeleteView}
+        selectedIds={selectedIds}
+        setSelectedIds={setSelectedIds}
+        expandedIds={expandedIds}
+        onToggleExpanded={toggleExpandedRow}
+        filterOptions={filterOptions}
+        onRefresh={fetchInventory}
+        onManage={(row) => void openEditDialog(row)}
+        onLocations={setLocationDialogItem}
+        onHistory={setHistoryItem}
+        onBulkEdit={() => setBulkEditOpen(true)}
+        onCombine={() => setMergeItemIds(Array.from(selectedIds))}
+        onBulkMove={(locationId) => void handleBulkMove(locationId)}
+        onExportSelected={() => void handleExportCsv("selected")}
+        bulkBusy={bulkBusy}
+        onError={setError}
+        onInfo={setInfo}
+      />
       )}
       </>
       )}
@@ -2214,53 +1303,6 @@ export function InventoryWorkspace({
               </div>
             )}
           </div>
-        </DialogContent>
-      </Dialog>
-
-      <Dialog open={saveViewOpen} onOpenChange={setSaveViewOpen}>
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>Save Inventory View</DialogTitle>
-            <DialogDescription>
-              Save the current search, filters, and sort order for quick reuse.
-            </DialogDescription>
-          </DialogHeader>
-          <form onSubmit={handleSaveView} className="space-y-3">
-            <div className="space-y-1">
-              <Label htmlFor="inventory-view-name" className="text-xs">
-                View name
-              </Label>
-              <Input
-                id="inventory-view-name"
-                required
-                maxLength={40}
-                placeholder="e.g. Unlisted Pokemon stock"
-                value={viewName}
-                onChange={(e) => setViewName(e.target.value)}
-              />
-            </div>
-            <p className="text-[11px] text-muted-foreground">
-              Saves: search {q.trim() ? `"${q.trim()}"` : "(empty)"}, game{" "}
-              {gameItems[game] ?? game}, status{" "}
-              {STATUS_FILTER_ITEMS[status] ?? status}, location{" "}
-              {locationItems[locationFilter] ?? locationFilter}, sort{" "}
-              {SORT_ITEMS[sort] ?? sort}. Saved views are stored in this browser
-              for {businessName}.
-            </p>
-            <DialogFooter>
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => setSaveViewOpen(false)}
-              >
-                Cancel
-              </Button>
-              <Button type="submit" disabled={!viewName.trim()}>
-                <Save className="mr-1.5 h-4 w-4" />
-                Save View
-              </Button>
-            </DialogFooter>
-          </form>
         </DialogContent>
       </Dialog>
 

@@ -64,6 +64,10 @@ export function BulkEditDialog({
   const [conditionChoice, setConditionChoice] = useState("unchanged");
   const [costInput, setCostInput] = useState("");
   const [clearCost, setClearCost] = useState(false);
+  const [listingPriceInput, setListingPriceInput] = useState("");
+  const [clearListingPrice, setClearListingPrice] = useState(false);
+  const [marketValueInput, setMarketValueInput] = useState("");
+  const [clearMarketValue, setClearMarketValue] = useState(false);
   const [tagsInput, setTagsInput] = useState("");
   const [tagMode, setTagMode] = useState<"add" | "replace">("add");
   const [reviewChoice, setReviewChoice] = useState("unchanged");
@@ -98,6 +102,10 @@ export function BulkEditDialog({
     conditionChoice !== "unchanged" ||
     clearCost ||
     costInput.trim() !== "" ||
+    clearListingPrice ||
+    listingPriceInput.trim() !== "" ||
+    clearMarketValue ||
+    marketValueInput.trim() !== "" ||
     parsedTags.length > 0 ||
     reviewChoice !== "unchanged";
 
@@ -130,6 +138,28 @@ export function BulkEditDialog({
           return;
         }
         payload.acquisitionCost = num;
+      }
+      if (clearListingPrice) {
+        payload.listingPrice = null;
+      } else if (listingPriceInput.trim() !== "") {
+        const num = Number(listingPriceInput);
+        if (!Number.isFinite(num) || num < 0) {
+          setError("Enter a valid non-negative listing price.");
+          setBusy(false);
+          return;
+        }
+        payload.listingPrice = num;
+      }
+      if (clearMarketValue) {
+        payload.estimatedMarketValue = null;
+      } else if (marketValueInput.trim() !== "") {
+        const num = Number(marketValueInput);
+        if (!Number.isFinite(num) || num < 0) {
+          setError("Enter a valid non-negative market value.");
+          setBusy(false);
+          return;
+        }
+        payload.estimatedMarketValue = num;
       }
       if (parsedTags.length > 0) {
         payload.tags = parsedTags;
@@ -259,6 +289,68 @@ export function BulkEditDialog({
               className="h-9 text-xs"
               value={costInput}
               onChange={(e) => setCostInput(e.target.value)}
+            />
+          </div>
+
+          {/* Listing Price */}
+          <div className="space-y-1">
+            <div className="flex items-center justify-between">
+              <Label htmlFor="bulk-listing-price-input" className="text-xs">
+                Listing Price (manual)
+              </Label>
+              <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground">
+                <input
+                  type="checkbox"
+                  checked={clearListingPrice}
+                  onChange={(e) => {
+                    setClearListingPrice(e.target.checked);
+                    if (e.target.checked) setListingPriceInput("");
+                  }}
+                />
+                Clear listing price
+              </label>
+            </div>
+            <Input
+              id="bulk-listing-price-input"
+              type="number"
+              min="0"
+              step="0.01"
+              disabled={clearListingPrice}
+              placeholder="Leave blank to keep existing listing price"
+              className="h-9 text-xs"
+              value={listingPriceInput}
+              onChange={(e) => setListingPriceInput(e.target.value)}
+            />
+          </div>
+
+          {/* Market Value */}
+          <div className="space-y-1">
+            <div className="flex items-center justify-between">
+              <Label htmlFor="bulk-market-value-input" className="text-xs">
+                Market Value
+              </Label>
+              <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground">
+                <input
+                  type="checkbox"
+                  checked={clearMarketValue}
+                  onChange={(e) => {
+                    setClearMarketValue(e.target.checked);
+                    if (e.target.checked) setMarketValueInput("");
+                  }}
+                />
+                Clear market value
+              </label>
+            </div>
+            <Input
+              id="bulk-market-value-input"
+              type="number"
+              min="0"
+              step="0.01"
+              disabled={clearMarketValue}
+              placeholder="Leave blank to keep existing market value"
+              className="h-9 text-xs"
+              value={marketValueInput}
+              onChange={(e) => setMarketValueInput(e.target.value)}
             />
           </div>
 

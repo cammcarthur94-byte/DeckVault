@@ -50,6 +50,7 @@ async function InventoryContent({
       businessName={tenant.activeBusiness.name}
       baseCurrency={tenant.activeBusiness.base_currency || "USD"}
       preferences={tenant.user?.preferences ?? DEFAULT_USER_PREFERENCES}
+      userId={tenant.user?.id ?? "anonymous"}
       initialDuplicatesOpen={initialDuplicatesOpen}
       initialSearch={initialSearch}
     />

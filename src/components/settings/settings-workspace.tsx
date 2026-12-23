@@ -86,6 +86,10 @@ import {
 } from "@/lib/settings/preferences";
 import { SUPPORTED_GAMES } from "@/lib/config/games";
 import type { ScanUsageSummary } from "@/lib/entitlements";
+import {
+  PrivacyRequestsSection,
+  type ShopifyPrivacyRequestView,
+} from "@/components/settings/privacy-requests-section";
 
 type SettingsSection =
   | "profile"
@@ -96,7 +100,8 @@ type SettingsSection =
   | "inventory"
   | "business"
   | "team"
-  | "billing";
+  | "billing"
+  | "privacy";
 
 type SettingsGroup = "personal" | "preferences" | "business";
 
@@ -133,6 +138,7 @@ interface SettingsWorkspaceProps {
   connectedMarketplaces: number;
   monthLabel: string;
   teamMembers: TeamMember[];
+  privacyRequests: ShopifyPrivacyRequestView[];
 }
 
 interface SectionMessage {
@@ -216,6 +222,13 @@ const NAV_ITEMS: Array<{
     icon: CreditCard,
     keywords: "billing subscription plan usage invoices payment",
   },
+  {
+    id: "privacy",
+    label: "Privacy Requests",
+    group: "business",
+    icon: ShieldCheck,
+    keywords: "privacy shopify customer data request gdpr redact personal data",
+  },
 ];
 
 const SECTION_TITLES: Record<SettingsSection, string> = {
@@ -228,6 +241,7 @@ const SECTION_TITLES: Record<SettingsSection, string> = {
   business: "Business Details",
   team: "Team & Permissions",
   billing: "Billing & Subscription",
+  privacy: "Privacy Requests",
 };
 
 const SECTION_DESCRIPTIONS: Record<SettingsSection, string> = {
@@ -238,6 +252,8 @@ const SECTION_DESCRIPTIONS: Record<SettingsSection, string> = {
   scanning: "Set your personal scanning defaults. Other team members keep their own.",
   inventory: "Set defaults for new inventory records and imports.",
   business: "Shared details used across inventory, listings, and reports.",
+  privacy:
+    "Review Shopify customer data requests, download the matching order data, and mark requests handled.",
   team: "Review workspace members and what each role can do.",
   billing: "Review your current plan and usage.",
 };
@@ -2259,6 +2275,7 @@ export function SettingsWorkspace({
   connectedMarketplaces,
   monthLabel,
   teamMembers,
+  privacyRequests,
 }: SettingsWorkspaceProps) {
   const [section, setSection] = useState<SettingsSection>("profile");
   const [dirtyMap, setDirtyMap] = useState<Record<string, boolean>>({});
@@ -2268,6 +2285,24 @@ export function SettingsWorkspace({
     normalizeUserPreferences(initialPreferences)
   );
   const [searchQuery, setSearchQuery] = useState("");
+
+  // Open a specific section from a link (e.g. the privacy request banner).
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      try {
+        const requested = new URLSearchParams(window.location.search).get("section");
+        const allowed = NAV_ITEMS.some(
+          (item) =>
+            item.id === requested &&
+            (item.id !== "privacy" || canManageBusiness)
+        );
+        if (requested && allowed) setSection(requested as SettingsSection);
+      } catch {
+        // Ignore malformed URLs.
+      }
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [canManageBusiness]);
 
   const anyDirty = Object.values(dirtyMap).some(Boolean);
 
@@ -2300,15 +2335,18 @@ export function SettingsWorkspace({
   }
 
   const filteredItems = useMemo(() => {
+    const allowed = NAV_ITEMS.filter(
+      (item) => item.id !== "privacy" || canManageBusiness
+    );
     const query = searchQuery.trim().toLowerCase();
-    if (!query) return NAV_ITEMS;
-    return NAV_ITEMS.filter(
+    if (!query) return allowed;
+    return allowed.filter(
       (item) =>
         item.label.toLowerCase().includes(query) ||
         item.keywords.includes(query) ||
         GROUP_LABELS[item.group].toLowerCase().includes(query)
     );
-  }, [searchQuery]);
+  }, [searchQuery, canManageBusiness]);
 
   const groups: SettingsGroup[] = ["personal", "preferences", "business"];
 
@@ -2501,6 +2539,9 @@ export function SettingsWorkspace({
               monthLabel={monthLabel}
               memberCount={teamMembers.length}
             />
+          )}
+          {section === "privacy" && canManageBusiness && (
+            <PrivacyRequestsSection requests={privacyRequests} />
           )}
         </div>
       </div>

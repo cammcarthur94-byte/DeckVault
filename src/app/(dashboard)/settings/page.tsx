@@ -8,6 +8,7 @@ import { canManageBusinessSettings } from "@/lib/tenant/permissions";
 import type { BusinessRole } from "@/types/database";
 import { DEFAULT_USER_PREFERENCES } from "@/lib/settings/preferences";
 import { SettingsWorkspace } from "@/components/settings/settings-workspace";
+import type { ShopifyPrivacyRequestView } from "@/components/settings/privacy-requests-section";
 import { PageLoadingSkeleton } from "@/components/shared/loading-skeleton";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
@@ -57,7 +58,8 @@ async function SettingsContent() {
     timeZone: "UTC",
   }).format(now);
 
-  const [locationsResult, usageResult, connectionsResult, authResult, membersResult] =
+  const canManageBusiness = canManageBusinessSettings(tenant.activeRole);
+  const [locationsResult, usageResult, connectionsResult, authResult, membersResult, privacyRequestsResult] =
     await Promise.all([
       supabase
         ? supabase
@@ -102,6 +104,16 @@ async function SettingsContent() {
             .select("user_id, role, created_at")
             .eq("business_id", businessId)
             .order("created_at", { ascending: true })
+        : Promise.resolve({ data: [] }),
+      supabase && canManageBusiness
+        ? supabase
+            .from("shopify_privacy_requests")
+            .select(
+              "id, shop_domain, shopify_data_request_id, customer_email, order_references, order_data, status, requested_at, handled_at, notification_status, notified_at"
+            )
+            .eq("business_id", businessId)
+            .order("requested_at", { ascending: false })
+            .limit(50)
         : Promise.resolve({ data: [] }),
     ]);
 
@@ -153,6 +165,31 @@ async function SettingsContent() {
       }
     }
   }
+  const privacyRequests = ((privacyRequestsResult.data ?? []) as Array<
+    Record<string, unknown>
+  >).map((row) => ({
+    id: String(row.id),
+    shop_domain: String(row.shop_domain ?? ""),
+    shopify_data_request_id:
+      typeof row.shopify_data_request_id === "string"
+        ? row.shopify_data_request_id
+        : null,
+    customer_email:
+      typeof row.customer_email === "string" ? row.customer_email : null,
+    order_references: Array.isArray(row.order_references)
+      ? (row.order_references as unknown[]).map(String)
+      : [],
+    order_data: Array.isArray(row.order_data)
+      ? (row.order_data as ShopifyPrivacyRequestView["order_data"])
+      : [],
+    status: row.status === "handled" ? ("handled" as const) : ("pending" as const),
+    requested_at: String(row.requested_at ?? ""),
+    handled_at: typeof row.handled_at === "string" ? row.handled_at : null,
+    notification_status:
+      typeof row.notification_status === "string" ? row.notification_status : null,
+    notified_at: typeof row.notified_at === "string" ? row.notified_at : null,
+  }));
+
   const teamMembers = rawMembers.map((member) => {
     const isCurrentUser = member.user_id === tenant.user?.id;
     const profile = profileById.get(member.user_id);
@@ -181,7 +218,7 @@ async function SettingsContent() {
         avatarUrl: tenant.user.avatarUrl,
       }}
       role={tenant.activeRole}
-      canManageBusiness={canManageBusinessSettings(tenant.activeRole)}
+      canManageBusiness={canManageBusiness}
       business={tenant.activeBusiness}
       preferences={tenant.user.preferences ?? DEFAULT_USER_PREFERENCES}
       locations={
@@ -194,6 +231,7 @@ async function SettingsContent() {
       connectedMarketplaces={connectionsResult.count ?? 0}
       monthLabel={monthLabel}
       teamMembers={teamMembers}
+      privacyRequests={privacyRequests}
     />
   );
 }

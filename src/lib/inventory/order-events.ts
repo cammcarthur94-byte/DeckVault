@@ -190,18 +190,55 @@ export function normalizeShopifyOrder(rawInput: unknown): NormalizedMarketplaceO
       ? moneyCurrency(raw.totalPriceSet, "USD")
       : str(raw.currency) || "USD";
 
-  const customer = asRecord(raw.customer);
-  const customerReference =
-    str(raw.email) ||
-    (str(customer.first_name) || str(customer.last_name)
-      ? `${str(customer.first_name)} ${str(customer.last_name)}`.trim()
-      : null) ||
-    null;
+  // Shopify customer identifiers (email, phone, name, addresses) are not needed
+  // for inventory sync. Never copy them into customer_reference.
+  const customerReference: string | null = null;
+
+  const orderDate =
+    str(raw.createdAt) || str(raw.created_at) || new Date().toISOString();
+
+  // Store a small whitelisted snapshot instead of the full Shopify payload.
+  // REST webhook payloads include customer email, phone, and addresses. Only
+  // order, line item, and refund fields needed for audit are retained.
+  const refundsById = new Map<
+    string,
+    Array<{ sku: string | null; quantity: number; restock: boolean }>
+  >();
+  for (const line of refundLines) {
+    const list = refundsById.get(line.refundId) ?? [];
+    list.push({
+      sku: line.sku,
+      quantity: line.quantity,
+      restock: line.restock,
+    });
+    refundsById.set(line.refundId, list);
+  }
+  const safeRaw = {
+    id: str(raw.id) || null,
+    name: externalOrderId || null,
+    created_at: orderDate,
+    financial_status: financial || null,
+    fulfillment_status: fulfillment || null,
+    cancelled_at: cancelledAt || null,
+    currency,
+    total_value: totalValue,
+    line_items: lines.map((line) => ({
+      id: line.lineId,
+      sku: line.sku,
+      title: line.title,
+      quantity: line.quantity,
+      unit_price: line.unitPrice,
+    })),
+    refunds: Array.from(refundsById.entries()).map(([id, items]) => ({
+      id,
+      refund_line_items: items,
+    })),
+  };
 
   return {
     marketplace: "shopify",
     externalOrderId,
-    orderDate: str(raw.createdAt) || str(raw.created_at) || new Date().toISOString(),
+    orderDate,
     orderStatus,
     fulfillmentStatus,
     totalValue,
@@ -211,7 +248,7 @@ export function normalizeShopifyOrder(rawInput: unknown): NormalizedMarketplaceO
     isEligibleForStockDeduction,
     lines,
     refundLines,
-    raw,
+    raw: safeRaw,
   };
 }
 

@@ -7,6 +7,16 @@ import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import { SUPPORTED_GAME_SLUGS } from "@/lib/config/games";
 import { generateUniqueSku } from "@/lib/inventory/helpers";
 import { isMissingMergeSchemaError } from "@/lib/inventory/merge-server";
+import {
+  buildInventoryFilterOptions,
+  isActiveInventoryRow,
+  matchesInventoryFilters,
+  parseInventoryFiltersFromSearchParams,
+  parseInventorySort,
+  sortInventoryRows,
+  type InventoryListingPriceRow,
+  type InventoryTableRow,
+} from "@/lib/inventory/table";
 
 const createInventorySchema = z.object({
   sku: z.string().trim().max(64).optional(),
@@ -51,86 +61,97 @@ export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
   const page = Math.max(1, Number(searchParams.get("page") || 1));
   const pageSize = Math.min(100, Math.max(10, Number(searchParams.get("pageSize") || 25)));
-  const q = (searchParams.get("q") || "").trim();
-  const game = (searchParams.get("game") || "all").trim();
-  const status = (searchParams.get("status") || "all").trim();
-  const locationId = (searchParams.get("locationId") || "all").trim();
-  const sort = (searchParams.get("sort") || "newest").trim();
+  const filters = parseInventoryFiltersFromSearchParams(searchParams);
+  const sort = parseInventorySort(
+    searchParams.get("sort"),
+    searchParams.get("dir")
+  );
 
-  function buildInventoryQuery(applyArchiveFilter: boolean) {
+  async function loadInventoryRows(applyArchiveFilter: boolean) {
     let query = db
       .from("inventory_items")
       .select(
-        "*, location:inventory_locations(id, name, code, path, is_archived), card_catalog:card_catalog(image_url)",
-        { count: "exact" }
+        "*, location:inventory_locations(id, name, code, path, is_archived), card_catalog:card_catalog(image_url)"
       )
       .eq("business_id", business.id);
     if (applyArchiveFilter) {
       query = query.is("archived_at", null).is("merged_into_item_id", null);
     }
-    if (q) {
-      const safeQ = q.replace(/[%_,]/g, "");
-      query = query.or(
-        `card_name.ilike.%${safeQ}%,sku.ilike.%${safeQ}%,set_name.ilike.%${safeQ}%,card_number.ilike.%${safeQ}%`
-      );
-    }
-    if (game !== "all") {
-      query = query.eq("game_slug", game);
-    }
-    if (status !== "all") {
-      query = query.eq("listing_status", status);
-    }
-    if (locationId === "unassigned") {
-      query = query.is("location_id", null);
-    } else if (locationId !== "all") {
-      query = query.eq("location_id", locationId);
-    }
-
-    if (sort === "name") {
-      query = query.order("card_name", { ascending: true });
-    } else if (sort === "price_desc") {
-      query = query.order("listing_price", { ascending: false, nullsFirst: false });
-    } else if (sort === "qty_desc") {
-      query = query.order("quantity", { ascending: false });
-    } else {
-      query = query.order("created_at", { ascending: false });
-    }
-
-    const from = (page - 1) * pageSize;
-    const to = from + pageSize - 1;
-    return query.range(from, to);
+    return query;
   }
 
-  let { data, count, error } = await buildInventoryQuery(true);
+  let { data, error } = await loadInventoryRows(true);
   if (error && isMissingMergeSchemaError(error)) {
     // Tolerate databases where migration 0006 has not been applied yet.
-    const retry = await buildInventoryQuery(false);
+    const retry = await loadInventoryRows(false);
     data = retry.data;
-    count = retry.count;
     error = retry.error;
   }
   if (error) {
     return NextResponse.json({ error: error.message }, { status: 500 });
   }
 
-  const pageItems = (data ?? []).filter(
-    (row) =>
-      !(row as { archived_at?: string | null }).archived_at &&
-      !(row as { merged_into_item_id?: string | null }).merged_into_item_id
+  const rows = ((data ?? []) as InventoryTableRow[]).filter((row) =>
+    isActiveInventoryRow(row)
   );
+
+  // Load live marketplace listings for all active items so filtering, sorting,
+  // and listing-price display use real listing prices.
+  const listingsByItem = new Map<string, InventoryListingPriceRow[]>();
+  if (rows.length > 0) {
+    const itemIds = rows.map((row) => row.id);
+    const chunkSize = 200;
+    const listingRows: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < itemIds.length; i += chunkSize) {
+      const chunk = itemIds.slice(i, i + chunkSize);
+      const listingsRes = await db
+        .from("marketplace_listings")
+        .select(
+          "id, inventory_item_id, connection_id, title, status, quantity, listing_price, currency, external_listing_id, connection:marketplace_connections(provider, account_identifier, shop_domain)"
+        )
+        .eq("business_id", business.id)
+        .in("inventory_item_id", chunk);
+      if (!listingsRes.error) {
+        listingRows.push(...((listingsRes.data ?? []) as Array<Record<string, unknown>>));
+      }
+    }
+    for (const row of listingRows) {
+      const itemId = row.inventory_item_id as string;
+      const list = listingsByItem.get(itemId) ?? [];
+      list.push({
+        id: row.id as string,
+        connection_id: (row.connection_id as string | null) ?? null,
+        title: (row.title as string | null) ?? null,
+        status: (row.status as string | null) ?? null,
+        quantity: row.quantity as number | string | null,
+        listing_price: row.listing_price as number | string | null,
+        currency: (row.currency as string | null) ?? null,
+        external_listing_id: (row.external_listing_id as string | null) ?? null,
+        connection: row.connection as InventoryListingPriceRow["connection"],
+      });
+      listingsByItem.set(itemId, list);
+    }
+  }
+
+  const rowsWithListings: InventoryTableRow[] = rows.map((row) => ({
+    ...row,
+    marketplace_listings: listingsByItem.get(row.id) ?? [],
+  }));
+
+  const filteredRows = rowsWithListings.filter((row) =>
+    matchesInventoryFilters(row, filters)
+  );
+  const sortedRows = sortInventoryRows(
+    filteredRows,
+    sort.key,
+    sort.direction
+  );
+  const totalCount = sortedRows.length;
+  const from = (page - 1) * pageSize;
+  const pageItems = sortedRows.slice(from, from + pageSize);
 
   // Workspace-level summary independent of the active page/filter set.
-  const summaryCurrency = (tenant.activeBusiness.base_currency || "USD").toUpperCase();
-  const { data: summaryRows } = await db
-    .from("inventory_items")
-    .select("*")
-    .eq("business_id", business.id);
-
-  const rows = (summaryRows ?? []).filter(
-    (row) =>
-      !(row as { archived_at?: string | null }).archived_at &&
-      !(row as { merged_into_item_id?: string | null }).merged_into_item_id
-  );
+  const summaryCurrency = (business.base_currency || "USD").toUpperCase();
   let totalUnits = 0;
   let costBasisValue = 0;
   let missingCostBasisUnits = 0;
@@ -160,26 +181,16 @@ export async function GET(request: Request) {
     }
   }
 
-  const pageIds = pageItems.map((row) => row.id as string);
+  const pageIds = pageItems.map((row) => row.id);
   const allocationsByItem = new Map<string, Array<Record<string, unknown>>>();
-  const listingsByItem = new Map<string, Array<Record<string, unknown>>>();
   if (pageIds.length > 0) {
-    const [allocRes, listingsRes] = await Promise.all([
-      db
-        .from("inventory_item_locations")
-        .select(
-          "inventory_item_id, location_id, quantity, location:inventory_locations(id, name, code, path)"
-        )
-        .eq("business_id", business.id)
-        .in("inventory_item_id", pageIds),
-      db
-        .from("marketplace_listings")
-        .select(
-          "id, inventory_item_id, connection_id, title, status, quantity, listing_price, currency, external_listing_id, connection:marketplace_connections(provider, account_identifier, shop_domain)"
-        )
-        .eq("business_id", business.id)
-        .in("inventory_item_id", pageIds),
-    ]);
+    const allocRes = await db
+      .from("inventory_item_locations")
+      .select(
+        "inventory_item_id, location_id, quantity, location:inventory_locations(id, name, code, path)"
+      )
+      .eq("business_id", business.id)
+      .in("inventory_item_id", pageIds);
     if (!allocRes.error) {
       for (const row of allocRes.data ?? []) {
         const itemId = row.inventory_item_id as string;
@@ -192,28 +203,10 @@ export async function GET(request: Request) {
         allocationsByItem.set(itemId, list);
       }
     }
-    if (!listingsRes.error) {
-      for (const row of listingsRes.data ?? []) {
-        const itemId = row.inventory_item_id as string;
-        const list = listingsByItem.get(itemId) ?? [];
-        list.push({
-          id: row.id,
-          connection_id: row.connection_id,
-          title: row.title,
-          status: row.status,
-          quantity: row.quantity,
-          listing_price: row.listing_price,
-          currency: row.currency,
-          external_listing_id: row.external_listing_id,
-          connection: row.connection,
-        });
-        listingsByItem.set(itemId, list);
-      }
-    }
   }
 
   const hydratedItems = pageItems.map((item) => {
-    const storedAllocations = allocationsByItem.get(item.id as string);
+    const storedAllocations = allocationsByItem.get(item.id);
     const locationAllocations =
       storedAllocations && storedAllocations.length > 0
         ? storedAllocations
@@ -229,15 +222,16 @@ export async function GET(request: Request) {
     return {
       ...item,
       location_allocations: locationAllocations,
-      marketplace_listings: listingsByItem.get(item.id as string) ?? [],
     };
   });
 
   return NextResponse.json({
     items: hydratedItems,
-    totalCount: count ?? 0,
+    totalCount,
     page,
     pageSize,
+    sort,
+    filterOptions: buildInventoryFilterOptions(rowsWithListings),
     summary: {
       totalSkus: rows.length,
       totalUnits,

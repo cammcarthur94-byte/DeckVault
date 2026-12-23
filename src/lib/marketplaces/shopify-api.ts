@@ -32,6 +32,7 @@ export interface ShopifyShopInfo {
   myshopifyDomain: string;
   primaryDomain?: { host: string } | null;
   currencyCode: string;
+  email?: string | null;
 }
 
 export interface ShopifyAccessScope {
@@ -605,6 +606,7 @@ export async function fetchShopifyShopInfo(
         myshopifyDomain
         primaryDomain { host }
         currencyCode
+        email
       }
     }`,
     {},

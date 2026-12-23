@@ -82,6 +82,9 @@ The SQL files in `supabase/migrations/` apply in migration version order (the Su
 18. `0017_marketplace_readiness.sql` — webhook and sync readiness columns for marketplace connections
 19. `0018_supabase_cron_scheduler.sql` — enables pg_cron + pg_net, stores cron execution logs, and schedules the Vault-backed Supabase Cron jobs
 20. `0019_cron_security_hardening.sql` — centralizes Vault cron configuration reads and restricts the app URL to a strict HTTPS origin
+21. `0020_shopify_privacy_minimization.sql` — scrubs legacy Shopify customer identifiers and full raw webhook payloads from orders
+22. `0021_shopify_privacy_requests.sql` — stores Shopify customers/data_request payloads for merchant review in Settings > Privacy Requests
+23. `0022_shopify_privacy_notifications.sql` — adds merchant notification status columns to Shopify privacy requests
 
 Run the static migration check before deploying:
 
