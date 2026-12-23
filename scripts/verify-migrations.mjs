@@ -9,6 +9,7 @@ const entries = (await fs.readdir(migrationsDir))
 const errors = [];
 const requiredMigration = "0015_saas_production_infrastructure.sql";
 const correctiveMigration = "0016_critical_security_and_quota_fixes.sql";
+const cronMigration = "0018_supabase_cron_scheduler.sql";
 
 if (entries.length === 0) {
   errors.push("No migration files found.");
@@ -82,6 +83,39 @@ if (!entries.includes(correctiveMigration)) {
     if (!sql.toLowerCase().includes(snippet.toLowerCase())) {
       errors.push(`${correctiveMigration} is missing required statement: ${snippet}`);
     }
+  }
+}
+
+if (!entries.includes(cronMigration)) {
+  errors.push(`Missing required Supabase Cron migration: ${cronMigration}`);
+} else {
+  const sql = await fs.readFile(path.join(migrationsDir, cronMigration), "utf8");
+  const requiredSnippets = [
+    "create extension if not exists pg_cron with schema pg_catalog",
+    "create extension if not exists pg_net with schema extensions",
+    "public.cron_execution_log",
+    "vault.decrypted_secrets",
+    "deckledger_cron_secret",
+    "deckledger_app_url",
+    "cron.schedule(",
+    "'deckledger-scan-jobs'",
+    "'*/2 * * * *'",
+    "'deckledger-marketplace-sync'",
+    "'*/10 * * * *'",
+    "'/api/cron/scan-jobs'",
+    "'/api/cron/marketplace-sync'",
+    "status in ('queued', 'succeeded', 'failed', 'timed_out', 'no_response', 'skipped_overlap')",
+    "enable row level security",
+    "revoke all on table public.cron_execution_log from public, anon, authenticated",
+    "skipped_overlap",
+  ];
+  for (const snippet of requiredSnippets) {
+    if (!sql.toLowerCase().includes(snippet.toLowerCase())) {
+      errors.push(`${cronMigration} is missing required statement: ${snippet}`);
+    }
+  }
+  if (/Bearer\s+[A-Za-z0-9._-]{12,}/i.test(sql)) {
+    errors.push(`${cronMigration} appears to contain a hardcoded bearer credential.`);
   }
 }
 

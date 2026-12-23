@@ -53,7 +53,7 @@ Set these names in `.env.local`:
 - `EBAY_CLIENT_SECRET`
 - `EBAY_RU_NAME`
 - `MARKETPLACE_ENCRYPTION_KEY`
-- `CRON_SECRET` — required for scheduled workers (`/api/cron/marketplace-sync`, `/api/cron/scan-jobs`)
+- `CRON_SECRET` — required for scheduled workers (`/api/cron/marketplace-sync`, `/api/cron/scan-jobs`); store the same value in Supabase Vault as `deckledger_cron_secret` for Supabase Cron
 - `DEFAULT_MONTHLY_SCAN_QUOTA` — optional default monthly scan quota per business (default `500`; `0` or `unlimited` disables the default quota). Per-business overrides live in `business_entitlements`.
 
 Add `<your-app-url>/auth/callback` to Supabase Authentication > URL Configuration > Redirect URLs so sign-in works in every environment.
@@ -79,6 +79,8 @@ The SQL files in `supabase/migrations/` apply in filename order:
 15. `0014_marketplace_publishing_reliability.sql`
 16. `0015_saas_production_infrastructure.sql` — entitlements, scan quotas/usage, rate limits, error monitoring
 17. `0016_critical_security_and_quota_fixes.sql` — removes client entitlement/usage writes, adds explicit unlimited quota flag, hardens quota and rate-limit RPCs
+18. `0017_marketplace_readiness.sql` — webhook and sync readiness columns for marketplace connections
+19. `0018_supabase_cron_scheduler.sql` — enables pg_cron + pg_net, stores cron execution logs, and schedules the Vault-backed Supabase Cron jobs
 
 Run the static migration check before deploying:
 

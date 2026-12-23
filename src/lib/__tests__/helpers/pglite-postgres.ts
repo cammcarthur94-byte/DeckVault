@@ -95,10 +95,19 @@ export async function startPglitePostgres(): Promise<PglitePostgresHarness> {
     .sort();
   for (const file of files) {
     const raw = await fs.readFile(path.join(migrationsDir, file), "utf8");
-    const sql = raw.replace(
-      /create extension if not exists "pgcrypto";/gi,
-      "-- pgcrypto skipped in disposable PGlite database (gen_random_uuid is built in)"
-    );
+    const sql = raw
+      .replace(
+        /create extension if not exists "pgcrypto";/gi,
+        "-- pgcrypto skipped in disposable PGlite database (gen_random_uuid is built in)"
+      )
+      .replace(
+        /create extension if not exists pg_cron with schema pg_catalog;/gi,
+        "-- pg_cron skipped in disposable PGlite database"
+      )
+      .replace(
+        /create extension if not exists pg_net with schema extensions;/gi,
+        "-- pg_net skipped in disposable PGlite database"
+      );
     try {
       await db.exec(sql);
     } catch (error) {

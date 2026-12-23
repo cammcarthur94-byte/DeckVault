@@ -91,14 +91,52 @@ Database rollback:
 
 ## 6. Scheduled workers
 
-`vercel.json` schedules:
+Supabase Cron is the primary scheduler. It uses `pg_cron` for timekeeping and `pg_net` for HTTPS requests. The Vercel Cron schedules are removed from `vercel.json` because the Hobby plan rejects non-daily schedules and the live project had no active Vercel Crons.
 
-- `/api/cron/marketplace-sync` every 10 minutes — order sync, inventory sync queue, reconciliation and repair.
-- `/api/cron/scan-jobs` every 2 minutes — processes queued and abandoned scan recognition jobs.
+Migration `0018_supabase_cron_scheduler.sql` creates these named jobs when both Vault secrets exist:
 
-Both require `CRON_SECRET` and accept `Authorization: Bearer <CRON_SECRET>` or `x-cron-secret`. Vercel Cron sends the Bearer header when `CRON_SECRET` is set. Vercel plan limits apply to cron frequency; adjust schedules or use an external scheduler with the same headers if the plan does not allow these intervals.
+| Job name | Schedule | Action |
+|---|---|---|
+| `deckledger-scan-jobs` | `*/2 * * * *` | POST `/api/cron/scan-jobs` |
+| `deckledger-marketplace-sync` | `*/10 * * * *` | POST `/api/cron/marketplace-sync` |
+| `deckledger-cron-log-sync` | `*/2 * * * *` | Copy pg_net results into `cron_execution_log` |
 
-Check worker health after launch by viewing structured logs (`next_request_error`, `background_job_*`, `marketplace_api_*`) and `application_error_events` rows in Supabase.
+Required Supabase Vault secrets:
+
+- `deckledger_app_url` — production HTTPS origin with no trailing slash, for example `https://deckvault-seven.vercel.app`.
+- `deckledger_cron_secret` — the exact value of the production Vercel `CRON_SECRET`.
+
+Add both secrets in Supabase Dashboard > Vault. Never put the secret value in SQL files, source files, or logs. After adding them, apply migration `0018` or run `select public.configure_deckledger_cron_jobs();`. The scheduled command reads Vault at run time, so rotating the secret does not require rescheduling.
+
+Both endpoints keep the existing `CRON_SECRET` check and accept `Authorization: Bearer <CRON_SECRET>` or `x-cron-secret`. Manual requests with the same header still work.
+
+Safety behavior:
+
+- `pg_net` requests use a 90-second timeout. This is below the Vercel function limit and below the scan interval.
+- `cron_execution_log` records every queued request. If a prior run is still queued, or timed out within the last 5 minutes, the next tick is logged as `skipped_overlap` and no second request is sent.
+- Existing retry and stale-job recovery in the endpoints stays active. A failed run is retried by the next scheduled tick. `pg_net` does not retry by itself.
+- Do not expose the `net` or `cron` schemas through the Supabase Data API. pg_net queues the authorization header briefly until it sends the request. Migration `0018` does not change Supabase-managed extension grants.
+- Do not disable Vercel deployment protection. The production custom domain `deckvault-seven.vercel.app` is public and is the URL stored in `deckledger_app_url`.
+
+`cron.job_run_details` shows whether the SQL command queued a request. It does not show the endpoint HTTP result. Check `public.cron_execution_log` and `net._http_response` for the real result:
+
+```sql
+select jobid, jobname, schedule, active
+from cron.job
+order by jobname;
+
+select jobid, status, return_message, start_time, end_time
+from cron.job_run_details
+order by start_time desc
+limit 20;
+
+select created_at, job_name, status, http_status, duration_ms, error_message
+from public.cron_execution_log
+order by created_at desc
+limit 20;
+```
+
+Confirm both jobs have recent runs and both endpoint statuses are `succeeded` before calling Supabase Cron operational.
 
 ## 7. Monitoring and incident checks
 
@@ -108,6 +146,8 @@ Check worker health after launch by viewing structured logs (`next_request_error
   - Application/client errors: `application_error_events` category `application` or `client`
   - Marketplace failures: category `marketplace_api`
   - Background jobs: category `background_job`
+  - Scheduled runs: `cron.job_run_details` and `public.cron_execution_log`
+- Scheduled failures to watch: `cron.job_run_details.status = 'failed'`, missing secrets, HTTP 401/403/404/5xx, `timed_out`, `no_response`, and repeated `skipped_overlap`.
 - Rate-limit errors return HTTP 429 with `code: "RATE_LIMITED"` and `retryAfterSeconds`.
 - Scan quota errors return HTTP 429 with `code: "SCAN_QUOTA_EXCEEDED"` and reset date in `quota.resetsAt`.
 
@@ -123,12 +163,21 @@ select business_id, count(*) as scans_this_month
 from public.scan_usage_events
 where quota_period_start = date_trunc('month', now() at time zone 'UTC')::date
 group by business_id;
+
+select created_at, job_name, status, http_status, error_message
+from public.cron_execution_log
+where status in ('failed', 'timed_out', 'no_response', 'skipped_overlap')
+order by created_at desc
+limit 100;
 ```
 
 ## 8. Production-readiness checklist
 
-- [ ] Migrations 0001–0016 applied; `npm run verify:migrations` passes; `/api/health` is 200 with `ready: true`.
+- [ ] Migrations 0001–0018 applied; `npm run verify:migrations` passes; `/api/health` is 200 with `ready: true`.
 - [ ] Production env vars set, including `DEFAULT_MONTHLY_SCAN_QUOTA` and `CRON_SECRET`; secrets not committed.
+- [ ] Supabase Vault contains `deckledger_app_url` and `deckledger_cron_secret`; neither value is in source or SQL.
+- [ ] Supabase Cron shows both jobs scheduled; `cron.job_run_details` has successful runs; `cron_execution_log` shows HTTP 200 for scan jobs and marketplace sync.
+- [ ] Vercel Cron schedules are absent and no second scheduler is active.
 - [ ] Backup/PITR confirmed and a pre-launch restore drill recorded.
 - [ ] CI passes: migration verification, TypeScript, ESLint, tests, production build.
 - [ ] Scan quota and rate-limit behavior verified in staging, including retry idempotency.
@@ -140,9 +189,9 @@ group by business_id;
 
 ## 9. Known launch blockers / prerequisites
 
-- Hosted Supabase project must have migrations through 0016 applied; this repository cannot apply them automatically.
+- Hosted Supabase project must have migrations through 0018 applied. Migration history must be aligned so future migrations are tracked.
 - Production backups/PITR and storage backup policy must be enabled in Supabase/Vercel before real customer data is accepted.
 - A real billing provider integration is out of scope and not configured; paid plans remain inactive until entitlements and webhook billing are implemented.
 - Multi-instance rate limits require migrations 0015/0016 and a configured server-side `SUPABASE_SECRET_KEY` (or `SUPABASE_SERVICE_ROLE_KEY`); memory fallback is single-instance only.
-- External scheduler/hosting cron limits must be verified; if Vercel plan limits block the configured schedules, configure an external scheduler.
+- Supabase Cron is not operational until both Vault secrets exist, migration 0018 is applied, both scheduled runs return HTTP 200 in `cron_execution_log`, and `vercel.json` has no cron schedules.
 - Live marketplace API credentials and webhook verification must be validated per provider in staging before enabling production sync/publish.

@@ -372,6 +372,34 @@ describe("real PostgreSQL permission security", () => {
     expect(own.rows).toHaveLength(1);
   });
 
+  it("protects cron execution logs from client roles and runs the response sync safely", async () => {
+    const userId = await createUser();
+
+    await expect(
+      harness.withAuth({ role: "anon", userId: null }, (client) =>
+        client.query("select * from public.cron_execution_log")
+      )
+    ).rejects.toMatchObject({ code: "42501" });
+
+    await expect(
+      harness.withAuth({ role: "authenticated", userId }, (client) =>
+        client.query("select * from public.cron_execution_log")
+      )
+    ).rejects.toMatchObject({ code: "42501" });
+
+    const visible = await harness.withAuth({ role: "service_role" }, (client) =>
+      client.query<{ count: number }>(
+        "select count(*)::int as count from public.cron_execution_log"
+      )
+    );
+    expect(visible.rows[0].count).toBe(0);
+
+    const synced = await harness.query<{ updated: number }>(
+      "select public.sync_deckledger_cron_responses() as updated"
+    );
+    expect(Number(synced.rows[0].updated)).toBe(0);
+  });
+
   it("keeps service-role writes, rate-limit RPC, and monitoring functional", async () => {
     const owner = await createUser();
     const businessId = await createBusiness(owner);
