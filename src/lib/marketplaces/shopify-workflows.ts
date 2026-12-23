@@ -2,6 +2,8 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { allocateSharedListingStock } from "@/lib/inventory/listing-allocation";
 import { normalizeShopifyOrder } from "@/lib/inventory/order-events";
 import { processMarketplaceOrder } from "@/lib/inventory/order-processing";
+import { recordInventoryConflict } from "@/lib/inventory/stock";
+import { logEvent } from "@/lib/monitoring/logger";
 import { decryptMarketplaceToken } from "@/lib/marketplaces/crypto";
 import { saveEncryptedCredentials } from "@/lib/marketplaces/credentials";
 import {
@@ -2018,17 +2020,37 @@ export async function syncShopifyInventoryLevels(
         ? available
         : 0;
 
+    const baselineQuantity =
+      row.last_synced_at &&
+      typeof row.quantity === "number" &&
+      Number.isFinite(row.quantity)
+        ? Math.max(0, Math.floor(row.quantity))
+        : null;
     const res = await setShopifyInventoryQuantity(
       ctx.shopDomain,
       ctx.accessToken,
       invItemId,
       locId,
       targetQuantity,
-      fetchImpl
+      fetchImpl,
+      { expectedQuantity: baselineQuantity }
     );
 
     if (res.ok) {
       synced += 1;
+      logEvent("info", "shopify_inventory_synced", {
+        category: "marketplace_api",
+        provider: "shopify",
+        businessId,
+        connectionId,
+        listingId: row.id,
+        sku: row.sku,
+        shopDomain: ctx.shopDomain,
+        updated: res.data?.updated ?? false,
+        skipped: res.data?.skipped ?? false,
+        previousQuantity: res.data?.previousQuantity ?? null,
+        targetQuantity,
+      });
       await supabase
         .from("marketplace_listings")
         .update({
@@ -2072,6 +2094,35 @@ export async function syncShopifyInventoryLevels(
       failed += 1;
       const msg = `${row.sku}: ${res.error?.message || "Sync error"}`;
       errors.push(msg);
+      if (res.error?.code === "SHOPIFY_INVENTORY_CONFLICT") {
+        await recordInventoryConflict(supabase, {
+          businessId,
+          listingId: row.id,
+          connectionId,
+          inventoryItemId: row.inventory_item_id ?? null,
+          conflictType: "quantity_mismatch",
+          severity: "warning",
+          details: {
+            sku: row.sku,
+            shopDomain: ctx.shopDomain,
+            targetQuantity,
+            error: res.error.message,
+            ...(res.error.details ?? {}),
+          },
+        });
+        logEvent("warn", "shopify_inventory_conflict", {
+          category: "marketplace_api",
+          provider: "shopify",
+          businessId,
+          connectionId,
+          listingId: row.id,
+          sku: row.sku,
+          shopDomain: ctx.shopDomain,
+          targetQuantity,
+          message: res.error.message,
+          ...(res.error.details ?? {}),
+        });
+      }
       await supabase
         .from("marketplace_listings")
         .update({ last_error: res.error?.message || "Inventory sync failed" })
@@ -2133,7 +2184,7 @@ export async function syncShopifyListingQuantity(
   const { data: listing, error: listErr } = await supabase
     .from("marketplace_listings")
     .select(
-      "id, sku, external_listing_id, external_product_id, external_variant_id, metadata"
+      "id, sku, inventory_item_id, quantity, last_synced_at, external_listing_id, external_product_id, external_variant_id, metadata"
     )
     .eq("id", params.listingId)
     .eq("business_id", params.businessId)
@@ -2149,6 +2200,9 @@ export async function syncShopifyListingQuantity(
   const row = listing as {
     id: string;
     sku?: string | null;
+    inventory_item_id?: string | null;
+    quantity?: number | null;
+    last_synced_at?: string | null;
     external_listing_id?: string | null;
     external_product_id?: string | null;
     external_variant_id?: string | null;
@@ -2221,15 +2275,51 @@ export async function syncShopifyListingQuantity(
   }
 
   const safeQty = Math.max(0, Math.floor(params.availableQuantity));
+  const baselineQuantity =
+    row.last_synced_at &&
+    typeof row.quantity === "number" &&
+    Number.isFinite(row.quantity)
+      ? Math.max(0, Math.floor(row.quantity))
+      : null;
   const res = await setShopifyInventoryQuantity(
     ctx.shopDomain,
     ctx.accessToken,
     invItemId,
     locId,
     safeQty,
-    params.fetchImpl
+    params.fetchImpl,
+    { expectedQuantity: baselineQuantity }
   );
   if (!res.ok) {
+    if (res.error?.code === "SHOPIFY_INVENTORY_CONFLICT") {
+      await recordInventoryConflict(supabase, {
+        businessId: params.businessId,
+        listingId: params.listingId,
+        connectionId: params.connectionId,
+        inventoryItemId: row.inventory_item_id ?? null,
+        conflictType: "quantity_mismatch",
+        severity: "warning",
+        details: {
+          sku: row.sku ?? null,
+          shopDomain: ctx.shopDomain,
+          targetQuantity: safeQty,
+          error: res.error.message,
+          ...(res.error.details ?? {}),
+        },
+      });
+      logEvent("warn", "shopify_inventory_conflict", {
+        category: "marketplace_api",
+        provider: "shopify",
+        businessId: params.businessId,
+        connectionId: params.connectionId,
+        listingId: params.listingId,
+        sku: row.sku ?? null,
+        shopDomain: ctx.shopDomain,
+        targetQuantity: safeQty,
+        message: res.error.message,
+        ...(res.error.details ?? {}),
+      });
+    }
     return {
       ok: false,
       error:
@@ -2237,6 +2327,20 @@ export async function syncShopifyListingQuantity(
       retryable: res.error?.retryable ?? true,
     };
   }
+
+  logEvent("info", "shopify_inventory_synced", {
+    category: "marketplace_api",
+    provider: "shopify",
+    businessId: params.businessId,
+    connectionId: params.connectionId,
+    listingId: params.listingId,
+    sku: row.sku ?? null,
+    shopDomain: ctx.shopDomain,
+    updated: res.data?.updated ?? false,
+    skipped: res.data?.skipped ?? false,
+    previousQuantity: res.data?.previousQuantity ?? null,
+    targetQuantity: safeQty,
+  });
 
   const nowIso = new Date().toISOString();
   const { error: patchErr } = await supabase

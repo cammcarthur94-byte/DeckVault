@@ -10,6 +10,7 @@ export interface ShopifyApiError {
   code: string;
   message: string;
   retryable: boolean;
+  details?: Record<string, unknown>;
 }
 
 export interface ShopifyApiResult<T> {
@@ -1226,9 +1227,10 @@ export async function createShopifyCardProduct(
     }
   }
 
-  // Activate & set inventory at the selected Shopify location
+  // Activate & set inventory at the selected Shopify location. A product
+  // without its inventory quantity is not a successful publish.
   if (inventoryItemId && input.locationId) {
-    await setShopifyInventoryQuantity(
+    const inventoryRes = await setShopifyInventoryQuantity(
       shopDomain,
       accessToken,
       inventoryItemId,
@@ -1236,6 +1238,22 @@ export async function createShopifyCardProduct(
       input.availableQuantity,
       fetchImpl
     );
+    if (!inventoryRes.ok) {
+      return {
+        ok: false,
+        error: {
+          status: inventoryRes.error?.status ?? 502,
+          code: inventoryRes.error?.code ?? "SHOPIFY_INVENTORY_SET_ERROR",
+          message: `Product was created in Shopify, but its inventory could not be set: ${
+            inventoryRes.error?.message || "Shopify did not confirm the inventory update."
+          }`,
+          retryable: inventoryRes.error?.retryable ?? true,
+          ...(inventoryRes.error?.details
+            ? { details: inventoryRes.error.details }
+            : {}),
+        },
+      };
+    }
   }
 
   return {
@@ -1441,7 +1459,7 @@ export async function updateShopifyCardProduct(
   }
 
   if (resolvedInventoryItemId && input.locationId) {
-    await setShopifyInventoryQuantity(
+    const inventoryRes = await setShopifyInventoryQuantity(
       shopDomain,
       accessToken,
       resolvedInventoryItemId,
@@ -1449,6 +1467,22 @@ export async function updateShopifyCardProduct(
       input.availableQuantity,
       fetchImpl
     );
+    if (!inventoryRes.ok) {
+      return {
+        ok: false,
+        error: {
+          status: inventoryRes.error?.status ?? 502,
+          code: inventoryRes.error?.code ?? "SHOPIFY_INVENTORY_SET_ERROR",
+          message: `Product was updated in Shopify, but its inventory could not be set: ${
+            inventoryRes.error?.message || "Shopify did not confirm the inventory update."
+          }`,
+          retryable: inventoryRes.error?.retryable ?? true,
+          ...(inventoryRes.error?.details
+            ? { details: inventoryRes.error.details }
+            : {}),
+        },
+      };
+    }
   }
 
   return {
@@ -1603,95 +1637,414 @@ export async function archiveShopifyProduct(
   };
 }
 
+interface ShopifyInventoryLevelNode {
+  id: string;
+  location?: { id?: string | null } | null;
+  quantities?: Array<{ name: string; quantity: number | null }> | null;
+}
+
+interface ShopifyInventoryItemState {
+  id: string;
+  tracked: boolean;
+  inventoryLevels?: { nodes?: ShopifyInventoryLevelNode[] | null } | null;
+}
+
+interface ShopifyInventoryState {
+  exists: boolean;
+  tracked: boolean;
+  levelExists: boolean;
+  available: number | null;
+}
+
+async function readShopifyInventoryState(
+  shopDomain: string,
+  accessToken: string,
+  inventoryItemId: string,
+  locationId: string,
+  fetchImpl?: FetchLike
+): Promise<ShopifyApiResult<ShopifyInventoryState>> {
+  const res = await shopifyGraphql<{
+    inventoryItem: ShopifyInventoryItemState | null;
+  }>(
+    shopDomain,
+    accessToken,
+    `query InventoryItemState($id: ID!) {
+      inventoryItem(id: $id) {
+        id
+        tracked
+        inventoryLevels(first: 10) {
+          nodes {
+            id
+            location { id }
+            quantities(names: ["available"]) {
+              name
+              quantity
+            }
+          }
+        }
+      }
+    }`,
+    { id: inventoryItemId },
+    fetchImpl
+  );
+  if (!res.ok) {
+    return {
+      ok: false,
+      error: res.error ?? {
+        status: 502,
+        code: "SHOPIFY_INVENTORY_READ_ERROR",
+        message: "Shopify did not return the current inventory quantity.",
+        retryable: true,
+      },
+    };
+  }
+  const item = res.data?.inventoryItem ?? null;
+  if (!item) {
+    return {
+      ok: true,
+      data: { exists: false, tracked: false, levelExists: false, available: null },
+    };
+  }
+  const levels = item.inventoryLevels?.nodes ?? [];
+  const level = levels.find((node) => node.location?.id === locationId) ?? null;
+  const availableEntry = level?.quantities?.find((entry) => entry.name === "available");
+  return {
+    ok: true,
+    data: {
+      exists: true,
+      tracked: Boolean(item.tracked),
+      levelExists: Boolean(level),
+      available: level
+        ? Math.max(0, Math.floor(Number(availableEntry?.quantity ?? 0) || 0))
+        : null,
+    },
+  };
+}
+
+function inventoryConflictError(params: {
+  targetQuantity: number;
+  expectedQuantity: number | null;
+  observedQuantity: number | null;
+  baselineQuantity?: number | null;
+  message: string;
+}): ShopifyApiError {
+  return {
+    status: 409,
+    code: "SHOPIFY_INVENTORY_CONFLICT",
+    message: params.message,
+    retryable: false,
+    details: {
+      targetQuantity: params.targetQuantity,
+      expectedQuantity: params.expectedQuantity,
+      observedQuantity: params.observedQuantity,
+      baselineQuantity: params.baselineQuantity ?? null,
+    },
+  };
+}
+
+/**
+ * Sets the available quantity for one Shopify inventory item at one location.
+ *
+ * Uses the Admin API 2026-04 compare-and-swap contract:
+ * - reads the current Shopify quantity first and skips the mutation when the
+ *   quantity already matches (no unnecessary updates)
+ * - passes that current quantity as `changeFromQuantity` on each quantity
+ * - passes a stable `@idempotent` key so retries cannot apply the update twice
+ * - reads the item state before enabling tracking or activating the location
+ * - never retries a stale compare-and-swap with a blind overwrite; returns a
+ *   SHOPIFY_INVENTORY_CONFLICT error instead so callers can flag it
+ * - when `options.expectedQuantity` (the last quantity DeckLedger pushed) is
+ *   supplied and Shopify holds a different value, returns a conflict instead
+ *   of overwriting an unexpected external stock change
+ */
 export async function setShopifyInventoryQuantity(
   shopDomain: string,
   accessToken: string,
   inventoryItemId: string,
   locationId: string,
   quantity: number,
-  fetchImpl?: FetchLike
-): Promise<ShopifyApiResult<{ updated: boolean }>> {
+  fetchImpl?: FetchLike,
+  options?: {
+    idempotencyKey?: string;
+    expectedQuantity?: number | null;
+  }
+): Promise<
+  ShopifyApiResult<{
+    updated: boolean;
+    skipped?: boolean;
+    previousQuantity?: number | null;
+    quantity?: number;
+  }>
+> {
   const safeQty = Math.max(0, Math.floor(quantity));
+  const idempotencyKey = options?.idempotencyKey?.trim() || crypto.randomUUID();
+  const expectedBaseline =
+    typeof options?.expectedQuantity === "number" &&
+    Number.isFinite(options.expectedQuantity)
+      ? Math.max(0, Math.floor(options.expectedQuantity))
+      : null;
 
-  // 1. Explicitly ensure inventory tracking is enabled on the Shopify InventoryItem
-  await shopifyGraphql(
+  const initial = await readShopifyInventoryState(
     shopDomain,
     accessToken,
-    `mutation EnableInventoryTracking($id: ID!, $input: InventoryItemInput!) {
-      inventoryItemUpdate(id: $id, input: $input) {
-        inventoryItem { id tracked }
-        userErrors { field message }
-      }
-    }`,
-    { id: inventoryItemId, input: { tracked: true } },
+    inventoryItemId,
+    locationId,
     fetchImpl
   );
+  if (!initial.ok || !initial.data) {
+    return { ok: false, error: initial.error };
+  }
+  if (!initial.data.exists) {
+    return {
+      ok: false,
+      error: {
+        status: 404,
+        code: "SHOPIFY_INVENTORY_ITEM_NOT_FOUND",
+        message: "Shopify inventory item was not found for this listing.",
+        retryable: false,
+      },
+    };
+  }
 
-  // 2. Ensure item is stocked/activated at the location (idempotent in Shopify)
-  await shopifyGraphql(
-    shopDomain,
-    accessToken,
-    `mutation ActivateInventoryAtLocation($inventoryItemId: ID!, $locationId: ID!, $available: Int) {
-      inventoryActivate(inventoryItemId: $inventoryItemId, locationId: $locationId, available: $available) {
-        inventoryLevel { id }
-        userErrors { field message }
-      }
-    }`,
-    { inventoryItemId, locationId, available: safeQty },
-    fetchImpl
-  );
+  // 1. Enable tracking only when Shopify reports it off.
+  if (!initial.data.tracked) {
+    const trackRes = await shopifyGraphql<{
+      inventoryItemUpdate: {
+        inventoryItem: { id: string; tracked: boolean } | null;
+        userErrors: Array<{ field?: string[]; message: string }>;
+      };
+    }>(
+      shopDomain,
+      accessToken,
+      `mutation EnableInventoryTracking($id: ID!, $input: InventoryItemInput!) {
+        inventoryItemUpdate(id: $id, input: $input) {
+          inventoryItem { id tracked }
+          userErrors { field message }
+        }
+      }`,
+      { id: inventoryItemId, input: { tracked: true } },
+      fetchImpl
+    );
+    const trackErrs = trackRes.data?.inventoryItemUpdate?.userErrors ?? [];
+    if (!trackRes.ok || !trackRes.data?.inventoryItemUpdate || trackErrs.length > 0) {
+      return {
+        ok: false,
+        error: {
+          status: 422,
+          code: "SHOPIFY_INVENTORY_TRACKING_ERROR",
+          message:
+            trackErrs.map((e) => e.message).join("; ") ||
+            trackRes.error?.message ||
+            "Shopify did not enable inventory tracking.",
+          retryable: false,
+        },
+      };
+    }
+  }
 
-  // 3. Set exact available quantity from DeckLedger
+  let state = initial.data;
+
+  // 2. Activate the item at the location only when no level exists yet.
+  // The 2026-04 inventoryActivate mutation requires an idempotency key and
+  // preserves existing quantities when `available` is omitted.
+  if (!state.levelExists) {
+    const actRes = await shopifyGraphql<{
+      inventoryActivate: {
+        inventoryLevel: { id: string } | null;
+        userErrors: Array<{ field?: string[]; message: string }>;
+      };
+    }>(
+      shopDomain,
+      accessToken,
+      `mutation ActivateInventoryAtLocation($inventoryItemId: ID!, $locationId: ID!, $idempotencyKey: String!) {
+        inventoryActivate(inventoryItemId: $inventoryItemId, locationId: $locationId) @idempotent(key: $idempotencyKey) {
+          inventoryLevel { id }
+          userErrors { field message }
+        }
+      }`,
+      {
+        inventoryItemId,
+        locationId,
+        idempotencyKey: `${idempotencyKey}:activate`,
+      },
+      fetchImpl
+    );
+    const actErrs = actRes.data?.inventoryActivate?.userErrors ?? [];
+    if (!actRes.ok || !actRes.data?.inventoryActivate || actErrs.length > 0) {
+      return {
+        ok: false,
+        error: {
+          status: 422,
+          code: "SHOPIFY_INVENTORY_ACTIVATE_ERROR",
+          message:
+            actErrs.map((e) => e.message).join("; ") ||
+            actRes.error?.message ||
+            "Shopify did not activate the inventory item at this location.",
+          retryable: false,
+        },
+      };
+    }
+    const reread = await readShopifyInventoryState(
+      shopDomain,
+      accessToken,
+      inventoryItemId,
+      locationId,
+      fetchImpl
+    );
+    if (!reread.ok || !reread.data) {
+      return { ok: false, error: reread.error };
+    }
+    state = reread.data;
+    if (!state.levelExists || state.available === null) {
+      return {
+        ok: false,
+        error: {
+          status: 422,
+          code: "SHOPIFY_INVENTORY_LEVEL_MISSING",
+          message: "Shopify did not return an inventory level after activation.",
+          retryable: true,
+        },
+      };
+    }
+  }
+
+  const currentQty = state.available ?? 0;
+  if (currentQty === safeQty) {
+    return {
+      ok: true,
+      data: {
+        updated: false,
+        skipped: true,
+        previousQuantity: currentQty,
+        quantity: safeQty,
+      },
+    };
+  }
+
+  // Never overwrite a quantity that differs from the last value DeckLedger
+  // pushed to Shopify. The next sync reads fresh data, and a real external
+  // change stays visible as an open conflict until resolved.
+  if (expectedBaseline !== null && currentQty !== expectedBaseline) {
+    return {
+      ok: false,
+      error: inventoryConflictError({
+        targetQuantity: safeQty,
+        expectedQuantity: currentQty,
+        observedQuantity: currentQty,
+        baselineQuantity: expectedBaseline,
+        message: `Shopify quantity changed outside DeckLedger (last synced ${expectedBaseline}, found ${currentQty}). DeckLedger did not overwrite it.`,
+      }),
+    };
+  }
+
+  // 3. Set the exact available quantity with compare-and-swap protection and
+  // an idempotency key so retries cannot apply the same adjustment twice.
   const setRes = await shopifyGraphql<{
     inventorySetQuantities: {
       inventoryAdjustmentGroup: { createdAt: string; reason: string } | null;
-      userErrors: Array<{ field?: string[]; message: string }>;
+      userErrors: Array<{ field?: string[]; message: string; code?: string | null }>;
     };
   }>(
     shopDomain,
     accessToken,
-    `mutation SetCardInventory($input: InventorySetQuantitiesInput!) {
-      inventorySetQuantities(input: $input) {
+    `mutation SetCardInventory($input: InventorySetQuantitiesInput!, $idempotencyKey: String!) {
+      inventorySetQuantities(input: $input) @idempotent(key: $idempotencyKey) {
         inventoryAdjustmentGroup {
           createdAt
           reason
         }
-        userErrors { field message }
+        userErrors { field message code }
       }
     }`,
     {
       input: {
         name: "available",
         reason: "correction",
-        ignoreCompareQuantity: true,
         quantities: [
           {
             inventoryItemId,
             locationId,
             quantity: safeQty,
+            changeFromQuantity: currentQty,
           },
         ],
       },
+      idempotencyKey,
     },
     fetchImpl
   );
 
   if (!setRes.ok || !setRes.data?.inventorySetQuantities) {
-    return { ok: false, error: setRes.error };
+    return {
+      ok: false,
+      error: setRes.error ?? {
+        status: 502,
+        code: "SHOPIFY_INVENTORY_SET_ERROR",
+        message: "Shopify did not confirm the inventory update.",
+        retryable: true,
+      },
+    };
   }
   const errs = setRes.data.inventorySetQuantities.userErrors ?? [];
   if (errs.length > 0) {
+    const stale = errs.some(
+      (e) =>
+        e.code === "CHANGE_FROM_QUANTITY_STALE" ||
+        /change.?from.?quantity|stale/i.test(e.message ?? "")
+    );
+    if (stale) {
+      const reread = await readShopifyInventoryState(
+        shopDomain,
+        accessToken,
+        inventoryItemId,
+        locationId,
+        fetchImpl
+      );
+      const observed =
+        reread.ok && reread.data?.levelExists ? reread.data.available : null;
+      if (observed === safeQty) {
+        return {
+          ok: true,
+          data: {
+            updated: false,
+            skipped: true,
+            previousQuantity: currentQty,
+            quantity: safeQty,
+          },
+        };
+      }
+      return {
+        ok: false,
+        error: inventoryConflictError({
+          targetQuantity: safeQty,
+          expectedQuantity: currentQty,
+          observedQuantity: observed,
+          message: `Shopify inventory changed during sync (expected ${currentQty}, found ${observed ?? "unknown"}). DeckLedger did not overwrite it.`,
+        }),
+      };
+    }
+    const retryable = errs.some(
+      (e) => e.code === "IDEMPOTENCY_CONCURRENT_REQUEST"
+    );
     return {
       ok: false,
       error: {
         status: 422,
         code: "SHOPIFY_INVENTORY_SET_ERROR",
         message: errs.map((e) => e.message).join("; "),
-        retryable: false,
+        retryable,
       },
     };
   }
-  return { ok: true, data: { updated: true } };
+  return {
+    ok: true,
+    data: {
+      updated: true,
+      skipped: false,
+      previousQuantity: currentQty,
+      quantity: safeQty,
+    },
+  };
 }
 
 export async function fetchShopifyOrders(
