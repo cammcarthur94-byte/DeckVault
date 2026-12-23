@@ -102,6 +102,19 @@ interface EbaySettingsPanelProps {
   onConnectionChanged: () => void;
 }
 
+interface EbayReadinessState {
+  readyForPublishing: boolean;
+  environment: "sandbox" | "production";
+  checks: Array<{
+    id: string;
+    label: string;
+    status: "pass" | "warning" | "fail";
+    detail: string;
+  }>;
+  blockers: string[];
+  setupInstructions: string[];
+}
+
 const PRICING_STRATEGIES: Array<{
   value: SellingProfilePricingStrategy;
   label: string;
@@ -145,6 +158,7 @@ export function EbaySettingsPanel({
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [notOptedInBanner, setNotOptedInBanner] = useState(false);
+  const [readiness, setReadiness] = useState<EbayReadinessState | null>(null);
 
   // Policies tab filters
   const [policyMarketplace, setPolicyMarketplace] = useState<string>(
@@ -229,8 +243,23 @@ export function EbaySettingsPanel({
   const [confirmDisconnectOpen, setConfirmDisconnectOpen] = useState(false);
   const [confirmRemoveOpen, setConfirmRemoveOpen] = useState(false);
 
+  const loadReadiness = useCallback(async () => {
+    try {
+      const res = await fetch(
+        `/api/marketplaces/ebay/readiness?connectionId=${initialConnection.id}`
+      );
+      if (res.ok) {
+        const json = await res.json();
+        if (json.readiness) setReadiness(json.readiness);
+      }
+    } catch {
+      // Readiness is advisory here; the server still blocks invalid publishes.
+    }
+  }, [initialConnection.id]);
+
   const loadDetails = useCallback(async () => {
     try {
+      void loadReadiness();
       const res = await fetch(`/api/marketplaces/${initialConnection.id}`);
       if (res.ok) {
         const json = await res.json();
@@ -243,10 +272,13 @@ export function EbaySettingsPanel({
     } finally {
       setLoading(false);
     }
-  }, [initialConnection.id]);
+  }, [initialConnection.id, loadReadiness]);
 
   useEffect(() => {
     let cancelled = false;
+    Promise.resolve().then(() => {
+      if (!cancelled) void loadReadiness();
+    });
     fetch(`/api/marketplaces/${initialConnection.id}`)
       .then((res) => (res.ok ? res.json() : null))
       .then((json) => {
@@ -263,7 +295,7 @@ export function EbaySettingsPanel({
     return () => {
       cancelled = true;
     };
-  }, [initialConnection.id]);
+  }, [initialConnection.id, loadReadiness]);
 
   const enabledMarketplaces = useMemo(() => {
     const list = connection.enabled_marketplaces ?? [];
@@ -871,7 +903,8 @@ export function EbaySettingsPanel({
         subtitle={`eBay · ${getEbayMarketplaceInfo(connection.region).label}`}
         badges={[
           {
-            label: connection.environment || "sandbox",
+            label:
+              (connection.environment || readiness?.environment || "sandbox"),
             variant: "outline",
             uppercase: true,
           },
@@ -1028,6 +1061,85 @@ export function EbaySettingsPanel({
                       Configure Selling Profiles
                     </Button>
                   </div>
+                </CardContent>
+              </Card>
+
+              <Card className="shadow-xs lg:col-span-2">
+                <CardHeader className="pb-2">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <CardTitle className="text-sm">
+                        eBay Publishing Readiness
+                      </CardTitle>
+                      <CardDescription className="text-xs">
+                        Publishing stays disabled until OAuth, callback URLs,
+                        account deletion, business policies, and merchant
+                        location are all valid.
+                      </CardDescription>
+                    </div>
+                    {readiness && (
+                      <Badge
+                        variant="outline"
+                        className={cn(
+                          "text-[10px]",
+                          readiness.readyForPublishing
+                            ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                            : "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300"
+                        )}
+                      >
+                        {readiness.readyForPublishing
+                          ? "Ready to publish"
+                          : "Publishing disabled"}
+                      </Badge>
+                    )}
+                  </div>
+                </CardHeader>
+                <CardContent className="space-y-3 text-xs">
+                  {!readiness ? (
+                    <p className="text-muted-foreground">
+                      Loading eBay readiness...
+                    </p>
+                  ) : (
+                    <>
+                      <ul className="grid gap-2 md:grid-cols-2">
+                        {readiness.checks.map((check) => (
+                          <li
+                            key={check.id}
+                            className={cn(
+                              "rounded-lg border p-2.5",
+                              check.status === "pass"
+                                ? "border-emerald-500/25 bg-emerald-500/5"
+                                : check.status === "fail"
+                                  ? "border-destructive/30 bg-destructive/5"
+                                  : "border-amber-500/30 bg-amber-500/5"
+                            )}
+                          >
+                            <p className="flex items-center gap-1.5 font-medium">
+                              {check.status === "pass" ? (
+                                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+                              ) : (
+                                <AlertTriangle className="h-3.5 w-3.5 text-amber-600" />
+                              )}
+                              {check.label}
+                            </p>
+                            <p className="mt-1 text-[11px] text-muted-foreground">
+                              {check.detail}
+                            </p>
+                          </li>
+                        ))}
+                      </ul>
+                      {readiness.setupInstructions.length > 0 && (
+                        <div className="rounded-lg border bg-muted/20 p-3">
+                          <p className="font-medium">Setup steps</p>
+                          <ol className="mt-1.5 list-decimal space-y-1 pl-4 text-[11px] text-muted-foreground">
+                            {readiness.setupInstructions.map((step, index) => (
+                              <li key={`${index}-${step}`}>{step}</li>
+                            ))}
+                          </ol>
+                        </div>
+                      )}
+                    </>
+                  )}
                 </CardContent>
               </Card>
 

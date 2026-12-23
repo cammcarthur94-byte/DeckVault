@@ -10,6 +10,12 @@ import { DEFAULT_USER_PREFERENCES } from "@/lib/settings/preferences";
 import { SettingsWorkspace } from "@/components/settings/settings-workspace";
 import { PageLoadingSkeleton } from "@/components/shared/loading-skeleton";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import {
+  defaultEntitlement,
+  getScanQuotaPeriod,
+  getScanUsageSummary,
+  type ScanUsageSummary,
+} from "@/lib/entitlements";
 
 export const metadata = {
   title: "Settings",
@@ -45,16 +51,13 @@ async function SettingsContent() {
   const supabase = await createSupabaseServerClient();
   const businessId = tenant.activeBusiness.id;
   const now = new Date();
-  const monthStart = new Date(
-    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)
-  ).toISOString();
   const monthLabel = new Intl.DateTimeFormat("en-US", {
     month: "long",
     year: "numeric",
     timeZone: "UTC",
   }).format(now);
 
-  const [locationsResult, scansResult, connectionsResult, authResult, membersResult] =
+  const [locationsResult, usageResult, connectionsResult, authResult, membersResult] =
     await Promise.all([
       supabase
         ? supabase
@@ -65,12 +68,25 @@ async function SettingsContent() {
             .order("path", { ascending: true })
         : Promise.resolve({ data: [] }),
       supabase
-        ? supabase
-            .from("scan_items")
-            .select("id", { count: "exact", head: true })
-            .eq("business_id", businessId)
-            .gte("created_at", monthStart)
-        : Promise.resolve({ count: 0 }),
+        ? getScanUsageSummary(supabase, {
+            businessId,
+            userId: tenant.user.id,
+            now,
+          })
+        : Promise.resolve({
+            summary: {
+              businessId,
+              userId: tenant.user.id,
+              periodStart: getScanQuotaPeriod(now).periodStart,
+              resetsAt: getScanQuotaPeriod(now).resetsAt,
+              used: 0,
+              userUsed: 0,
+              quota: defaultEntitlement(businessId).monthlyScanQuota,
+              remaining: defaultEntitlement(businessId).monthlyScanQuota,
+              quotaExceeded: false,
+              plan: defaultEntitlement(businessId),
+            } satisfies ScanUsageSummary,
+          }),
       supabase
         ? supabase
             .from("marketplace_connections")
@@ -174,7 +190,7 @@ async function SettingsContent() {
       }
       connectedProviders={Array.from(providers)}
       hasEmailIdentity={hasEmailIdentity}
-      scansThisMonth={scansResult.count ?? 0}
+      scanUsage={usageResult.summary}
       connectedMarketplaces={connectionsResult.count ?? 0}
       monthLabel={monthLabel}
       teamMembers={teamMembers}

@@ -310,13 +310,17 @@ export function SquareSettingsPanel({
         connection={connection}
         title={connection.account_identifier || "Square Merchant"}
         subtitle={`Square · ${connection.region || "US"} · ${connection.currency || "USD"}`}
-        badges={[
-          {
-            label: connection.environment || "sandbox",
-            variant: "outline",
-            uppercase: true,
-          },
-        ]}
+        badges={
+          connection.environment
+            ? [
+                {
+                  label: connection.environment,
+                  variant: "outline",
+                  uppercase: true,
+                },
+              ]
+            : undefined
+        }
         exportCsvHref="/api/listings/export?provider=square"
         externalHref={{
           href: "https://squareup.com/dashboard/items/library",

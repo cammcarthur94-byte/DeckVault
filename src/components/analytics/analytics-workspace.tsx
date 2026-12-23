@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   AreaChart,
@@ -30,7 +30,10 @@ import {
   type InventoryValuationMode,
 } from "@/lib/analytics/reports";
 import { SUPPORTED_GAMES } from "@/lib/config/games";
-import { summarizeInventory } from "@/lib/inventory/selectors";
+import {
+  pickInventoryDisplayCurrency,
+  summarizeInventory,
+} from "@/lib/inventory/selectors";
 import { MetricCard } from "@/components/shared/metric-card";
 import { EmptyState } from "@/components/shared/empty-state";
 import { StatusBadge } from "@/components/shared/status-badge";
@@ -167,6 +170,8 @@ function formatSyncTime(iso: string | null): string {
     day: "numeric",
     hour: "numeric",
     minute: "2-digit",
+    timeZone: "UTC",
+    timeZoneName: "short",
   });
 }
 
@@ -184,7 +189,11 @@ export function AnalyticsWorkspace({
   const [range, setRange] = useState<RangeKey>("all");
   const [customFrom, setCustomFrom] = useState("");
   const [customTo, setCustomTo] = useState("");
-  const [currency, setCurrency] = useState(baseCurrency.toUpperCase());
+  const defaultCurrency = useMemo(
+    () => pickInventoryDisplayCurrency(baseCurrency, inventory, orders),
+    [baseCurrency, inventory, orders]
+  );
+  const [currency, setCurrency] = useState(() => defaultCurrency.toUpperCase());
   const [marketplace, setMarketplace] = useState("all");
   const [game, setGame] = useState("all");
   const [setFilter, setSetFilter] = useState("all");
@@ -194,18 +203,23 @@ export function AnalyticsWorkspace({
     useState<InventoryValuationMode>("market");
   const [trendChartType, setTrendChartType] = useState<TrendChartType>("area");
   const [trendMetric, setTrendMetric] = useState<"revenue" | "orders">("revenue");
-  const [savedFilters, setSavedFilters] = useState<SavedAnalyticsFilter[]>(() => {
-    if (typeof window === "undefined") return [];
-    try {
-      const raw = window.localStorage.getItem(SAVED_FILTERS_KEY);
-      if (!raw) return [];
-      const parsed = JSON.parse(raw) as SavedAnalyticsFilter[];
-      return Array.isArray(parsed) ? parsed.slice(0, 20) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [savedFilters, setSavedFilters] = useState<SavedAnalyticsFilter[]>([]);
   const [saveName, setSaveName] = useState("");
+
+  // Read browser storage after mount so server and client render the same HTML.
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      try {
+        const raw = window.localStorage.getItem(SAVED_FILTERS_KEY);
+        if (!raw) return;
+        const parsed = JSON.parse(raw) as SavedAnalyticsFilter[];
+        if (Array.isArray(parsed)) setSavedFilters(parsed.slice(0, 20));
+      } catch {
+        // Ignore malformed or unavailable storage.
+      }
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   function persistSavedFilters(next: SavedAnalyticsFilter[]) {
     setSavedFilters(next);
@@ -277,9 +291,10 @@ export function AnalyticsWorkspace({
   }, [range, customFrom, customTo]);
 
   const { filteredInventory, filteredOrders, filteredScans } = useMemo(() => {
+    const selectedCurrency = currency.toUpperCase();
     const inv = inventory.filter((row) => {
-      const rowCurrency = (row.currency || baseCurrency).toUpperCase();
-      if (rowCurrency !== currency) return false;
+      const rowCurrency = (row.currency || baseCurrency).trim().toUpperCase();
+      if (rowCurrency !== selectedCurrency) return false;
       if (game !== "all" && row.game_slug !== game) return false;
       if (setFilter !== "all" && (row.set_name ?? "") !== setFilter) return false;
       if (rarityFilter !== "all" && (row.rarity ?? "") !== rarityFilter) return false;
@@ -287,8 +302,8 @@ export function AnalyticsWorkspace({
       return true;
     });
     const ords = orders.filter((row) => {
-      const rowCurrency = (row.currency || baseCurrency).toUpperCase();
-      if (rowCurrency !== currency) return false;
+      const rowCurrency = (row.currency || baseCurrency).trim().toUpperCase();
+      if (rowCurrency !== selectedCurrency) return false;
       if (marketplace !== "all" && row.marketplace.toUpperCase() !== marketplace) return false;
       if (bounds.start || bounds.end) {
         const date = new Date(row.order_date);
@@ -386,7 +401,7 @@ export function AnalyticsWorkspace({
 
   const filtersActive =
     range !== "all" ||
-    currency !== baseCurrency.toUpperCase() ||
+    currency !== defaultCurrency ||
     marketplace !== "all" ||
     game !== "all" ||
     setFilter !== "all" ||
@@ -397,7 +412,7 @@ export function AnalyticsWorkspace({
     setRange("all");
     setCustomFrom("");
     setCustomTo("");
-    setCurrency(baseCurrency.toUpperCase());
+    setCurrency(defaultCurrency);
     setMarketplace("all");
     setGame("all");
     setSetFilter("all");
@@ -430,7 +445,7 @@ export function AnalyticsWorkspace({
     setRange(entry.range);
     setCustomFrom(entry.customFrom || "");
     setCustomTo(entry.customTo || "");
-    setCurrency(entry.currency || baseCurrency.toUpperCase());
+    setCurrency((entry.currency || baseCurrency).toUpperCase());
     setMarketplace(entry.marketplace || "all");
     setGame(entry.game || "all");
     setSetFilter(entry.setFilter || "all");
@@ -831,7 +846,7 @@ export function AnalyticsWorkspace({
       <div
         role="tablist"
         aria-label="Analytics sections"
-        className="flex gap-1 overflow-x-auto rounded-lg border bg-muted/30 p-1"
+        className="grid grid-cols-3 gap-1 rounded-lg border bg-muted/30 p-1 sm:flex"
       >
         {TABS.map((tab) => (
           <button
@@ -841,7 +856,7 @@ export function AnalyticsWorkspace({
             aria-selected={activeTab === tab.id}
             onClick={() => setActiveTab(tab.id)}
             className={cn(
-              "shrink-0 rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
+              "w-full shrink-0 rounded-md px-3 py-1.5 text-center text-xs font-medium transition-colors sm:w-auto",
               activeTab === tab.id
                 ? "bg-background text-foreground shadow-xs"
                 : "text-muted-foreground hover:text-foreground"
@@ -1155,14 +1170,18 @@ export function AnalyticsWorkspace({
             <MetricCard
               compact
               label="Revenue"
-              value={formatKpiMoney(report.salesTotals.totalRevenue, currency)}
+              value={
+                hasSales
+                  ? formatKpiMoney(report.salesTotals.totalRevenue, currency)
+                  : "—"
+              }
               subtext={
                 report.salesTotals.averageOrderValue !== null
                   ? `${report.salesTotals.completedOrders} orders · AOV ${formatKpiMoney(report.salesTotals.averageOrderValue, currency)}`
-                  : "No orders in range"
+                  : "No completed orders in range"
               }
               icon={<TrendingUp className="h-3.5 w-3.5" />}
-              tone="success"
+              tone={hasSales ? "success" : "default"}
             />
             <MetricCard
               compact
@@ -1239,16 +1258,20 @@ export function AnalyticsWorkspace({
             <MetricCard
               compact
               label="Revenue"
-              value={formatKpiMoney(report.salesTotals.totalRevenue, currency)}
+              value={
+                hasSales
+                  ? formatKpiMoney(report.salesTotals.totalRevenue, currency)
+                  : "—"
+              }
               subtext={`${report.salesTotals.completedOrders} completed order${report.salesTotals.completedOrders === 1 ? "" : "s"}`}
               icon={<TrendingUp className="h-3.5 w-3.5" />}
-              tone="success"
+              tone={hasSales ? "success" : "default"}
             />
             <MetricCard
               compact
               label="Average Order Value"
               value={formatKpiMoney(report.salesTotals.averageOrderValue, currency)}
-              subtext="Excludes canceled orders"
+              subtext="Completed and shipped orders only"
               icon={<ShoppingCart className="h-3.5 w-3.5" />}
             />
             <MetricCard

@@ -50,6 +50,7 @@ export async function GET(
     jobsRes,
     conflictsRes,
     logsRes,
+    syncRunsRes,
   ] = await Promise.all([
     supabase
       .from("marketplace_listings")
@@ -88,6 +89,15 @@ export async function GET(
       .eq("connection_id", connectionId)
       .order("started_at", { ascending: false })
       .limit(50),
+    supabase
+      .from("marketplace_sync_jobs")
+      .select(
+        "id, job_type, status, attempts, summary, error_message, started_at, completed_at, created_at"
+      )
+      .eq("business_id", businessId)
+      .eq("connection_id", connectionId)
+      .order("created_at", { ascending: false })
+      .limit(25),
   ]);
 
   if (listingsRes.error) {
@@ -130,6 +140,8 @@ export async function GET(
     syncJobs: jobsRes.error ? [] : jobsRes.data ?? [],
     conflicts: conflictsRes.error ? [] : conflictsRes.data ?? [],
     syncLogs: logsRes.error ? [] : logsRes.data ?? [],
+    syncRuns: syncRunsRes.error ? [] : syncRunsRes.data ?? [],
+    ...(syncRunsRes.error ? { syncRunsWarning: syncRunsRes.error.message } : {}),
     listingLimitStatus,
   });
 }

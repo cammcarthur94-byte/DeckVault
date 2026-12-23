@@ -7,9 +7,11 @@ import {
 } from "@/lib/marketplaces/shopify";
 import {
   processShopifyOrderPayload,
+  recordShopifyWebhookDelivery,
   syncShopifyOrdersToDb,
 } from "@/lib/marketplaces/shopify-workflows";
 import { processInventorySyncQueue } from "@/lib/inventory/sync-worker";
+import { recordOperationalError } from "@/lib/monitoring/logger";
 
 function getServiceSupabase() {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -95,6 +97,11 @@ export async function POST(request: Request) {
         .from("marketplace_credentials")
         .delete()
         .eq("connection_id", conn.id);
+      await recordShopifyWebhookDelivery(supabase, {
+        businessId: conn.business_id,
+        connectionId: conn.id,
+        topic,
+      });
       results.push({ connectionId: conn.id, uninstalled: true });
       continue;
     }
@@ -114,6 +121,26 @@ export async function POST(request: Request) {
         direct && direct.ok
           ? direct
           : await syncShopifyOrdersToDb(supabase, conn.business_id, conn.id);
+      if (!orderResult.ok) {
+        await recordOperationalError(
+          {
+            category: "webhook",
+            event: "shopify_webhook_order_processing_failed",
+            message: orderResult.error || "Shopify webhook order processing failed.",
+            businessId: conn.business_id,
+            connectionId: conn.id,
+            provider: "shopify",
+            metadata: { topic, shopDomain },
+          },
+          supabase
+        );
+      } else {
+        await recordShopifyWebhookDelivery(supabase, {
+          businessId: conn.business_id,
+          connectionId: conn.id,
+          topic,
+        });
+      }
       const queue = await processInventorySyncQueue(supabase, {
         businessId: conn.business_id,
         limit: 25,
@@ -135,6 +162,26 @@ export async function POST(request: Request) {
         conn.business_id,
         conn.id
       );
+      if (!orderResult.ok) {
+        await recordOperationalError(
+          {
+            category: "webhook",
+            event: "shopify_webhook_refund_processing_failed",
+            message: orderResult.error || "Shopify webhook refund processing failed.",
+            businessId: conn.business_id,
+            connectionId: conn.id,
+            provider: "shopify",
+            metadata: { topic, shopDomain },
+          },
+          supabase
+        );
+      } else {
+        await recordShopifyWebhookDelivery(supabase, {
+          businessId: conn.business_id,
+          connectionId: conn.id,
+          topic,
+        });
+      }
       const queue = await processInventorySyncQueue(supabase, {
         businessId: conn.business_id,
         limit: 25,

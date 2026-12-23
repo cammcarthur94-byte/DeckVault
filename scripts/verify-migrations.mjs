@@ -1,0 +1,96 @@
+import { promises as fs } from "node:fs";
+import path from "node:path";
+
+const migrationsDir = path.resolve(process.cwd(), "supabase", "migrations");
+const entries = (await fs.readdir(migrationsDir))
+  .filter((name) => name.endsWith(".sql"))
+  .sort();
+
+const errors = [];
+const requiredMigration = "0015_saas_production_infrastructure.sql";
+const correctiveMigration = "0016_critical_security_and_quota_fixes.sql";
+
+if (entries.length === 0) {
+  errors.push("No migration files found.");
+}
+
+for (const name of entries) {
+  if (!/^\d{4}_[a-z0-9_]+\.sql$/.test(name)) {
+    errors.push(`Invalid migration filename: ${name}`);
+  }
+  const sql = await fs.readFile(path.join(migrationsDir, name), "utf8");
+  if (!sql.trim()) {
+    errors.push(`Migration is empty: ${name}`);
+  }
+  const dollarQuotes = (sql.match(/\$\$/g) ?? []).length;
+  if (dollarQuotes % 2 !== 0) {
+    errors.push(`Unbalanced $$ function delimiters in ${name}`);
+  }
+  if (/\b(drop\s+table|truncate\s+table)\b/i.test(sql)) {
+    errors.push(`Destructive table statement found in ${name}; use a forward-safe migration.`);
+  }
+}
+
+if (!entries.includes(requiredMigration)) {
+  errors.push(`Missing required migration: ${requiredMigration}`);
+} else {
+  const sql = await fs.readFile(path.join(migrationsDir, requiredMigration), "utf8");
+  const requiredSnippets = [
+    "create table if not exists public.business_entitlements",
+    "create table if not exists public.scan_usage_events",
+    "create table if not exists public.api_rate_limits",
+    "create table if not exists public.application_error_events",
+    "create or replace function public.consume_scan_usage",
+    "create or replace function public.consume_rate_limit",
+    "unique (business_id, idempotency_key)",
+    "enable row level security",
+  ];
+  for (const snippet of requiredSnippets) {
+    if (!sql.toLowerCase().includes(snippet.toLowerCase())) {
+      errors.push(`${requiredMigration} is missing required statement: ${snippet}`);
+    }
+  }
+  const canonicalTables = [
+    "public.business_entitlements",
+    "public.scan_usage_events",
+    "public.api_rate_limits",
+    "public.application_error_events",
+  ];
+  for (const table of canonicalTables) {
+    if (!new RegExp(table.replace(".", "\\."), "i").test(sql)) {
+      errors.push(`Missing table definition reference: ${table}`);
+    }
+  }
+}
+
+if (!entries.includes(correctiveMigration)) {
+  errors.push(`Missing required corrective migration: ${correctiveMigration}`);
+} else {
+  const sql = await fs.readFile(path.join(migrationsDir, correctiveMigration), "utf8");
+  const requiredSnippets = [
+    "add column if not exists unlimited_scans boolean not null default false",
+    "business_entitlements_scan_quota_explicit",
+    'drop policy if exists "business_entitlements_owner_update"',
+    'drop policy if exists "scan_usage_events_owner_delete"',
+    "revoke select, insert, update, delete, truncate",
+    "grant select on public.business_entitlements to authenticated",
+    "grant all on public.business_entitlements to service_role",
+    "p_default_unlimited boolean",
+    "to service_role;",
+  ];
+  for (const snippet of requiredSnippets) {
+    if (!sql.toLowerCase().includes(snippet.toLowerCase())) {
+      errors.push(`${correctiveMigration} is missing required statement: ${snippet}`);
+    }
+  }
+}
+
+if (errors.length > 0) {
+  console.error("Migration verification failed:");
+  for (const error of errors) console.error(`- ${error}`);
+  process.exit(1);
+}
+
+console.log(
+  `Migration verification passed: ${entries.length} files, canonical ${entries[0]} .. ${entries[entries.length - 1]}.`
+);

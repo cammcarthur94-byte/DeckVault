@@ -5,26 +5,37 @@ import { processMarketplaceOrder } from "@/lib/inventory/order-processing";
 import { decryptMarketplaceToken } from "@/lib/marketplaces/crypto";
 import { saveEncryptedCredentials } from "@/lib/marketplaces/credentials";
 import {
+  SHOPIFY_REQUIRED_WEBHOOK_TOPICS,
   buildShopifyCardProductPayload,
+  evaluateShopifyWebhookRegistrations,
+  getMissingShopifyScopes,
+  getShopifyConfig,
+  parseShopifyScopes,
   type DeckLedgerCardForShopify,
   type ShopifyCardProductPayload,
+  type ShopifyWebhookRegistrationStatus,
 } from "@/lib/marketplaces/shopify";
 import type { CustomListingTemplateOverrides } from "@/lib/marketplaces/listing-templates";
 import {
   createShopifyCardProduct,
+  createShopifyWebhookSubscription,
+  fetchShopifyAccessScopes,
   fetchShopifyLocations,
   fetchShopifyOrders,
   fetchShopifyProductMapping,
   fetchShopifyPublications,
   fetchShopifyShopInfo,
+  fetchShopifyWebhookSubscriptions,
   findShopifyProductBySku,
   publishShopifyProductToPublications,
   refreshShopifyAccessToken,
   setShopifyInventoryQuantity,
   updateShopifyCardProduct,
+  updateShopifyWebhookSubscription,
   type FetchLike,
   type ShopifyLocation,
   type ShopifyPublication,
+  type ShopifyWebhookSubscription,
 } from "@/lib/marketplaces/shopify-api";
 
 function plainTextToShopifyHtml(text: string): string {
@@ -241,7 +252,12 @@ export async function getValidShopifyConnection(
       accessToken: refreshed.data.access_token,
       refreshToken: refreshed.data.refresh_token ?? refreshToken,
       tokenType: "ShopifyOfflineExpiring",
-      scopes: Array.isArray(cred.scopes) ? cred.scopes : [],
+      scopes:
+        refreshed.data.scope && refreshed.data.scope.trim().length > 0
+          ? parseShopifyScopes(refreshed.data.scope)
+          : Array.isArray(cred.scopes)
+            ? cred.scopes
+            : [],
       accessTokenExpiresInSec: refreshed.data.expires_in ?? 3600,
       refreshTokenExpiresInSec:
         refreshed.data.refresh_token_expires_in ?? null,
@@ -362,6 +378,300 @@ export async function syncShopifyStoreAndLocations(
     publicationsScopeMissing,
     defaultLocationId,
   };
+}
+
+export interface ShopifyScopeVerification {
+  verified: boolean;
+  verifiedAt: string | null;
+  grantedScopes: string[];
+  missingScopes: string[];
+  error: string | null;
+}
+
+export interface ShopifyWebhookVerification {
+  verified: boolean;
+  verifiedAt: string | null;
+  callbackUrl: string;
+  requiredTopics: string[];
+  registeredTopics: string[];
+  missingTopics: string[];
+  mismatchedTopics: ShopifyWebhookRegistrationStatus["mismatchedTopics"];
+  subscriptions: ShopifyWebhookSubscription[];
+  error: string | null;
+}
+
+export interface ShopifyReadinessResult {
+  ok: boolean;
+  shopDomain?: string;
+  callbackUrl: string;
+  scopes: ShopifyScopeVerification;
+  webhooks: ShopifyWebhookVerification;
+  registeredTopics: string[];
+  updatedTopics: string[];
+  errors: string[];
+  persisted: boolean;
+  error?: string;
+}
+
+/**
+ * Verifies granted OAuth scopes and actual webhook registrations through the
+ * Shopify Admin API. When registerMissing is true, it creates missing required
+ * webhook subscriptions and updates subscriptions that point at the wrong URL.
+ * It never creates connections, products, or listings.
+ */
+export async function verifyShopifyConnectionReadiness(
+  supabase: SupabaseClient,
+  businessId: string,
+  connectionId: string,
+  options: { registerMissing?: boolean; fetchImpl?: FetchLike } = {}
+): Promise<ShopifyReadinessResult> {
+  const nowIso = new Date().toISOString();
+  const cfg = getShopifyConfig();
+  const defaultWebhookStatus = (error: string): ShopifyWebhookVerification => ({
+    verified: false,
+    verifiedAt: null,
+    callbackUrl: cfg.webhookUrl,
+    requiredTopics: SHOPIFY_REQUIRED_WEBHOOK_TOPICS.map((t) => t.restTopic),
+    registeredTopics: [],
+    missingTopics: SHOPIFY_REQUIRED_WEBHOOK_TOPICS.map((t) => t.restTopic),
+    mismatchedTopics: [],
+    subscriptions: [],
+    error,
+  });
+  const defaultScopes = (error: string): ShopifyScopeVerification => ({
+    verified: false,
+    verifiedAt: null,
+    grantedScopes: [],
+    missingScopes: [],
+    error,
+  });
+
+  const ctx = await getValidShopifyConnection(supabase, businessId, connectionId);
+  if (!ctx.ok || !ctx.shopDomain || !ctx.accessToken || !ctx.connection) {
+    return {
+      ok: false,
+      shopDomain: ctx.shopDomain,
+      callbackUrl: cfg.webhookUrl,
+      scopes: defaultScopes(ctx.error || "Shopify connection is not authorized."),
+      webhooks: defaultWebhookStatus(
+        ctx.error || "Shopify connection is not authorized."
+      ),
+      registeredTopics: [],
+      updatedTopics: [],
+      errors: [ctx.error || "Shopify connection is not authorized."],
+      persisted: false,
+      error: ctx.error || "Shopify connection is not authorized.",
+    };
+  }
+
+  const shopDomain = ctx.shopDomain;
+  const accessToken = ctx.accessToken;
+  const prevSettings =
+    (ctx.connection.settings as Record<string, unknown> | null) ?? {};
+  const errors: string[] = [];
+
+  const [scopesRes, webhooksRes] = await Promise.all([
+    fetchShopifyAccessScopes(shopDomain, accessToken, options.fetchImpl),
+    fetchShopifyWebhookSubscriptions(shopDomain, accessToken, options.fetchImpl),
+  ]);
+
+  let scopes: ShopifyScopeVerification;
+  if (scopesRes.ok && scopesRes.data) {
+    const grantedScopes = scopesRes.data
+      .map((scope) => scope.handle.trim())
+      .filter(Boolean);
+    scopes = {
+      verified: true,
+      verifiedAt: nowIso,
+      grantedScopes,
+      missingScopes: getMissingShopifyScopes(grantedScopes),
+      error: null,
+    };
+  } else {
+    const errMsg = scopesRes.error?.message || "Could not verify Shopify access scopes.";
+    scopes = defaultScopes(errMsg);
+    errors.push(errMsg);
+  }
+
+  const buildWebhookResult = (
+    subscriptions: ShopifyWebhookSubscription[],
+    error: string | null
+  ): ShopifyWebhookVerification => {
+    const registration = evaluateShopifyWebhookRegistrations(
+      subscriptions,
+      cfg.webhookUrl
+    );
+    return {
+      verified: !error && registration.healthy,
+      verifiedAt: error ? null : nowIso,
+      callbackUrl: cfg.webhookUrl,
+      requiredTopics: registration.requiredTopics,
+      registeredTopics: registration.registeredTopics,
+      missingTopics: registration.missingTopics,
+      mismatchedTopics: registration.mismatchedTopics,
+      subscriptions,
+      error,
+    };
+  };
+
+  let webhooks: ShopifyWebhookVerification;
+  const registeredTopics: string[] = [];
+  const updatedTopics: string[] = [];
+
+  if (!webhooksRes.ok || !webhooksRes.data) {
+    const errMsg =
+      webhooksRes.error?.message || "Could not verify Shopify webhook subscriptions.";
+    webhooks = buildWebhookResult([], errMsg);
+    errors.push(errMsg);
+  } else {
+    let subscriptions = webhooksRes.data;
+    let registration = evaluateShopifyWebhookRegistrations(
+      subscriptions,
+      cfg.webhookUrl
+    );
+
+    if (options.registerMissing) {
+      const actionErrors: string[] = [];
+      for (const topic of SHOPIFY_REQUIRED_WEBHOOK_TOPICS) {
+        if (registration.missingTopics.includes(topic.restTopic)) {
+          const created = await createShopifyWebhookSubscription(
+            shopDomain,
+            accessToken,
+            { topic: topic.graphqlTopic, callbackUrl: cfg.webhookUrl },
+            options.fetchImpl
+          );
+          if (created.ok) registeredTopics.push(topic.restTopic);
+          else {
+            actionErrors.push(
+              `${topic.restTopic}: ${created.error?.message || "Webhook registration failed."}`
+            );
+          }
+        }
+      }
+      for (const mismatch of registration.mismatchedTopics) {
+        const updated = await updateShopifyWebhookSubscription(
+          shopDomain,
+          accessToken,
+          { id: mismatch.subscriptionId, callbackUrl: cfg.webhookUrl },
+          options.fetchImpl
+        );
+        if (updated.ok) updatedTopics.push(mismatch.topic);
+        else {
+          actionErrors.push(
+            `${mismatch.topic}: ${updated.error?.message || "Webhook update failed."}`
+          );
+        }
+      }
+      errors.push(...actionErrors);
+      if (registeredTopics.length > 0 || updatedTopics.length > 0) {
+        const refetch = await fetchShopifyWebhookSubscriptions(
+          shopDomain,
+          accessToken,
+          options.fetchImpl
+        );
+        if (refetch.ok && refetch.data) {
+          subscriptions = refetch.data;
+        } else {
+          errors.push(
+            refetch.error?.message || "Could not re-check webhook subscriptions."
+          );
+        }
+      }
+      registration = evaluateShopifyWebhookRegistrations(
+        subscriptions,
+        cfg.webhookUrl
+      );
+    }
+
+    webhooks = {
+      verified: registration.healthy,
+      verifiedAt: nowIso,
+      callbackUrl: cfg.webhookUrl,
+      requiredTopics: registration.requiredTopics,
+      registeredTopics: registration.registeredTopics,
+      missingTopics: registration.missingTopics,
+      mismatchedTopics: registration.mismatchedTopics,
+      subscriptions,
+      error:
+        errors.length > 0 && !registration.healthy ? errors[0] : null,
+    };
+  }
+
+  const scopeVerification = {
+    verifiedAt: scopes.verifiedAt,
+    verified: scopes.verified,
+    grantedScopes: scopes.grantedScopes,
+    missingScopes: scopes.missingScopes,
+    error: scopes.error,
+  };
+
+  const statusSnapshot = {
+    callbackUrl: webhooks.callbackUrl,
+    requiredTopics: webhooks.requiredTopics,
+    registeredTopics: webhooks.registeredTopics,
+    missingTopics: webhooks.missingTopics,
+    mismatchedTopics: webhooks.mismatchedTopics,
+    checkedAt: webhooks.verifiedAt,
+    healthy: webhooks.verified,
+    error: webhooks.error,
+  };
+
+  const { error: patchErr } = await supabase
+    .from("marketplace_connections")
+    .update({
+      webhook_verified_at: webhooks.verifiedAt,
+      webhook_status: statusSnapshot,
+      settings: {
+        ...prevSettings,
+        scopeVerification,
+        // Keep the environment label accurate for existing rows without
+        // changing any Shopify API behavior.
+      },
+      environment: "production",
+    })
+    .eq("id", connectionId)
+    .eq("business_id", businessId);
+  if (patchErr) {
+    errors.push(
+      `Could not save verification status: ${patchErr.message}. Apply migration 0017.`
+    );
+  }
+
+  const ok =
+    scopes.verified &&
+    scopes.missingScopes.length === 0 &&
+    webhooks.verified &&
+    webhooks.missingTopics.length === 0 &&
+    webhooks.mismatchedTopics.length === 0;
+
+  return {
+    ok,
+    shopDomain,
+    callbackUrl: cfg.webhookUrl,
+    scopes,
+    webhooks,
+    registeredTopics,
+    updatedTopics,
+    errors,
+    persisted: !patchErr,
+    ...(ok ? {} : { error: errors[0] || "Shopify verification found missing configuration." }),
+  };
+}
+
+/** Record a successfully authenticated and processed Shopify webhook delivery. */
+export async function recordShopifyWebhookDelivery(
+  supabase: SupabaseClient,
+  params: { businessId: string; connectionId: string; topic: string }
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  await supabase
+    .from("marketplace_connections")
+    .update({
+      last_webhook_delivery_at: nowIso,
+      last_webhook_topic: params.topic,
+    })
+    .eq("id", params.connectionId)
+    .eq("business_id", params.businessId);
 }
 
 // Serialize publish attempts for the same inventory item + Shopify account
@@ -1701,7 +2011,12 @@ export async function syncShopifyInventoryLevels(
       Number(invRecord?.quantity ?? 0) - Number(invRecord?.reserved_quantity ?? 0)
     );
     const target = allocationByListing.get(row.id);
-    const targetQuantity = target ? target.targetQuantity : available;
+    const rowStatus = (row.status || "").toLowerCase();
+    const targetQuantity = target
+      ? target.targetQuantity
+      : rowStatus === "active"
+        ? available
+        : 0;
 
     const res = await setShopifyInventoryQuantity(
       ctx.shopDomain,

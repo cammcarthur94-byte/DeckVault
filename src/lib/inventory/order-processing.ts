@@ -371,7 +371,6 @@ export async function processMarketplaceOrder(
           const queued = await queueInventorySyncForItem(supabase, {
             businessId,
             inventoryItemId,
-            excludeConnectionId: connectionId,
             mode: "sale",
             reason: "marketplace_sale",
           });
@@ -468,7 +467,6 @@ export async function processMarketplaceOrder(
           const queued = await queueInventorySyncForItem(supabase, {
             businessId,
             inventoryItemId,
-            excludeConnectionId: connectionId,
             mode: "restock",
             reason: "order_cancellation",
           });
@@ -553,7 +551,6 @@ export async function processMarketplaceOrder(
         const queued = await queueInventorySyncForItem(supabase, {
           businessId,
           inventoryItemId: item.inventory_item_id,
-          excludeConnectionId: connectionId,
           mode: "restock",
           reason: "order_refund",
         });

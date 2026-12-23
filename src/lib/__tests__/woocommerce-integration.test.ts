@@ -26,14 +26,22 @@ describe("WooCommerce REST API v3 Integration", () => {
   });
 
   it("signs and verifies HMAC state tokens for /wc-auth/v1/authorize callbacks", () => {
-    const token = signWooCommerceAuthState({
-      businessId: "biz-123",
-      storeUrl: "https://mycardshop.com",
-    });
-    const decoded = verifyWooCommerceAuthState(token);
-    expect(decoded?.businessId).toBe("biz-123");
-    expect(decoded?.storeUrl).toBe("https://mycardshop.com");
-    expect(verifyWooCommerceAuthState(`${token}tampered`)).toBeNull();
+    const previousSecret = process.env.OAUTH_STATE_SECRET;
+    process.env.OAUTH_STATE_SECRET = "test-woo-state-signing-secret";
+    try {
+      const token = signWooCommerceAuthState({
+        businessId: "biz-123",
+        storeUrl: "https://mycardshop.com",
+      });
+      expect(token).toBeTruthy();
+      const decoded = verifyWooCommerceAuthState(token);
+      expect(decoded?.businessId).toBe("biz-123");
+      expect(decoded?.storeUrl).toBe("https://mycardshop.com");
+      expect(verifyWooCommerceAuthState(`${token}tampered`)).toBeNull();
+    } finally {
+      if (previousSecret === undefined) delete process.env.OAUTH_STATE_SECRET;
+      else process.env.OAUTH_STATE_SECRET = previousSecret;
+    }
   });
 
   it("maps DeckLedger card inventory into a WooCommerce simple product payload", () => {

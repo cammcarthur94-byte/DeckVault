@@ -9,6 +9,7 @@ import {
 } from "@/lib/marketplaces/whatnot-api";
 import { saveEncryptedCredentials } from "@/lib/marketplaces/credentials";
 import { getMarketplaceDefinition } from "@/lib/marketplaces/registry";
+import { checkMarketplaceConnectionAllowance } from "@/lib/entitlements";
 
 const connectSchema = z.object({
   accessToken: z
@@ -70,6 +71,23 @@ export async function POST(request: Request) {
       { error: "Supabase not configured." },
       { status: 503 }
     );
+  }
+
+  if (!existingConnId) {
+    const allowance = await checkMarketplaceConnectionAllowance(supabase, {
+      businessId: tenant.activeBusiness.id,
+    });
+    if (!allowance.allowed) {
+      return NextResponse.json(
+        {
+          error: allowance.error ?? "Marketplace connection limit reached for this workspace plan.",
+          code: "ENTITLEMENT_LIMIT_REACHED",
+          current: allowance.current,
+          limit: allowance.limit,
+        },
+        { status: 403 }
+      );
+    }
   }
 
   const detectedUsername = userRes.ok && userRes.data?.username

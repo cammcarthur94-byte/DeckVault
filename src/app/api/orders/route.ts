@@ -4,6 +4,7 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import { checkAvailableStockForOrder } from "@/lib/orders/helpers";
+import { buildPaginationMeta, parsePagination } from "@/lib/api/pagination";
 
 const createOrderSchema = z.object({
   marketplace: z.string().trim().min(2).max(40).default("ebay"),
@@ -32,26 +33,39 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: "Supabase not configured." }, { status: 503 });
   }
 
-  const { searchParams } = new URL(request.url);
-  const status = (searchParams.get("status") || "all").trim();
+  const url = new URL(request.url);
+  const status = (url.searchParams.get("status") || "all").trim();
+  const pagination = parsePagination(url, {
+    defaultPageSize: 150,
+    maxPageSize: 500,
+  });
 
   let query = supabase
     .from("orders")
-    .select("*, items:order_items(*)")
+    .select("*, items:order_items(*)", { count: "exact" })
     .eq("business_id", tenant.activeBusiness.id)
     .order("order_date", { ascending: false })
-    .limit(150);
+    .range(pagination.from, pagination.to);
 
   if (status !== "all") {
     query = query.eq("order_status", status);
   }
 
-  const { data, error } = await query;
+  const { data, error, count } = await query;
   if (error) {
     return NextResponse.json({ error: error.message }, { status: 500 });
   }
 
-  return NextResponse.json({ orders: data ?? [] });
+  const orders = data ?? [];
+  return NextResponse.json({
+    orders,
+    pagination: buildPaginationMeta({
+      page: pagination.page,
+      pageSize: pagination.pageSize,
+      total: count ?? null,
+      rowCount: orders.length,
+    }),
+  });
 }
 
 export async function POST(request: Request) {

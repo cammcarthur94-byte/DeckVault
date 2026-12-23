@@ -4,6 +4,7 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import { getEbayMarketplaceInfo } from "@/lib/marketplaces/ebay";
+import { evaluateEbayReadiness, getEbayDeploymentReadiness } from "@/lib/marketplaces/ebay-readiness";
 import {
   publishValidatedEbayListings,
   validateEbayListingBatch,
@@ -18,6 +19,8 @@ import {
   getConnectionListingLimitStatus,
   getListingLimitBlockMessage,
 } from "@/lib/marketplaces/listing-limits";
+import { enforceRateLimit } from "@/lib/api/rate-limit-guard";
+import { recordMarketplaceApiFailure } from "@/lib/monitoring/logger";
 
 const publishSchema = z.object({
   connectionId: z.string().uuid(),
@@ -56,6 +59,13 @@ export async function POST(request: Request) {
       { status: 503 }
     );
   }
+
+  const rate = await enforceRateLimit(request, supabase, {
+    scope: "publish",
+    businessId: tenant.activeBusiness.id,
+    userId: tenant.user?.id ?? null,
+  });
+  if (rate.blocked && !parsed.data.previewOnly) return rate.blocked;
 
   const [
     { data: connection },
@@ -156,6 +166,13 @@ export async function POST(request: Request) {
 
   const validCount = validations.filter((v) => v.valid).length;
   const invalidCount = validations.length - validCount;
+  const readiness = evaluateEbayReadiness({
+    deployment: getEbayDeploymentReadiness(),
+    connection: connection as MarketplaceConnectionRecord,
+    cachedPolicies: (cachedPolicies ?? []) as EbayBusinessPolicyRecord[],
+    profile: (profile as EbaySellingProfileRecord | null) ?? null,
+    hasValidCredentials: Boolean(cred?.id),
+  });
 
   if (parsed.data.previewOnly) {
     return NextResponse.json({
@@ -166,11 +183,22 @@ export async function POST(request: Request) {
       invalidCount,
       items: validations,
       limitStatus,
+      readiness,
       publishableCount:
         limitStatus.effectiveRemaining === null
           ? validCount
           : Math.min(validCount, limitStatus.effectiveRemaining),
     });
+  }
+
+  if (!readiness.readyForPublishing) {
+    return NextResponse.json(
+      {
+        error: `eBay publishing is disabled until configuration is valid: ${readiness.blockers.join(" ")}`,
+        readiness,
+      },
+      { status: 409 }
+    );
   }
 
   if (validCount === 0) {
@@ -237,11 +265,32 @@ export async function POST(request: Request) {
     mode: parsed.data.mode,
   });
 
-  return NextResponse.json({
-    previewOnly: false,
-    marketplaceId: resolvedMp,
-    limitBlockedCount,
-    limitStatus,
-    ...publishResult,
-  });
+  for (const result of publishResult.results) {
+    if (result.status === "error" && result.error) {
+      await recordMarketplaceApiFailure(
+        {
+          provider: "ebay",
+          event: "publish_failed",
+          message: result.error,
+          businessId: tenant.activeBusiness.id,
+          connectionId: connection.id,
+          requestId: rate.requestId,
+          metadata: { inventoryItemId: result.inventoryItemId, sku: result.sku },
+        },
+        supabase
+      );
+    }
+  }
+
+  return NextResponse.json(
+    {
+      previewOnly: false,
+      marketplaceId: resolvedMp,
+      limitBlockedCount,
+      limitStatus,
+      ...publishResult,
+      requestId: rate.requestId,
+    },
+    { headers: rate.headers }
+  );
 }

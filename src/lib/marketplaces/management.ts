@@ -64,6 +64,18 @@ export interface ManagementSyncJob {
   created_at?: string | null;
 }
 
+export interface ManagementSyncRun {
+  id: string;
+  job_type: string;
+  status: string;
+  attempts?: number | null;
+  summary?: Record<string, unknown> | null;
+  error_message?: string | null;
+  started_at?: string | null;
+  completed_at?: string | null;
+  created_at?: string | null;
+}
+
 export interface ManagementConflict {
   id: string;
   inventory_item_id?: string | null;

@@ -9,6 +9,7 @@ import {
 } from "@/lib/marketplaces/registry";
 import { getEbayConfig, getEbayMarketplaceInfo } from "@/lib/marketplaces/ebay";
 import type { MarketplaceProvider } from "@/lib/marketplaces/types";
+import { checkMarketplaceConnectionAllowance } from "@/lib/entitlements";
 
 const upsertConnectionSchema = z.object({
   provider: z.enum([
@@ -123,6 +124,25 @@ export async function POST(request: Request) {
     .eq("provider", parsed.data.provider)
     .eq("account_key", accountKey)
     .maybeSingle();
+
+  if (!existing) {
+    const allowance = await checkMarketplaceConnectionAllowance(supabase, {
+      businessId: tenant.activeBusiness.id,
+    });
+    if (!allowance.allowed) {
+      return NextResponse.json(
+        {
+          error:
+            allowance.error ??
+            "Marketplace connection limit reached for this workspace plan.",
+          code: "ENTITLEMENT_LIMIT_REACHED",
+          current: allowance.current,
+          limit: allowance.limit,
+        },
+        { status: 403 }
+      );
+    }
+  }
 
   const defaultStatus =
     def.capabilities.authentication === "csv_only"

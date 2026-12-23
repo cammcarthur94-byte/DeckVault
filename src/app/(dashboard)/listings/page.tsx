@@ -83,8 +83,20 @@ async function ListingsContent({ initialTab }: { initialTab: "all" | "active" | 
         { data: [] },
       ];
 
+  if (listingsRes.error) {
+    return (
+      <Alert variant="destructive">
+        <AlertTriangle className="h-4 w-4" />
+        <AlertTitle>Could not load listings</AlertTitle>
+        <AlertDescription className="text-xs">
+          {listingsRes.error.message || "The listings query failed."} Reload the page to try again.
+        </AlertDescription>
+      </Alert>
+    );
+  }
+
   // New sync tables may not exist until migration 0005 is applied.
-  const listings = listingsRes.error ? [] : listingsRes.data ?? [];
+  const listings = listingsRes.data ?? [];
   const connections = connectionsRes.error ? [] : connectionsRes.data ?? [];
   const invItems = (invRes.error ? [] : invRes.data ?? []).filter(
     (item) =>
@@ -93,17 +105,34 @@ async function ListingsContent({ initialTab }: { initialTab: "all" | "active" | 
   );
   const syncJobs = jobsRes.error ? [] : jobsRes.data ?? [];
   const conflicts = conflictsRes.error ? [] : conflictsRes.data ?? [];
+  const warnings = [
+    connectionsRes.error ? `Marketplace connections could not be loaded: ${connectionsRes.error.message}` : null,
+    invRes.error ? `Inventory items could not be loaded: ${invRes.error.message}` : null,
+    jobsRes.error ? `Sync jobs could not be loaded: ${jobsRes.error.message}` : null,
+    conflictsRes.error ? `Conflicts could not be loaded: ${conflictsRes.error.message}` : null,
+  ].filter((value): value is string => Boolean(value));
 
   return (
-    <ListingsWorkspace
-      initialListings={(listings as never) ?? []}
-      connections={(connections as never) ?? []}
-      inventoryItems={(invItems as never) ?? []}
-      initialSyncJobs={(syncJobs as never) ?? []}
-      initialConflicts={(conflicts as never) ?? []}
-      businessName={tenant.activeBusiness.name}
-      initialTab={initialTab}
-    />
+    <div className="space-y-3">
+      {warnings.length > 0 ? (
+        <Alert variant="destructive">
+          <AlertTriangle className="h-4 w-4" />
+          <AlertTitle>Some listing data could not be loaded</AlertTitle>
+          <AlertDescription className="text-xs">
+            {warnings.join(" ")}
+          </AlertDescription>
+        </Alert>
+      ) : null}
+      <ListingsWorkspace
+        initialListings={(listings as never) ?? []}
+        connections={(connections as never) ?? []}
+        inventoryItems={(invItems as never) ?? []}
+        initialSyncJobs={(syncJobs as never) ?? []}
+        initialConflicts={(conflicts as never) ?? []}
+        businessName={tenant.activeBusiness.name}
+        initialTab={initialTab}
+      />
+    </div>
   );
 }
 

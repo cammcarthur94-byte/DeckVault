@@ -5,6 +5,7 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import { buildMobileScanQr } from "@/lib/scanning/mobile-qr";
+import { buildPaginationMeta, parsePagination } from "@/lib/api/pagination";
 
 const patchSessionSchema = z.object({
   name: z.string().trim().min(1).max(120).optional(),
@@ -15,7 +16,7 @@ const patchSessionSchema = z.object({
 });
 
 export async function GET(
-  _request: Request,
+  request: Request,
   context: { params: Promise<{ sessionId: string }> }
 ) {
   const { sessionId } = await context.params;
@@ -46,7 +47,11 @@ export async function GET(
     );
   }
 
-  const { data: items, error: itemsErr } = await supabase
+  const pagination = parsePagination(new URL(request.url), {
+    defaultPageSize: 200,
+    maxPageSize: 500,
+  });
+  const { data: items, error: itemsErr, count: itemTotal } = await supabase
     .from("scan_items")
     .select(
       `
@@ -59,11 +64,13 @@ export async function GET(
         distinguishing_notes,
         card:card_catalog(*)
       )
-    `
+    `,
+      { count: "exact" }
     )
     .eq("session_id", sessionId)
     .eq("business_id", tenant.activeBusiness.id)
-    .order("created_at", { ascending: false });
+    .order("created_at", { ascending: false })
+    .range(pagination.from, pagination.to);
 
   if (itemsErr) {
     return NextResponse.json({ error: itemsErr.message }, { status: 500 });
@@ -108,6 +115,12 @@ export async function GET(
     session,
     ...qr,
     items: enrichedItems,
+    pagination: buildPaginationMeta({
+      page: pagination.page,
+      pageSize: pagination.pageSize,
+      total: itemTotal ?? null,
+      rowCount: enrichedItems.length,
+    }),
   });
 }
 

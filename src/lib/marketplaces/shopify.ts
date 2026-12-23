@@ -27,6 +27,133 @@ export const SHOPIFY_OAUTH_SCOPES_LIST = [
 
 export const SHOPIFY_OAUTH_SCOPES = SHOPIFY_OAUTH_SCOPES_LIST.join(",");
 
+export interface ShopifyRequiredWebhookTopic {
+  restTopic: string;
+  graphqlTopic: string;
+  label: string;
+}
+
+/**
+ * Required Shopify webhook subscriptions for DeckLedger order, refund, and
+ * uninstall handling. GraphQL topic names are used for Admin API registration.
+ */
+export const SHOPIFY_REQUIRED_WEBHOOK_TOPICS: readonly ShopifyRequiredWebhookTopic[] = [
+  { restTopic: "orders/create", graphqlTopic: "ORDERS_CREATE", label: "Order created" },
+  { restTopic: "orders/paid", graphqlTopic: "ORDERS_PAID", label: "Order paid" },
+  { restTopic: "orders/updated", graphqlTopic: "ORDERS_UPDATED", label: "Order updated" },
+  { restTopic: "orders/cancelled", graphqlTopic: "ORDERS_CANCELLED", label: "Order cancelled" },
+  { restTopic: "refunds/create", graphqlTopic: "REFUNDS_CREATE", label: "Refund created" },
+  { restTopic: "app/uninstalled", graphqlTopic: "APP_UNINSTALLED", label: "App uninstalled" },
+] as const;
+
+export function parseShopifyScopes(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  return Array.from(
+    new Set(
+      raw
+        .split(/[,\s]+/)
+        .map((scope) => scope.trim())
+        .filter(Boolean)
+    )
+  );
+}
+
+/**
+ * Shopify write scopes include the matching read access. For example,
+ * write_products grants read_products. This keeps scope verification accurate
+ * when Shopify returns only the expanded write handles.
+ */
+export function satisfiesShopifyScope(
+  grantedScopes: readonly string[],
+  requiredScope: string
+): boolean {
+  if (grantedScopes.includes(requiredScope)) return true;
+  if (requiredScope.startsWith("read_")) {
+    return grantedScopes.includes(`write_${requiredScope.slice("read_".length)}`);
+  }
+  return false;
+}
+
+export function getMissingShopifyScopes(
+  grantedScopes: readonly string[],
+  requiredScopes: readonly string[] = SHOPIFY_OAUTH_SCOPES_LIST
+): string[] {
+  return requiredScopes.filter(
+    (scope) => !satisfiesShopifyScope(grantedScopes, scope)
+  );
+}
+
+export interface ShopifyWebhookSubscriptionLike {
+  id: string;
+  topic: string;
+  callbackUrl: string;
+}
+
+export interface ShopifyWebhookRegistrationStatus {
+  callbackUrl: string;
+  requiredTopics: string[];
+  registeredTopics: string[];
+  missingTopics: string[];
+  mismatchedTopics: Array<{
+    topic: string;
+    subscriptionId: string;
+    callbackUrl: string;
+  }>;
+  healthy: boolean;
+}
+
+function normalizeCallbackUrl(value: string): string {
+  return value.trim().replace(/\/+$/, "").toLowerCase();
+}
+
+/**
+ * Compares live Shopify webhook subscriptions against the required topics and
+ * the exact DeckLedger callback URL. Never treats a shop domain as proof.
+ */
+export function evaluateShopifyWebhookRegistrations(
+  subscriptions: readonly ShopifyWebhookSubscriptionLike[],
+  callbackUrl: string
+): ShopifyWebhookRegistrationStatus {
+  const expectedUrl = normalizeCallbackUrl(callbackUrl);
+  const registeredTopics: string[] = [];
+  const missingTopics: string[] = [];
+  const mismatchedTopics: ShopifyWebhookRegistrationStatus["mismatchedTopics"] = [];
+
+  const byTopic = new Map(
+    subscriptions.map((subscription) => [
+      subscription.topic.toUpperCase(),
+      subscription,
+    ])
+  );
+
+  for (const required of SHOPIFY_REQUIRED_WEBHOOK_TOPICS) {
+    const found = byTopic.get(required.graphqlTopic);
+    if (!found) {
+      missingTopics.push(required.restTopic);
+      continue;
+    }
+    if (normalizeCallbackUrl(found.callbackUrl) !== expectedUrl) {
+      mismatchedTopics.push({
+        topic: required.restTopic,
+        subscriptionId: found.id,
+        callbackUrl: found.callbackUrl,
+      });
+      continue;
+    }
+    registeredTopics.push(required.restTopic);
+  }
+
+  return {
+    callbackUrl,
+    requiredTopics: SHOPIFY_REQUIRED_WEBHOOK_TOPICS.map((topic) => topic.restTopic),
+    registeredTopics,
+    missingTopics,
+    mismatchedTopics,
+    healthy:
+      missingTopics.length === 0 && mismatchedTopics.length === 0,
+  };
+}
+
 export interface ShopifyConfig {
   clientId: string | null;
   clientSecret: string | null;

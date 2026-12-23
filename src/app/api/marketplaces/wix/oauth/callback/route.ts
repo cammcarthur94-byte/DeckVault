@@ -1,6 +1,12 @@
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { getTenantContext } from "@/lib/tenant/context";
+import { canManageBusinessSettings } from "@/lib/tenant/permissions";
+import {
+  oauthStateStringsMatch,
+  verifyOAuthState,
+} from "@/lib/marketplaces/oauth-state";
 import {
   getWixConfig,
   verifyAndDecodeWixSignedInstance,
@@ -40,22 +46,35 @@ export async function GET(request: Request) {
     );
   }
 
-  let parsedState: {
-    state: string;
-    businessId: string;
-    reconnectConnectionId?: string | null;
-  };
-  try {
-    parsedState = JSON.parse(stateCookie);
-  } catch {
+  const parsedState = verifyOAuthState(stateCookie, "wix");
+  if (!parsedState) {
     return NextResponse.redirect(
-      `${origin}/marketplaces?error=wix_oauth_corrupt_state`
+      `${origin}/marketplaces?error=wix_oauth_invalid_state`
     );
   }
 
-  if (parsedState.state !== returnedState) {
+  if (!oauthStateStringsMatch(parsedState.state, returnedState)) {
     return NextResponse.redirect(
       `${origin}/marketplaces?error=wix_oauth_state_mismatch`
+    );
+  }
+
+  const tenant = await getTenantContext();
+  if (
+    tenant.status !== "ready" ||
+    !tenant.user ||
+    tenant.user.id !== parsedState.userId
+  ) {
+    return NextResponse.redirect(
+      `${origin}/marketplaces?error=wix_oauth_user_mismatch`
+    );
+  }
+  const membership = tenant.memberships.find(
+    (m) => m.business_id === parsedState.businessId
+  );
+  if (!membership || !canManageBusinessSettings(membership.role)) {
+    return NextResponse.redirect(
+      `${origin}/marketplaces?error=wix_oauth_unauthorized`
     );
   }
 

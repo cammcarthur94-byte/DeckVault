@@ -3,6 +3,11 @@ import { z } from "zod";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { processInventorySyncQueue } from "@/lib/inventory/sync-worker";
+import {
+  finishMarketplaceSyncJob,
+  recordMarketplaceSyncOutcome,
+  startMarketplaceSyncJob,
+} from "@/lib/marketplaces/sync-jobs";
 import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import { getValidEbayAccessToken } from "@/lib/marketplaces/credentials";
@@ -30,6 +35,7 @@ export async function POST(request: Request) {
   if (!canMutateOperationalData(tenant.activeRole)) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
+  const businessId = tenant.activeBusiness.id;
 
   const body = await request.json().catch(() => null);
   const parsed = syncSchema.safeParse(body);
@@ -60,6 +66,58 @@ export async function POST(request: Request) {
     );
   }
 
+  const jobStart = await startMarketplaceSyncJob(supabase, {
+    businessId: tenant.activeBusiness.id,
+    connectionId: conn.id,
+    provider: "ebay",
+    jobType: parsed.data.syncType,
+  });
+  if (!jobStart.ok || !jobStart.jobId) {
+    if (jobStart.inProgress) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: jobStart.error || "An eBay sync is already running for this connection.",
+          syncInProgress: true,
+          activeJob: jobStart.activeJob ?? null,
+          staleRecovered: jobStart.staleRecovered ?? 0,
+        },
+        { status: 409 }
+      );
+    }
+    return NextResponse.json(
+      {
+        ok: false,
+        error: jobStart.error || "Could not create the eBay sync job.",
+      },
+      {
+        status: String(jobStart.error || "").includes("migration 0014")
+          ? 503
+          : 500,
+      }
+    );
+  }
+  const jobId = jobStart.jobId;
+  const finishJob = async (
+    overallOk: boolean,
+    summary: Record<string, unknown>,
+    errorMessage?: string | null
+  ) => {
+    const finished = await finishMarketplaceSyncJob(supabase, {
+      businessId,
+      jobId,
+      status: overallOk ? "completed" : "failed",
+      summary,
+      errorMessage: errorMessage ?? null,
+    });
+    await recordMarketplaceSyncOutcome(supabase, {
+      businessId,
+      connectionId: conn.id,
+      ok: overallOk,
+    });
+    return finished;
+  };
+
   if (parsed.data.syncType === "policies") {
     const targets =
       parsed.data.marketplaceIds && parsed.data.marketplaceIds.length > 0
@@ -73,7 +131,17 @@ export async function POST(request: Request) {
       connectionId: conn.id,
       marketplaceIds: targets,
     });
-    return NextResponse.json(res);
+    const jobFinish = await finishJob(
+      res.ok,
+      { syncType: "policies", syncedCount: res.syncedCount, errors: res.errors },
+      res.ok ? null : res.errors.join("; ") || "eBay policy sync failed."
+    );
+    return NextResponse.json({
+      ...res,
+      jobId,
+      jobPersisted: jobFinish.ok,
+      ...(jobFinish.ok ? {} : { jobPersistError: jobFinish.error }),
+    });
   }
 
   if (parsed.data.syncType === "locations") {
@@ -83,18 +151,16 @@ export async function POST(request: Request) {
       conn.id
     );
     if (!tokenRes.ok || !tokenRes.accessToken) {
-      return NextResponse.json(
-        { error: tokenRes.error || "Invalid eBay OAuth token." },
-        { status: 401 }
-      );
+      const error = tokenRes.error || "Invalid eBay OAuth token.";
+      await finishJob(false, { syncType: "locations" }, error);
+      return NextResponse.json({ error }, { status: 401 });
     }
 
     const locRes = await fetchEbayInventoryLocations(tokenRes.accessToken);
     if (!locRes.ok || !locRes.data) {
-      return NextResponse.json(
-        { error: locRes.error?.message || "Could not load eBay locations." },
-        { status: 502 }
-      );
+      const error = locRes.error?.message || "Could not load eBay locations.";
+      await finishJob(false, { syncType: "locations" }, error);
+      return NextResponse.json({ error }, { status: 502 });
     }
 
     const nowIso = new Date().toISOString();
@@ -143,10 +209,18 @@ export async function POST(request: Request) {
       completed_at: nowIso,
     });
 
+    const jobFinish = await finishJob(true, {
+      syncType: "locations",
+      locations: locRes.data.locations.length,
+      revalidation,
+    });
     return NextResponse.json({
       ok: true,
       locations: locRes.data.locations,
       revalidation,
+      jobId,
+      jobPersisted: jobFinish.ok,
+      ...(jobFinish.ok ? {} : { jobPersistError: jobFinish.error }),
     });
   }
 
@@ -162,10 +236,9 @@ export async function POST(request: Request) {
   });
 
   if (!orderRes.ok) {
-    return NextResponse.json(
-      { error: orderRes.error || "eBay order sync failed." },
-      { status: 502 }
-    );
+    const error = orderRes.error || "eBay order sync failed.";
+    await finishJob(false, { syncType: "orders" }, error);
+    return NextResponse.json({ error }, { status: 502 });
   }
 
   const syncSupabase = createSupabaseAdminClient() ?? supabase;
@@ -173,6 +246,16 @@ export async function POST(request: Request) {
     businessId: tenant.activeBusiness.id,
     limit: 25,
   });
+  const jobFinish = await finishJob(true, {
+    syncType: "orders",
+    inventorySync,
+  });
 
-  return NextResponse.json({ ...orderRes, inventorySync });
+  return NextResponse.json({
+    ...orderRes,
+    inventorySync,
+    jobId,
+    jobPersisted: jobFinish.ok,
+    ...(jobFinish.ok ? {} : { jobPersistError: jobFinish.error }),
+  });
 }

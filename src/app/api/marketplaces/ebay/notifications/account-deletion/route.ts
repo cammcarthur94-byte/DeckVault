@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { computeEbayChallengeResponse } from "@/lib/marketplaces/ebay";
+import { verifyEbayNotificationRequest } from "@/lib/marketplaces/ebay-notifications";
 
 function resolveEndpointUrl(request: Request): string {
   const configured = process.env.EBAY_ACCOUNT_DELETION_ENDPOINT?.trim();
@@ -55,51 +56,121 @@ export async function GET(request: Request) {
   );
 }
 
+const EBAY_ACCOUNT_DELETION_TOPIC = "MARKETPLACE_ACCOUNT_DELETION";
+const MAX_NOTIFICATION_BYTES = 256 * 1024;
+
 interface EbayAccountDeletionPayload {
   metadata?: {
-    topic?: string;
-    schemaVersion?: string;
-    deprecated?: boolean;
+    topic?: unknown;
+    schemaVersion?: unknown;
+    deprecated?: unknown;
   };
   notification?: {
-    notificationId?: string;
-    eventDate?: string;
-    publishDate?: string;
-    publishAttemptCount?: number;
+    notificationId?: unknown;
+    eventDate?: unknown;
+    publishDate?: unknown;
+    publishAttemptCount?: unknown;
     data?: {
-      username?: string;
-      userId?: string;
-      eiasToken?: string;
+      username?: unknown;
+      userId?: unknown;
+      eiasToken?: unknown;
     };
   };
 }
 
+function boundedString(value: unknown, maxLength: number): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > maxLength) return null;
+  return trimmed;
+}
+
 /**
- * POST: eBay Marketplace Account Deletion / Closure Notification Receiver
- * Acknowledges receipt with HTTP 200 and scrubs/anonymizes matching eBay user data.
+ * POST: eBay Marketplace Account Deletion / Closure Notification Receiver.
+ * Verifies the X-EBAY-SIGNATURE header against eBay's Notification API public
+ * key over the raw request body before any payload parsing or database writes.
  */
 export async function POST(request: Request) {
-  const payload = (await request
-    .json()
-    .catch(() => null)) as EbayAccountDeletionPayload | null;
+  const rawBody = Buffer.from(await request.arrayBuffer());
+  if (rawBody.length === 0 || rawBody.length > MAX_NOTIFICATION_BYTES) {
+    return NextResponse.json(
+      { error: "Invalid notification body size." },
+      { status: 400, headers: { "Cache-Control": "no-store" } }
+    );
+  }
 
-  if (!payload || typeof payload !== "object") {
+  const verification = await verifyEbayNotificationRequest(
+    rawBody,
+    request.headers.get("x-ebay-signature")
+  );
+  if (!verification.ok) {
+    return NextResponse.json(
+      { error: verification.error },
+      { status: verification.status, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  let payload: EbayAccountDeletionPayload | null = null;
+  try {
+    payload = JSON.parse(rawBody.toString("utf8")) as EbayAccountDeletionPayload;
+  } catch {
+    payload = null;
+  }
+
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
     return NextResponse.json(
       { error: "Invalid notification payload." },
       { status: 400 }
     );
   }
 
-  const topic = payload.metadata?.topic;
-  const notificationId = payload.notification?.notificationId || "unknown";
-  const deletedUsername = payload.notification?.data?.username?.trim() || null;
-  const deletedUserId = payload.notification?.data?.userId?.trim() || null;
+  const topic = boundedString(payload.metadata?.topic, 128);
+  if (topic !== EBAY_ACCOUNT_DELETION_TOPIC) {
+    return NextResponse.json(
+      { error: "Unsupported notification topic." },
+      { status: 400 }
+    );
+  }
+
+  const notification = payload.notification;
+  if (!notification || typeof notification !== "object" || Array.isArray(notification)) {
+    return NextResponse.json(
+      { error: "Notification details are required." },
+      { status: 400 }
+    );
+  }
+
+  const notificationId = boundedString(notification.notificationId, 256);
+  if (!notificationId) {
+    return NextResponse.json(
+      { error: "Notification ID is required." },
+      { status: 400 }
+    );
+  }
+
+  const data = notification.data;
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    return NextResponse.json(
+      { error: "Notification data is required." },
+      { status: 400 }
+    );
+  }
+
+  const deletedUsername = boundedString(data.username, 256);
+  const deletedUserId = boundedString(data.userId, 256);
+  if (!deletedUsername && !deletedUserId) {
+    return NextResponse.json(
+      { error: "Deletion notification must include a username or userId." },
+      { status: 400 }
+    );
+  }
 
   console.info(
     JSON.stringify({
       event: "ebay_account_deletion_received",
-      topic: topic ?? "MARKETPLACE_ACCOUNT_DELETION",
+      topic,
       notificationId,
+      signatureKid: verification.kid,
       hasUsername: Boolean(deletedUsername),
       hasUserId: Boolean(deletedUserId),
     })

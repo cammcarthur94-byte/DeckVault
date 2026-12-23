@@ -5,6 +5,7 @@ import { z } from "zod";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
+import { enforceRateLimit } from "@/lib/api/rate-limit-guard";
 import { recomputeSessionCounters } from "@/lib/scanning/persist";
 import {
   findExactInventoryVariantMatch,
@@ -45,6 +46,16 @@ const addToInventorySchema = z.object({
   locationByGame: z.record(z.string(), z.string().uuid().nullable()).optional(),
 });
 
+function isMissingScanRpcError(message: string | undefined): boolean {
+  const msg = (message || "").toLowerCase();
+  return (
+    msg.includes("could not find the function") ||
+    msg.includes("does not exist") ||
+    msg.includes("schema cache") ||
+    msg.includes("is not stubbed")
+  );
+}
+
 export async function PATCH(request: Request) {
   const tenant = await getTenantContext();
   if (tenant.status !== "ready" || !tenant.activeBusiness) {
@@ -70,6 +81,13 @@ export async function PATCH(request: Request) {
       { status: 503 }
     );
   }
+
+  const rate = await enforceRateLimit(request, supabase, {
+    scope: "bulk",
+    businessId: tenant.activeBusiness.id,
+    userId: tenant.user?.id ?? null,
+  });
+  if (rate.blocked) return rate.blocked;
 
   if (parsed.data.targetLocationId) {
     const { data: loc } = await supabase
@@ -198,6 +216,13 @@ export async function POST(request: Request) {
       { status: 503 }
     );
   }
+
+  const rate = await enforceRateLimit(request, supabase, {
+    scope: "bulk",
+    businessId: tenant.activeBusiness.id,
+    userId: tenant.user.id,
+  });
+  if (rate.blocked) return rate.blocked;
 
   const requestedLocationId = parsed.data.locationId ?? null;
   const locationByGame = parsed.data.locationByGame ?? null;
@@ -448,126 +473,125 @@ export async function POST(request: Request) {
       mergeCandidate
     );
 
-    if (matchedExisting) {
-      const nextQuantity =
-        Math.max(0, Math.floor(Number(matchedExisting.quantity ?? 0))) +
-        effectiveQuantity;
-      const { error: qtyErr } = await supabase
-        .from("inventory_items")
-        .update({ quantity: nextQuantity })
-        .eq("id", matchedExisting.id)
-        .eq("business_id", tenant.activeBusiness.id);
-      if (qtyErr) {
-        failed.push({
-          id: item.id,
-          cardName: effectiveCardName,
-          reason: qtyErr.message || "Failed to update existing inventory quantity",
-        });
-        continue;
-      }
-      await supabase.from("inventory_movements").insert({
-        business_id: tenant.activeBusiness.id,
-        inventory_item_id: matchedExisting.id,
-        to_location_id: effectiveLocationId,
-        quantity_delta: effectiveQuantity,
-        movement_type: "scan_in",
-        reference_type: "scan_item",
-        reference_id: item.id,
-        notes: `Added from scan session ${item.session_id} (matched existing inventory item ${matchedExisting.sku})`,
-        performed_by: tenant.user.id,
-      });
-      await supabase
-        .from("scan_items")
-        .update({
-          status: "added_to_inventory",
-          ...(effectiveLocationId ? { target_location_id: effectiveLocationId } : {}),
-        })
-        .eq("id", item.id)
-        .eq("business_id", tenant.activeBusiness.id);
-      succeeded.push({
-        id: item.id,
-        cardName: effectiveCardName,
-        sku: matchedExisting.sku,
-        quantity: effectiveQuantity,
-      });
-      touchedSessions.add(item.session_id);
-      continue;
-    }
-
     const skuToken = randomBytes(3).toString("hex").toUpperCase();
     const gameCode = String(effectiveGameSlug || "TCG")
       .slice(0, 3)
       .toUpperCase();
     const sku = `${prefix}-${gameCode}-${skuToken}`;
+    const scanNotes = matchedExisting
+      ? `Added from scan session ${item.session_id} (matched existing inventory item ${matchedExisting.sku})`
+      : finishUnconfirmed
+        ? `Added from scan session ${item.session_id} (Finish needs confirmation — exact variant pricing paused)`
+        : `Added from scan session ${item.session_id}`;
 
-    const { data: invItem, error: invErr } = await supabase
-      .from("inventory_items")
-      .insert({
-        business_id: tenant.activeBusiness.id,
-        sku,
-        card_catalog_id: card.id,
-        card_name: effectiveCardName,
-        game_slug: effectiveGameSlug,
-        set_name: effectiveSetName,
-        card_number: effectiveCardNumber,
-        printing: card.printing,
-        language: effectiveLanguage,
-        rarity: effectiveRarity,
-        finish: effectiveFinish,
-        condition: effectiveCondition,
-        quantity: effectiveQuantity,
-        reserved_quantity: 0,
-        acquisition_cost: effectiveAcquisitionCost,
-        estimated_market_value: finishUnconfirmed
-          ? null
-          : item.market_price_snapshot,
-        currency: effectiveCurrency,
-        location_id: effectiveLocationId,
-        listing_status: "unlisted",
-        image_url: card.image_url ?? null,
-      })
-      .select("id")
-      .single();
+    // Atomic, idempotent database path. The scan item row is locked and only one
+    // concurrent request can change stock or write the scan movement.
+    const rpcResult = await supabase.rpc("add_scan_item_to_inventory", {
+      p_business_id: tenant.activeBusiness.id,
+      p_user_id: tenant.user.id,
+      p_scan_item_id: item.id,
+      p_existing_inventory_item_id: matchedExisting?.id ?? null,
+      p_new_item: matchedExisting
+        ? null
+        : {
+            sku,
+            card_catalog_id: card.id,
+            card_name: effectiveCardName,
+            game_slug: effectiveGameSlug,
+            set_name: effectiveSetName,
+            card_number: effectiveCardNumber,
+            printing: card.printing ?? null,
+            language: effectiveLanguage,
+            rarity: effectiveRarity,
+            finish: effectiveFinish,
+            condition: effectiveCondition,
+            acquisition_cost: effectiveAcquisitionCost,
+            estimated_market_value: finishUnconfirmed
+              ? null
+              : item.market_price_snapshot,
+            currency: effectiveCurrency,
+            image_url: card.image_url ?? null,
+          },
+      p_quantity: effectiveQuantity,
+      p_location_id: effectiveLocationId,
+      p_notes: scanNotes,
+    });
 
-    if (invErr || !invItem) {
+    if (rpcResult.error) {
+      if (isMissingScanRpcError(rpcResult.error.message)) {
+        return NextResponse.json(
+          {
+            error:
+              "Inventory migration 0013 is required before scan items can be added to inventory. Apply migration 0013 and retry. No inventory changes were made.",
+            code: "INVENTORY_MIGRATION_REQUIRED",
+            addedCount: 0,
+            skippedCount: skipped.length,
+            failedCount: 1,
+            succeeded,
+            failed: [
+              {
+                id: item.id,
+                cardName: effectiveCardName,
+                reason:
+                  "Database function add_scan_item_to_inventory is unavailable. The scan item was preserved for retry.",
+              },
+            ],
+            skipped,
+          },
+          { status: 503 }
+        );
+      }
       failed.push({
         id: item.id,
         cardName: effectiveCardName,
-        reason: invErr?.message || "Failed to create inventory record",
+        reason:
+          rpcResult.error.message ||
+          "Failed to add scan item to inventory. No inventory changes were made. Retry.",
       });
       continue;
     }
 
-    await supabase.from("inventory_movements").insert({
-      business_id: tenant.activeBusiness.id,
-      inventory_item_id: invItem.id,
-      to_location_id: effectiveLocationId,
-      quantity_delta: effectiveQuantity,
-      movement_type: "scan_in",
-      reference_type: "scan_item",
-      reference_id: item.id,
-      notes: finishUnconfirmed
-        ? `Added from scan session ${item.session_id} (Finish needs confirmation — exact variant pricing paused)`
-        : `Added from scan session ${item.session_id}`,
-      performed_by: tenant.user.id,
-    });
+    const rpcData =
+      rpcResult.data && typeof rpcResult.data === "object"
+        ? (rpcResult.data as Record<string, unknown>)
+        : null;
+    if (!rpcData) {
+      failed.push({
+        id: item.id,
+        cardName: effectiveCardName,
+        reason:
+          "Inventory update returned no result. No inventory changes were made. Retry.",
+      });
+      continue;
+    }
 
-    await supabase
-      .from("scan_items")
-      .update({
-        status: "added_to_inventory",
-        ...(effectiveLocationId ? { target_location_id: effectiveLocationId } : {}),
-      })
-      .eq("id", item.id)
-      .eq("business_id", tenant.activeBusiness.id);
-
-    succeeded.push({
-      id: item.id,
-      cardName: effectiveCardName,
-      sku,
-      quantity: effectiveQuantity,
-    });
-    touchedSessions.add(item.session_id);
+    const rpcStatus = String(rpcData.status || "failed");
+    if (rpcStatus === "added") {
+      succeeded.push({
+        id: item.id,
+        cardName: effectiveCardName,
+        sku: String(rpcData.sku || matchedExisting?.sku || sku),
+        quantity: Number(rpcData.quantity ?? effectiveQuantity) || effectiveQuantity,
+      });
+      touchedSessions.add(item.session_id);
+    } else if (rpcStatus === "already_added") {
+      skipped.push({
+        id: item.id,
+        cardName: effectiveCardName,
+        reason: "Already in inventory",
+      });
+      touchedSessions.add(item.session_id);
+    } else {
+      failed.push({
+        id: item.id,
+        cardName: effectiveCardName,
+        reason:
+          String(rpcData.error || "") ||
+          (rpcStatus === "forbidden"
+            ? "Forbidden"
+            : "Failed to add scan item to inventory. Retry."),
+      });
+    }
   }
 
   if (succeeded.length === 0 && failed.length === 0) {

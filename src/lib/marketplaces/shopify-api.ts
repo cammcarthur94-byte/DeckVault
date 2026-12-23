@@ -34,6 +34,19 @@ export interface ShopifyShopInfo {
   currencyCode: string;
 }
 
+export interface ShopifyAccessScope {
+  handle: string;
+  description?: string | null;
+}
+
+export interface ShopifyWebhookSubscription {
+  id: string;
+  topic: string;
+  callbackUrl: string;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+}
+
 export interface ShopifyLocation {
   id: string;
   name: string;
@@ -385,6 +398,198 @@ export async function shopifyGraphql<T>(
       retryable: true,
     },
   };
+}
+
+export async function fetchShopifyAccessScopes(
+  shopDomain: string,
+  accessToken: string,
+  fetchImpl?: FetchLike
+): Promise<ShopifyApiResult<ShopifyAccessScope[]>> {
+  const res = await shopifyGraphql<{
+    currentAppInstallation: {
+      accessScopes: Array<{ handle: string; description?: string | null }>;
+    };
+  }>(
+    shopDomain,
+    accessToken,
+    `query AppAccessScopes {
+      currentAppInstallation {
+        accessScopes {
+          handle
+          description
+        }
+      }
+    }`,
+    {},
+    fetchImpl
+  );
+  if (!res.ok || !res.data?.currentAppInstallation) {
+    return { ok: false, error: res.error };
+  }
+  return {
+    ok: true,
+    data: (res.data.currentAppInstallation.accessScopes ?? []).map((scope) => ({
+      handle: scope.handle,
+      description: scope.description ?? null,
+    })),
+  };
+}
+
+export async function fetchShopifyWebhookSubscriptions(
+  shopDomain: string,
+  accessToken: string,
+  fetchImpl?: FetchLike
+): Promise<ShopifyApiResult<ShopifyWebhookSubscription[]>> {
+  const res = await shopifyGraphql<{
+    webhookSubscriptions: {
+      nodes: Array<{
+        id: string;
+        topic: string;
+        createdAt?: string | null;
+        updatedAt?: string | null;
+        endpoint:
+          | { __typename?: string; callbackUrl?: string | null }
+          | null;
+      }>;
+    };
+  }>(
+    shopDomain,
+    accessToken,
+    `query WebhookSubscriptionsList {
+      webhookSubscriptions(first: 50) {
+        nodes {
+          id
+          topic
+          createdAt
+          updatedAt
+          endpoint {
+            __typename
+            ... on WebhookHttpEndpoint {
+              callbackUrl
+            }
+          }
+        }
+      }
+    }`,
+    {},
+    fetchImpl
+  );
+  if (!res.ok || !res.data?.webhookSubscriptions) {
+    return { ok: false, error: res.error };
+  }
+  return {
+    ok: true,
+    data: res.data.webhookSubscriptions.nodes.map((node) => ({
+      id: node.id,
+      topic: String(node.topic ?? "").toUpperCase(),
+      callbackUrl:
+        typeof node.endpoint?.callbackUrl === "string"
+          ? node.endpoint.callbackUrl
+          : "",
+      createdAt: node.createdAt ?? null,
+      updatedAt: node.updatedAt ?? null,
+    })),
+  };
+}
+
+export async function createShopifyWebhookSubscription(
+  shopDomain: string,
+  accessToken: string,
+  input: { topic: string; callbackUrl: string },
+  fetchImpl?: FetchLike
+): Promise<ShopifyApiResult<{ id: string }>> {
+  const res = await shopifyGraphql<{
+    webhookSubscriptionCreate: {
+      webhookSubscription: { id: string } | null;
+      userErrors: Array<{ field?: string[]; message: string }>;
+    };
+  }>(
+    shopDomain,
+    accessToken,
+    `mutation CreateWebhookSubscription($topic: WebhookSubscriptionTopic!, $webhookSubscription: WebhookSubscriptionInput!) {
+      webhookSubscriptionCreate(topic: $topic, webhookSubscription: $webhookSubscription) {
+        webhookSubscription { id }
+        userErrors { field message }
+      }
+    }`,
+    {
+      topic: input.topic,
+      webhookSubscription: {
+        callbackUrl: input.callbackUrl,
+        format: "JSON",
+      },
+    },
+    fetchImpl
+  );
+  if (!res.ok || !res.data?.webhookSubscriptionCreate) {
+    return { ok: false, error: res.error };
+  }
+  const errors = res.data.webhookSubscriptionCreate.userErrors ?? [];
+  const subscription = res.data.webhookSubscriptionCreate.webhookSubscription;
+  if (errors.length > 0 || !subscription?.id) {
+    return {
+      ok: false,
+      error: {
+        status: 422,
+        code: "SHOPIFY_WEBHOOK_CREATE_ERROR",
+        message:
+          errors.map((e) => e.message).join("; ") ||
+          "Shopify did not return a created webhook subscription.",
+        retryable: false,
+      },
+    };
+  }
+  return { ok: true, data: { id: subscription.id } };
+}
+
+export async function updateShopifyWebhookSubscription(
+  shopDomain: string,
+  accessToken: string,
+  input: { id: string; callbackUrl: string },
+  fetchImpl?: FetchLike
+): Promise<ShopifyApiResult<{ id: string }>> {
+  const res = await shopifyGraphql<{
+    webhookSubscriptionUpdate: {
+      webhookSubscription: { id: string } | null;
+      userErrors: Array<{ field?: string[]; message: string }>;
+    };
+  }>(
+    shopDomain,
+    accessToken,
+    `mutation UpdateWebhookSubscription($id: ID!, $webhookSubscription: WebhookSubscriptionInput!) {
+      webhookSubscriptionUpdate(id: $id, webhookSubscription: $webhookSubscription) {
+        webhookSubscription { id }
+        userErrors { field message }
+      }
+    }`,
+    {
+      id: input.id,
+      webhookSubscription: {
+        callbackUrl: input.callbackUrl,
+        format: "JSON",
+      },
+    },
+    fetchImpl
+  );
+  if (!res.ok || !res.data?.webhookSubscriptionUpdate) {
+    return { ok: false, error: res.error };
+  }
+  const errors = res.data.webhookSubscriptionUpdate.userErrors ?? [];
+  const subscription = res.data.webhookSubscriptionUpdate.webhookSubscription;
+  if (errors.length > 0 || !subscription?.id) {
+    return {
+      ok: false,
+      error: {
+        status: 422,
+        code: "SHOPIFY_WEBHOOK_UPDATE_ERROR",
+        message:
+          errors.map((e) => e.message).join("; ") ||
+          "Shopify did not return an updated webhook subscription.",
+        retryable: false,
+      },
+    };
+  }
+  return { ok: true, data: { id: subscription.id } };
 }
 
 export async function fetchShopifyShopInfo(

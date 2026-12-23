@@ -126,9 +126,10 @@ export function getListingLimitWindowStart(
 
 function sumUsage(
   logs: Array<{ started_at: string; items_processed: number | null }>,
-  window: ListingLimitWindow
+  window: ListingLimitWindow,
+  now: Date
 ): number {
-  const startMs = getListingLimitWindowStart(window).getTime();
+  const startMs = getListingLimitWindowStart(window, now).getTime();
   return logs.reduce((total, log) => {
     const ts = new Date(log.started_at).getTime();
     if (!Number.isFinite(ts) || ts < startMs) return total;
@@ -141,13 +142,14 @@ export function buildListingLimitStatus(
     MarketplaceConnectionRecord,
     "id" | "provider" | "region" | "settings" | "account_identifier" | "shop_domain"
   >,
-  logs: Array<{ started_at: string; items_processed: number | null }>
+  logs: Array<{ started_at: string; items_processed: number | null }>,
+  now: Date = new Date()
 ): ListingLimitStatus {
   const limits = parseListingLimits(connection.settings);
   const usage: ListingLimitUsage = {
-    day: sumUsage(logs, "day"),
-    week: sumUsage(logs, "week"),
-    month: sumUsage(logs, "month"),
+    day: sumUsage(logs, "day", now),
+    week: sumUsage(logs, "week", now),
+    month: sumUsage(logs, "month", now),
   };
   const remaining: ListingLimits = {
     day: limits.day === null ? null : Math.max(0, limits.day - usage.day),

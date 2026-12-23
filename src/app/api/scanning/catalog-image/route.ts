@@ -3,6 +3,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { NextResponse } from "next/server";
+import { enforceRateLimit } from "@/lib/api/rate-limit-guard";
 
 const ALLOWED_HOSTS = new Set(["images.ygoprodeck.com"]);
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -25,6 +26,16 @@ function extensionFor(contentType: string): string {
 }
 
 export async function GET(request: Request) {
+  const forwardedFor = request.headers.get("x-forwarded-for");
+  const clientIp = forwardedFor?.split(",")[0]?.trim() || "unknown";
+  const clientKey = createHash("sha256").update(clientIp).digest("hex").slice(0, 16);
+  const rate = await enforceRateLimit(request, null, {
+    scope: "catalog_image",
+    businessId: "public",
+    userId: clientKey,
+  });
+  if (rate.blocked) return rate.blocked;
+
   const requestUrl = new URL(request.url);
   const provider = requestUrl.searchParams.get("provider");
   const rawImageUrl = requestUrl.searchParams.get("url");

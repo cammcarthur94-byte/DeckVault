@@ -7,6 +7,7 @@ import { normalizeWooCommerceStoreUrl } from "@/lib/marketplaces/woocommerce";
 import { verifyWooCommerceCredentials } from "@/lib/marketplaces/woocommerce-api";
 import { saveEncryptedCredentials } from "@/lib/marketplaces/credentials";
 import { getMarketplaceDefinition } from "@/lib/marketplaces/registry";
+import { checkMarketplaceConnectionAllowance } from "@/lib/entitlements";
 
 const connectSchema = z.object({
   storeUrl: z.string().trim().min(4),
@@ -79,6 +80,23 @@ export async function POST(request: Request) {
   const nowIso = new Date().toISOString();
 
   let connectionId: string | null = parsed.data.connectionId ?? null;
+
+  if (!connectionId) {
+    const allowance = await checkMarketplaceConnectionAllowance(supabase, {
+      businessId: tenant.activeBusiness.id,
+    });
+    if (!allowance.allowed) {
+      return NextResponse.json(
+        {
+          error: allowance.error ?? "Marketplace connection limit reached for this workspace plan.",
+          code: "ENTITLEMENT_LIMIT_REACHED",
+          current: allowance.current,
+          limit: allowance.limit,
+        },
+        { status: 403 }
+      );
+    }
+  }
 
   if (connectionId) {
     const { data: existing } = await supabase

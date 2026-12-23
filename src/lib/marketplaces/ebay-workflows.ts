@@ -28,6 +28,11 @@ import type {
   EbaySellingProfileRecord,
   MarketplaceConnectionRecord,
 } from "@/lib/marketplaces/types";
+import {
+  acquireMarketplacePublishClaim,
+  buildPublishIdempotencyKey,
+  updateMarketplacePublishClaim,
+} from "@/lib/marketplaces/publish-claims";
 
 export async function syncEbayPoliciesToDb(
   supabase: SupabaseClient,
@@ -621,6 +626,218 @@ export function validateEbayListingBatch(params: {
   });
 }
 
+const ebayPublishLocks = new Map<string, Promise<void>>();
+
+async function withEbayPublishLock<T>(
+  key: string,
+  task: () => Promise<T>
+): Promise<T> {
+  const previous = ebayPublishLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.then(() => current);
+  ebayPublishLocks.set(key, tail);
+  await previous;
+  try {
+    return await task();
+  } finally {
+    release();
+    if (ebayPublishLocks.get(key) === tail) {
+      ebayPublishLocks.delete(key);
+    }
+  }
+}
+
+interface ExistingEbayListingRow {
+  id: string;
+  status?: string | null;
+  external_offer_id?: string | null;
+  external_listing_id?: string | null;
+  applied_policies?: Record<string, unknown> | null;
+  metadata?: Record<string, unknown> | null;
+  updated_at?: string | null;
+}
+
+function pickPreferredEbayListingRow(
+  rows: readonly ExistingEbayListingRow[]
+): ExistingEbayListingRow | null {
+  if (rows.length === 0) return null;
+  const score = (row: ExistingEbayListingRow) => {
+    const status = (row.status || "").toLowerCase();
+    let value = 0;
+    if (row.external_offer_id) value += 80;
+    if (row.external_listing_id) value += 40;
+    if (status === "active") value += 30;
+    else if (status === "publishing") value += 20;
+    else if (status === "draft") value += 10;
+    else if (status === "error") value += 5;
+    return value;
+  };
+  return [...rows].sort((a, b) => {
+    const diff = score(b) - score(a);
+    if (diff !== 0) return diff;
+    const aTime = a.updated_at ? Date.parse(a.updated_at) : 0;
+    const bTime = b.updated_at ? Date.parse(b.updated_at) : 0;
+    if (bTime !== aTime) return bTime - aTime;
+    return a.id.localeCompare(b.id);
+  })[0]!;
+}
+
+async function loadExistingEbayListing(
+  supabase: SupabaseClient,
+  params: {
+    businessId: string;
+    connectionId: string;
+    marketplaceId: string;
+    inventoryItemId: string;
+  }
+): Promise<{ listing: ExistingEbayListingRow | null; error?: string }> {
+  const { data, error } = await supabase
+    .from("marketplace_listings")
+    .select(
+      "id, status, external_offer_id, external_listing_id, applied_policies, metadata, updated_at"
+    )
+    .eq("business_id", params.businessId)
+    .eq("connection_id", params.connectionId)
+    .eq("marketplace_id", params.marketplaceId)
+    .eq("inventory_item_id", params.inventoryItemId)
+    .neq("status", "ended")
+    .order("updated_at", { ascending: false })
+    .limit(10);
+  if (error) {
+    return {
+      listing: null,
+      error: error.message || "Could not read existing eBay listings.",
+    };
+  }
+  return {
+    listing: pickPreferredEbayListingRow(
+      ((data ?? []) as ExistingEbayListingRow[])
+    ),
+  };
+}
+
+async function persistEbayListingRow(
+  supabase: SupabaseClient,
+  params: {
+    businessId: string;
+    existingListingId?: string | null;
+    data: Record<string, unknown>;
+    lookup: {
+      connectionId: string;
+      marketplaceId: string;
+      inventoryItemId: string;
+    };
+  }
+): Promise<{ ok: boolean; listingId?: string; error?: string }> {
+  const updateRow = async (
+    id: string
+  ): Promise<{ ok: boolean; listingId?: string; error?: string }> => {
+    const { data, error } = await supabase
+      .from("marketplace_listings")
+      .update(params.data)
+      .eq("id", id)
+      .eq("business_id", params.businessId)
+      .select("id");
+    if (error) return { ok: false, error: error.message };
+    const row = Array.isArray(data) ? data[0] : data;
+    if (!row || typeof (row as { id?: string }).id !== "string") {
+      return { ok: false, error: "Listing update did not match a listing row." };
+    }
+    return { ok: true, listingId: id };
+  };
+
+  if (params.existingListingId) {
+    const updated = await updateRow(params.existingListingId);
+    if (updated.ok) return updated;
+  }
+
+  const reload = async (): Promise<{
+    rows: ExistingEbayListingRow[];
+    error?: string;
+  }> => {
+    const { data, error } = await supabase
+      .from("marketplace_listings")
+      .select(
+        "id, status, external_offer_id, external_listing_id, applied_policies, metadata, updated_at"
+      )
+      .eq("business_id", params.businessId)
+      .eq("connection_id", params.lookup.connectionId)
+      .eq("marketplace_id", params.lookup.marketplaceId)
+      .eq("inventory_item_id", params.lookup.inventoryItemId)
+      .neq("status", "ended")
+      .order("updated_at", { ascending: false })
+      .limit(10);
+    if (error) return { rows: [], error: error.message };
+    return { rows: (data ?? []) as ExistingEbayListingRow[] };
+  };
+
+  const existing = await reload();
+  if (existing.error) return { ok: false, error: existing.error };
+  const picked = pickPreferredEbayListingRow(existing.rows);
+  if (picked) {
+    const updated = await updateRow(picked.id);
+    if (updated.ok) return updated;
+    return {
+      ok: false,
+      error: updated.error || "Could not update the existing eBay listing row.",
+    };
+  }
+
+  const { data: inserted, error: insertErr } = await supabase
+    .from("marketplace_listings")
+    .insert(params.data)
+    .select("id")
+    .single();
+  if (!insertErr && inserted) {
+    const row = Array.isArray(inserted) ? inserted[0] : inserted;
+    const id = (row as { id?: string } | null)?.id;
+    if (id) return { ok: true, listingId: id };
+    return { ok: false, error: "Listing insert did not return a listing ID." };
+  }
+  if (insertErr) {
+    const err = insertErr as { code?: string; message?: string };
+    const msg = (err.message || "").toLowerCase();
+    const isUniqueConflict =
+      err.code === "23505" || msg.includes("duplicate key") || msg.includes("unique");
+    if (isUniqueConflict) {
+      const raced = await reload();
+      const racedRow = pickPreferredEbayListingRow(raced.rows);
+      if (racedRow) {
+        const updated = await updateRow(racedRow.id);
+        if (updated.ok) return updated;
+        return {
+          ok: false,
+          error: updated.error || "Could not update the raced eBay listing row.",
+        };
+      }
+    }
+    return { ok: false, error: insertErr.message || "Could not save the eBay listing row." };
+  }
+  return { ok: false, error: "Could not save the eBay listing row." };
+}
+
+type PublishValidatedEbayResult = {
+  mode: EbayPublishMode;
+  publishedCount: number;
+  stagedCount: number;
+  draftedCount: number;
+  failedCount: number;
+  logError?: string;
+  results: Array<{
+    inventoryItemId: string;
+    sku: string;
+    status: "active" | "draft" | "error";
+    offerId?: string;
+    listingId?: string;
+    itemDraftId?: string;
+    sellFlowUrl?: string;
+    error?: string;
+  }>;
+};
+
 export async function publishValidatedEbayListings(
   supabase: SupabaseClient,
   params: {
@@ -632,23 +849,25 @@ export async function publishValidatedEbayListings(
     mode?: EbayPublishMode;
     fetchImpl?: FetchLike;
   }
-): Promise<{
-  mode: EbayPublishMode;
-  publishedCount: number;
-  stagedCount: number;
-  draftedCount: number;
-  failedCount: number;
-  results: Array<{
-    inventoryItemId: string;
-    sku: string;
-    status: "active" | "draft" | "error";
-    offerId?: string;
-    listingId?: string;
-    itemDraftId?: string;
-    sellFlowUrl?: string;
-    error?: string;
-  }>;
-}> {
+): Promise<PublishValidatedEbayResult> {
+  return withEbayPublishLock(
+    `ebay-publish:${params.businessId}:${params.connection.id}`,
+    () => publishValidatedEbayListingsUnlocked(supabase, params)
+  );
+}
+
+async function publishValidatedEbayListingsUnlocked(
+  supabase: SupabaseClient,
+  params: {
+    businessId: string;
+    connection: MarketplaceConnectionRecord;
+    profileId: string | null;
+    validations: EbayListingValidationItem[];
+    imageUrlByItemId?: Record<string, string | null>;
+    mode?: EbayPublishMode;
+    fetchImpl?: FetchLike;
+  }
+): Promise<PublishValidatedEbayResult> {
   const mode: EbayPublishMode = params.mode ?? "publish";
   const tokenRes = await getValidEbayAccessToken(
     supabase,
@@ -702,80 +921,149 @@ export async function publishValidatedEbayListings(
     }
 
     const p = item.preview;
-    // Check for an existing non-ended listing for this (connection, marketplace, sku) to prevent duplicates
-    const { data: existingListing } = await supabase
-      .from("marketplace_listings")
-      .select("id, external_offer_id, external_listing_id")
-      .eq("business_id", params.businessId)
-      .eq("connection_id", params.connection.id)
-      .eq("marketplace_id", p.marketplaceId)
-      .eq("sku", item.sku)
-      .neq("status", "ended")
-      .maybeSingle();
+    // Match by inventory item, not SKU. A SKU change must update the existing
+    // listing instead of creating a duplicate offer.
+    const loadedExisting = await loadExistingEbayListing(supabase, {
+      businessId: params.businessId,
+      connectionId: params.connection.id,
+      marketplaceId: p.marketplaceId,
+      inventoryItemId: item.inventoryItemId,
+    });
+    if (loadedExisting.error) {
+      failedCount += 1;
+      results.push({
+        inventoryItemId: item.inventoryItemId,
+        sku: item.sku,
+        status: "error",
+        error: loadedExisting.error,
+      });
+      continue;
+    }
+    let existingListing = loadedExisting.listing;
+
+    const idempotencyKey = buildPublishIdempotencyKey({
+      provider: "ebay",
+      connectionId: params.connection.id,
+      marketplaceId: p.marketplaceId,
+      inventoryItemId: item.inventoryItemId,
+      mode,
+    });
+    const claimRes = await acquireMarketplacePublishClaim(supabase, {
+      businessId: params.businessId,
+      connectionId: params.connection.id,
+      provider: "ebay",
+      marketplaceId: p.marketplaceId,
+      inventoryItemId: item.inventoryItemId,
+      listingId: existingListing?.id ?? null,
+      sku: item.sku,
+      idempotencyKey,
+    });
+    if (!claimRes.ok || !claimRes.claim) {
+      failedCount += 1;
+      results.push({
+        inventoryItemId: item.inventoryItemId,
+        sku: item.sku,
+        status: "error",
+        error: claimRes.error || "Could not acquire the eBay publish claim.",
+      });
+      continue;
+    }
+    const claim = claimRes.claim;
+    const failClaim = async (
+      message: string,
+      patch: {
+        external_offer_id?: string | null;
+        external_listing_id?: string | null;
+        listing_id?: string | null;
+      } = {}
+    ) => {
+      await updateMarketplacePublishClaim(supabase, {
+        businessId: params.businessId,
+        claimId: claim.id,
+        patch: { status: "failed", last_error: message, ...patch },
+      });
+    };
+    const completeClaim = async (patch: {
+      external_offer_id?: string | null;
+      external_listing_id?: string | null;
+      listing_id?: string | null;
+    }) =>
+      updateMarketplacePublishClaim(supabase, {
+        businessId: params.businessId,
+        claimId: claim.id,
+        patch: { status: "completed", last_error: null, ...patch },
+      });
 
     const imgUrl = params.imageUrlByItemId?.[item.inventoryItemId] ?? null;
 
     // Mode 3: eBay Sell Listing API (/sell/listing/v1_beta/item_draft) -> Seller Hub Drafts
     if (mode === "seller_hub_draft") {
-      const draftRes = await createEbayItemDraft({
-        accessToken: tokenRes.accessToken,
-        marketplaceId: p.marketplaceId,
-        sku: item.sku,
-        title: p.title,
-        description: p.description,
-        categoryId: p.categoryId,
-        condition: p.condition,
-        price: p.price,
-        currency: p.currency,
-        aspects: p.itemSpecifics,
-        imageUrls: imgUrl ? [imgUrl] : undefined,
-        fetchImpl: params.fetchImpl,
-      });
-
-      if (!draftRes.ok || !draftRes.data?.itemDraftId) {
-        failedCount += 1;
-        const errMsg = draftRes.error?.message || "Could not create Seller Hub draft.";
-        results.push({
-          inventoryItemId: item.inventoryItemId,
+      const priorDraft = existingListing?.applied_policies ?? null;
+      const reusableDraftId =
+        existingListing &&
+        (existingListing.status || "").toLowerCase() === "draft" &&
+        priorDraft?.draftKind === "seller_hub_draft" &&
+        typeof existingListing.external_listing_id === "string" &&
+        existingListing.external_listing_id.length > 0
+          ? existingListing.external_listing_id
+          : null;
+      let itemDraftId: string | null = reusableDraftId;
+      let sellFlowUrl =
+        typeof priorDraft?.sellFlowUrl === "string"
+          ? priorDraft.sellFlowUrl
+          : undefined;
+      if (!itemDraftId) {
+        const draftRes = await createEbayItemDraft({
+          accessToken: tokenRes.accessToken,
+          marketplaceId: p.marketplaceId,
           sku: item.sku,
-          status: "error",
-          error: errMsg,
+          title: p.title,
+          description: p.description,
+          categoryId: p.categoryId,
+          condition: p.condition,
+          price: p.price,
+          currency: p.currency,
+          aspects: p.itemSpecifics,
+          imageUrls: imgUrl ? [imgUrl] : undefined,
+          fetchImpl: params.fetchImpl,
         });
-        continue;
+        if (!draftRes.ok || !draftRes.data?.itemDraftId) {
+          failedCount += 1;
+          const errMsg = draftRes.error?.message || "Could not create Seller Hub draft.";
+          await failClaim(errMsg);
+          results.push({
+            inventoryItemId: item.inventoryItemId,
+            sku: item.sku,
+            status: "error",
+            error: errMsg,
+          });
+          continue;
+        }
+        itemDraftId = draftRes.data.itemDraftId;
+        sellFlowUrl = draftRes.data.sellFlowUrl;
       }
 
-      const { itemDraftId, sellFlowUrl } = draftRes.data;
       const appliedPolicies = {
         sellerAccount: params.connection.account_identifier,
         draftKind: "seller_hub_draft",
         itemDraftId,
         ...(sellFlowUrl ? { sellFlowUrl } : {}),
       };
-
-      if (existingListing?.id) {
-        await supabase
-          .from("marketplace_listings")
-          .update({
-            title: p.title,
-            listing_price: p.price,
-            currency: p.currency,
-            quantity: p.quantity,
-            status: "draft",
-            external_listing_id: itemDraftId,
-            selling_profile_id: params.profileId,
-            applied_policies: appliedPolicies,
-            validation_errors: [],
-            last_synced_at: nowIso,
-            last_error: null,
-          })
-          .eq("id", existingListing.id);
-      } else {
-        await supabase.from("marketplace_listings").insert({
+      const persisted = await persistEbayListingRow(supabase, {
+        businessId: params.businessId,
+        existingListingId: existingListing?.id ?? claim.listing_id ?? null,
+        lookup: {
+          connectionId: params.connection.id,
+          marketplaceId: p.marketplaceId,
+          inventoryItemId: item.inventoryItemId,
+        },
+        data: {
           business_id: params.businessId,
           connection_id: params.connection.id,
           inventory_item_id: item.inventoryItemId,
           marketplace_id: p.marketplaceId,
           external_listing_id: itemDraftId,
+          external_offer_id: null,
           selling_profile_id: params.profileId,
           sku: item.sku,
           title: p.title,
@@ -786,7 +1074,26 @@ export async function publishValidatedEbayListings(
           applied_policies: appliedPolicies,
           validation_errors: [],
           last_synced_at: nowIso,
+          last_error: null,
+        },
+      });
+      if (!persisted.ok) {
+        failedCount += 1;
+        const errMsg =
+          persisted.error || "Could not save the Seller Hub draft listing row.";
+        await failClaim(errMsg, {
+          external_listing_id: itemDraftId,
+          listing_id: persisted.listingId ?? null,
         });
+        results.push({
+          inventoryItemId: item.inventoryItemId,
+          sku: item.sku,
+          status: "error",
+          itemDraftId,
+          sellFlowUrl,
+          error: errMsg,
+        });
+        continue;
       }
 
       await supabase
@@ -795,6 +1102,23 @@ export async function publishValidatedEbayListings(
         .eq("id", item.inventoryItemId)
         .eq("business_id", params.businessId)
         .eq("listing_status", "unlisted");
+
+      const claimDone = await completeClaim({
+        external_listing_id: itemDraftId,
+        listing_id: persisted.listingId ?? null,
+      });
+      if (!claimDone.ok) {
+        failedCount += 1;
+        results.push({
+          inventoryItemId: item.inventoryItemId,
+          sku: item.sku,
+          status: "error",
+          itemDraftId,
+          sellFlowUrl,
+          error: `Draft saved but publish claim update failed: ${claimDone.error}`,
+        });
+        continue;
+      }
 
       draftedCount += 1;
       results.push({
@@ -824,6 +1148,7 @@ export async function publishValidatedEbayListings(
     if (!invRes.ok) {
       failedCount += 1;
       const errMsg = `Inventory Item error: ${invRes.error?.message || "Unknown"}`;
+      await failClaim(errMsg);
       results.push({
         inventoryItemId: item.inventoryItemId,
         sku: item.sku,
@@ -833,10 +1158,14 @@ export async function publishValidatedEbayListings(
       continue;
     }
 
-    // 2. Create or update Offer (reusing existing offerId if already created)
+    // 2. Create or update Offer. Reuse the offer ID from the local row or the
+    // persistent claim so retries after interrupted requests update the same
+    // offer instead of creating another one.
+    const knownOfferId =
+      existingListing?.external_offer_id ?? claim.external_offer_id ?? null;
     const offerRes = await createOrUpdateEbayOffer({
       accessToken: tokenRes.accessToken,
-      existingOfferId: existingListing?.external_offer_id ?? null,
+      existingOfferId: knownOfferId,
       sku: item.sku,
       marketplaceId: p.marketplaceId,
       availableQuantity: p.quantity,
@@ -854,6 +1183,7 @@ export async function publishValidatedEbayListings(
     if (!offerRes.ok || !offerRes.data?.offerId) {
       failedCount += 1;
       const errMsg = `Offer error: ${offerRes.error?.message || "Unknown"}`;
+      await failClaim(errMsg);
       results.push({
         inventoryItemId: item.inventoryItemId,
         sku: item.sku,
@@ -864,6 +1194,51 @@ export async function publishValidatedEbayListings(
     }
 
     const offerId = offerRes.data.offerId;
+    // Persist the external offer ID before any further external action so an
+    // interrupted request can safely retry against this offer.
+    const offerClaimSave = await updateMarketplacePublishClaim(supabase, {
+      businessId: params.businessId,
+      claimId: claim.id,
+      patch: {
+        external_offer_id: offerId,
+        listing_id: existingListing?.id ?? claim.listing_id ?? null,
+      },
+    });
+    if (!offerClaimSave.ok) {
+      failedCount += 1;
+      const errMsg = `eBay offer ${offerId} was created but its publish claim could not be saved: ${offerClaimSave.error}`;
+      await failClaim(errMsg, { external_offer_id: offerId });
+      results.push({
+        inventoryItemId: item.inventoryItemId,
+        sku: item.sku,
+        status: "error",
+        offerId,
+        error: errMsg,
+      });
+      continue;
+    }
+    if (existingListing?.id) {
+      const { data: offerSaved, error: offerSaveErr } = await supabase
+        .from("marketplace_listings")
+        .update({ external_offer_id: offerId, last_error: null })
+        .eq("id", existingListing.id)
+        .eq("business_id", params.businessId)
+        .select("id");
+      if (offerSaveErr || !(Array.isArray(offerSaved) ? offerSaved[0] : offerSaved)) {
+        failedCount += 1;
+        const errMsg = `eBay offer ${offerId} was created but the local listing row could not store its offer ID: ${offerSaveErr?.message || "No row updated"}`;
+        await failClaim(errMsg, { external_offer_id: offerId });
+        results.push({
+          inventoryItemId: item.inventoryItemId,
+          sku: item.sku,
+          status: "error",
+          offerId,
+          error: errMsg,
+        });
+        continue;
+      }
+      existingListing = { ...existingListing, external_offer_id: offerId };
+    }
 
     // Mode 2: Stage as unpublished eBay Inventory API offer (do not publish live yet)
     if (mode === "stage_offer") {
@@ -876,25 +1251,15 @@ export async function publishValidatedEbayListings(
         draftKind: "staged_offer",
       };
 
-      if (existingListing?.id) {
-        await supabase
-          .from("marketplace_listings")
-          .update({
-            title: p.title,
-            listing_price: p.price,
-            currency: p.currency,
-            quantity: p.quantity,
-            status: "draft",
-            external_offer_id: offerId,
-            selling_profile_id: params.profileId,
-            applied_policies: appliedPolicies,
-            validation_errors: [],
-            last_synced_at: nowIso,
-            last_error: null,
-          })
-          .eq("id", existingListing.id);
-      } else {
-        await supabase.from("marketplace_listings").insert({
+      const persisted = await persistEbayListingRow(supabase, {
+        businessId: params.businessId,
+        existingListingId: existingListing?.id ?? claim.listing_id ?? null,
+        lookup: {
+          connectionId: params.connection.id,
+          marketplaceId: p.marketplaceId,
+          inventoryItemId: item.inventoryItemId,
+        },
+        data: {
           business_id: params.businessId,
           connection_id: params.connection.id,
           inventory_item_id: item.inventoryItemId,
@@ -910,7 +1275,25 @@ export async function publishValidatedEbayListings(
           applied_policies: appliedPolicies,
           validation_errors: [],
           last_synced_at: nowIso,
+          last_error: null,
+        },
+      });
+      if (!persisted.ok) {
+        failedCount += 1;
+        const errMsg =
+          persisted.error || "Could not save the staged eBay offer listing row.";
+        await failClaim(errMsg, {
+          external_offer_id: offerId,
+          listing_id: persisted.listingId ?? null,
         });
+        results.push({
+          inventoryItemId: item.inventoryItemId,
+          sku: item.sku,
+          status: "error",
+          offerId,
+          error: errMsg,
+        });
+        continue;
       }
 
       await supabase
@@ -919,6 +1302,22 @@ export async function publishValidatedEbayListings(
         .eq("id", item.inventoryItemId)
         .eq("business_id", params.businessId)
         .eq("listing_status", "unlisted");
+
+      const claimDone = await completeClaim({
+        external_offer_id: offerId,
+        listing_id: persisted.listingId ?? null,
+      });
+      if (!claimDone.ok) {
+        failedCount += 1;
+        results.push({
+          inventoryItemId: item.inventoryItemId,
+          sku: item.sku,
+          status: "error",
+          offerId,
+          error: `Staged offer saved but publish claim update failed: ${claimDone.error}`,
+        });
+        continue;
+      }
 
       stagedCount += 1;
       results.push({
@@ -931,7 +1330,8 @@ export async function publishValidatedEbayListings(
     }
 
     // Mode 1: Publish Offer live (skip re-publish if already active with a listingId)
-    let listingId = existingListing?.external_listing_id ?? null;
+    let listingId =
+      existingListing?.external_listing_id ?? claim.external_listing_id ?? null;
     if (!listingId) {
       const pubRes = await publishEbayOffer({
         accessToken: tokenRes.accessToken,
@@ -942,6 +1342,7 @@ export async function publishValidatedEbayListings(
       if (!pubRes.ok || !pubRes.data?.listingId) {
         failedCount += 1;
         const errMsg = `Publish error: ${pubRes.error?.message || "Unknown"}`;
+        await failClaim(errMsg, { external_offer_id: offerId });
         results.push({
           inventoryItemId: item.inventoryItemId,
           sku: item.sku,
@@ -962,26 +1363,15 @@ export async function publishValidatedEbayListings(
       sellerAccount: params.connection.account_identifier,
     };
 
-    if (existingListing?.id) {
-      await supabase
-        .from("marketplace_listings")
-        .update({
-          title: p.title,
-          listing_price: p.price,
-          currency: p.currency,
-          quantity: p.quantity,
-          status: "active",
-          external_offer_id: offerId,
-          external_listing_id: listingId,
-          selling_profile_id: params.profileId,
-          applied_policies: appliedPolicies,
-          validation_errors: [],
-          last_synced_at: nowIso,
-          last_error: null,
-        })
-        .eq("id", existingListing.id);
-    } else {
-      await supabase.from("marketplace_listings").insert({
+    const persisted = await persistEbayListingRow(supabase, {
+      businessId: params.businessId,
+      existingListingId: existingListing?.id ?? claim.listing_id ?? null,
+      lookup: {
+        connectionId: params.connection.id,
+        marketplaceId: p.marketplaceId,
+        inventoryItemId: item.inventoryItemId,
+      },
+      data: {
         business_id: params.businessId,
         connection_id: params.connection.id,
         inventory_item_id: item.inventoryItemId,
@@ -998,7 +1388,27 @@ export async function publishValidatedEbayListings(
         applied_policies: appliedPolicies,
         validation_errors: [],
         last_synced_at: nowIso,
+        last_error: null,
+      },
+    });
+    if (!persisted.ok) {
+      failedCount += 1;
+      const errMsg =
+        persisted.error || "Could not save the active eBay listing row.";
+      await failClaim(errMsg, {
+        external_offer_id: offerId,
+        external_listing_id: listingId,
+        listing_id: persisted.listingId ?? null,
       });
+      results.push({
+        inventoryItemId: item.inventoryItemId,
+        sku: item.sku,
+        status: "error",
+        offerId,
+        listingId,
+        error: errMsg,
+      });
+      continue;
     }
 
     await supabase
@@ -1006,6 +1416,24 @@ export async function publishValidatedEbayListings(
       .update({ listing_status: "listed" })
       .eq("id", item.inventoryItemId)
       .eq("business_id", params.businessId);
+
+    const claimDone = await completeClaim({
+      external_offer_id: offerId,
+      external_listing_id: listingId,
+      listing_id: persisted.listingId ?? null,
+    });
+    if (!claimDone.ok) {
+      failedCount += 1;
+      results.push({
+        inventoryItemId: item.inventoryItemId,
+        sku: item.sku,
+        status: "error",
+        offerId,
+        listingId,
+        error: `Active listing saved but publish claim update failed: ${claimDone.error}`,
+      });
+      continue;
+    }
 
     publishedCount += 1;
     results.push({
@@ -1018,35 +1446,47 @@ export async function publishValidatedEbayListings(
   }
 
   const processedTotal = publishedCount + stagedCount + draftedCount;
-  await supabase.from("marketplace_sync_logs").insert({
-    business_id: params.businessId,
-    connection_id: params.connection.id,
-    provider: "ebay",
-    sync_type: "listings",
-    status:
-      failedCount === 0
-        ? "completed"
-        : processedTotal > 0
-          ? "partial"
-          : "failed",
-    items_processed: processedTotal,
-    items_failed: failedCount,
-    details: { mode },
-    error_message:
-      failedCount > 0
-        ? results.find((r) => r.status === "error")?.error ?? null
-        : null,
-    completed_at: nowIso,
-  });
+  const { error: syncLogError } = await supabase
+    .from("marketplace_sync_logs")
+    .insert({
+      business_id: params.businessId,
+      connection_id: params.connection.id,
+      provider: "ebay",
+      sync_type: "listings",
+      status:
+        failedCount === 0
+          ? "completed"
+          : processedTotal > 0
+            ? "partial"
+            : "failed",
+      items_processed: processedTotal,
+      items_failed: failedCount,
+      details: { mode },
+      error_message:
+        failedCount > 0
+          ? results.find((r) => r.status === "error")?.error ?? null
+          : null,
+      completed_at: nowIso,
+    });
 
-  return { mode, publishedCount, stagedCount, draftedCount, failedCount, results };
+  return {
+    mode,
+    publishedCount,
+    stagedCount,
+    draftedCount,
+    failedCount,
+    results,
+    ...(syncLogError
+      ? { logError: syncLogError.message || "Could not save eBay sync log." }
+      : {}),
+  };
 }
 
 /**
  * Publishes a single existing eBay listing row (local draft or staged offer)
  * via the official eBay Sell Inventory API.
  */
-export async function publishSingleEbayListingRow(
+async function publishSingleEbayListingRowUnlocked(
   supabase: SupabaseClient,
   params: {
     businessId: string;
@@ -1174,6 +1614,43 @@ export async function publishSingleEbayListingRow(
   }
 
   const inv = params.inventoryItem;
+  const claimRes = await acquireMarketplacePublishClaim(supabase, {
+    businessId: params.businessId,
+    connectionId: params.connection.id,
+    provider: "ebay",
+    marketplaceId: mpInfo.marketplaceId,
+    inventoryItemId: inv?.id ?? null,
+    listingId: params.listing.id,
+    sku: params.listing.sku,
+    idempotencyKey: buildPublishIdempotencyKey({
+      provider: "ebay",
+      connectionId: params.connection.id,
+      marketplaceId: mpInfo.marketplaceId,
+      listingId: params.listing.id,
+      mode: "single",
+    }),
+  });
+  if (!claimRes.ok || !claimRes.claim) {
+    return {
+      ok: false,
+      marketplaceId: mpInfo.marketplaceId,
+      error: claimRes.error || "Could not acquire the eBay publish claim.",
+    };
+  }
+  const claim = claimRes.claim;
+  const failClaim = async (
+    message: string,
+    patch: {
+      external_offer_id?: string | null;
+      external_listing_id?: string | null;
+    } = {}
+  ) => {
+    await updateMarketplacePublishClaim(supabase, {
+      businessId: params.businessId,
+      claimId: claim.id,
+      patch: { status: "failed", last_error: message, ...patch },
+    });
+  };
   const condInfo = mapConditionToEbayInventoryCondition(
     inv?.condition || "near_mint"
   );
@@ -1240,16 +1717,17 @@ export async function publishSingleEbayListingRow(
     fetchImpl: params.fetchImpl,
   });
   if (!invRes.ok) {
-    return {
-      ok: false,
-      error: `eBay Inventory Item error: ${invRes.error?.message || "Unknown"}`,
-    };
+    const error = `eBay Inventory Item error: ${invRes.error?.message || "Unknown"}`;
+    await failClaim(error);
+    return { ok: false, marketplaceId: mpInfo.marketplaceId, error };
   }
 
-  // 2. Create or update Offer (reusing staged external_offer_id if present)
+  // 2. Create or update Offer (reusing staged external_offer_id or the claim)
+  const knownOfferId =
+    params.listing.external_offer_id ?? claim.external_offer_id ?? null;
   const offerRes = await createOrUpdateEbayOffer({
     accessToken: tokenRes.accessToken,
-    existingOfferId: params.listing.external_offer_id ?? null,
+    existingOfferId: knownOfferId,
     sku: params.listing.sku,
     marketplaceId: mpInfo.marketplaceId,
     format:
@@ -1266,13 +1744,38 @@ export async function publishSingleEbayListingRow(
     fetchImpl: params.fetchImpl,
   });
   if (!offerRes.ok || !offerRes.data?.offerId) {
-    return {
-      ok: false,
-      error: `eBay Offer error: ${offerRes.error?.message || "Unknown"}`,
-    };
+    const error = `eBay Offer error: ${offerRes.error?.message || "Unknown"}`;
+    await failClaim(error);
+    return { ok: false, marketplaceId: mpInfo.marketplaceId, error };
   }
 
   const offerId = offerRes.data.offerId;
+  const nowIso = new Date().toISOString();
+  const listingRowId = claim.listing_id ?? params.listing.id;
+
+  // Store the offer ID immediately: a retry after an interrupted publish must
+  // update this offer, never create another offer.
+  const offerClaimSave = await updateMarketplacePublishClaim(supabase, {
+    businessId: params.businessId,
+    claimId: claim.id,
+    patch: { external_offer_id: offerId, listing_id: listingRowId },
+  });
+  if (!offerClaimSave.ok) {
+    const error = `eBay offer ${offerId} was created but its publish claim could not be saved: ${offerClaimSave.error}`;
+    await failClaim(error, { external_offer_id: offerId });
+    return { ok: false, offerId, marketplaceId: mpInfo.marketplaceId, error };
+  }
+  const { data: offerSaved, error: offerSaveErr } = await supabase
+    .from("marketplace_listings")
+    .update({ external_offer_id: offerId, last_error: null })
+    .eq("id", listingRowId)
+    .eq("business_id", params.businessId)
+    .select("id");
+  if (offerSaveErr || !(Array.isArray(offerSaved) ? offerSaved[0] : offerSaved)) {
+    const error = `eBay offer ${offerId} was created but the local listing row could not store its offer ID: ${offerSaveErr?.message || "No row updated"}`;
+    await failClaim(error, { external_offer_id: offerId });
+    return { ok: false, offerId, marketplaceId: mpInfo.marketplaceId, error };
+  }
 
   // 3. Publish Offer live on eBay
   const pubRes = await publishEbayOffer({
@@ -1282,19 +1785,86 @@ export async function publishSingleEbayListingRow(
     fetchImpl: params.fetchImpl,
   });
   if (!pubRes.ok || !pubRes.data?.listingId) {
+    const error = `eBay Publish error: ${pubRes.error?.message || "Unknown"}`;
+    await failClaim(error, { external_offer_id: offerId });
+    return { ok: false, offerId, marketplaceId: mpInfo.marketplaceId, error };
+  }
+  const listingId = pubRes.data.listingId;
+
+  // Store both external IDs and active status so listing status stays accurate.
+  const { data: activeSaved, error: activeSaveErr } = await supabase
+    .from("marketplace_listings")
+    .update({
+      external_offer_id: offerId,
+      external_listing_id: listingId,
+      status: "active",
+      last_synced_at: nowIso,
+      last_error: null,
+    })
+    .eq("id", listingRowId)
+    .eq("business_id", params.businessId)
+    .select("id");
+  if (activeSaveErr || !(Array.isArray(activeSaved) ? activeSaved[0] : activeSaved)) {
+    const error = `eBay listing ${listingId} is active but its local listing row could not be updated: ${activeSaveErr?.message || "No row updated"}`;
+    await failClaim(error, {
+      external_offer_id: offerId,
+      external_listing_id: listingId,
+    });
+    return { ok: false, offerId, listingId, marketplaceId: mpInfo.marketplaceId, error };
+  }
+  if (inv?.id) {
+    const { error: invStatusErr } = await supabase
+      .from("inventory_items")
+      .update({ listing_status: "listed" })
+      .eq("id", inv.id)
+      .eq("business_id", params.businessId);
+    if (invStatusErr) {
+      const error = `eBay listing ${listingId} is active but the inventory listing status could not be updated: ${invStatusErr.message}`;
+      await failClaim(error, {
+        external_offer_id: offerId,
+        external_listing_id: listingId,
+      });
+      return { ok: false, offerId, listingId, marketplaceId: mpInfo.marketplaceId, error };
+    }
+  }
+
+  const claimDone = await updateMarketplacePublishClaim(supabase, {
+    businessId: params.businessId,
+    claimId: claim.id,
+    patch: {
+      status: "completed",
+      last_error: null,
+      external_offer_id: offerId,
+      external_listing_id: listingId,
+      listing_id: listingRowId,
+    },
+  });
+  if (!claimDone.ok) {
     return {
       ok: false,
       offerId,
-      error: `eBay Publish error: ${pubRes.error?.message || "Unknown"}`,
+      listingId,
+      marketplaceId: mpInfo.marketplaceId,
+      error: `eBay listing ${listingId} is active but the publish claim could not be completed: ${claimDone.error}`,
     };
   }
 
   return {
     ok: true,
     offerId,
-    listingId: pubRes.data.listingId,
+    listingId,
     marketplaceId: mpInfo.marketplaceId,
   };
+}
+
+export async function publishSingleEbayListingRow(
+  supabase: SupabaseClient,
+  params: Parameters<typeof publishSingleEbayListingRowUnlocked>[1]
+): ReturnType<typeof publishSingleEbayListingRowUnlocked> {
+  return withEbayPublishLock(
+    `ebay-publish:${params.businessId}:${params.connection.id}`,
+    () => publishSingleEbayListingRowUnlocked(supabase, params)
+  );
 }
 
 /**

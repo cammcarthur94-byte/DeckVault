@@ -85,6 +85,7 @@ import {
   type UserPreferences,
 } from "@/lib/settings/preferences";
 import { SUPPORTED_GAMES } from "@/lib/config/games";
+import type { ScanUsageSummary } from "@/lib/entitlements";
 
 type SettingsSection =
   | "profile"
@@ -128,7 +129,7 @@ interface SettingsWorkspaceProps {
   locations: LocationOption[];
   connectedProviders: string[];
   hasEmailIdentity: boolean;
-  scansThisMonth: number;
+  scanUsage: ScanUsageSummary;
   connectedMarketplaces: number;
   monthLabel: string;
   teamMembers: TeamMember[];
@@ -2088,61 +2089,118 @@ function TeamSection({
   );
 }
 
+function formatQuotaValue(value: number | null): string {
+  if (value === null) return "Unlimited";
+  if (value >= Number.MAX_SAFE_INTEGER / 2) return "Unlimited";
+  return value.toLocaleString();
+}
+
 function BillingSection({
-  scansThisMonth,
+  scanUsage,
   connectedMarketplaces,
   monthLabel,
+  memberCount,
 }: {
-  scansThisMonth: number;
+  scanUsage: ScanUsageSummary;
   connectedMarketplaces: number;
   monthLabel: string;
+  memberCount: number;
 }) {
+  const plan = scanUsage.plan;
+  const billingConnected = Boolean(plan.billingProvider);
+  const resetsLabel = (() => {
+    const date = new Date(scanUsage.resetsAt);
+    if (Number.isNaN(date.getTime())) return "Next month";
+    return date.toLocaleDateString("en-US", {
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+      timeZone: "UTC",
+    });
+  })();
+  const marketplaceAllowance =
+    plan.maxConnectedMarketplaces === null
+      ? "Unlimited"
+      : `${connectedMarketplaces.toLocaleString()} / ${plan.maxConnectedMarketplaces.toLocaleString()}`;
+  const renewalLabel = plan.currentPeriodEnd
+    ? new Date(plan.currentPeriodEnd).toLocaleDateString("en-US", {
+        month: "short",
+        day: "numeric",
+        year: "numeric",
+        timeZone: "UTC",
+      })
+    : billingConnected
+      ? "Managed by billing provider"
+      : "No paid subscription";
+
   return (
     <div className="space-y-3">
       <Card className="shadow-xs">
         <CardHeader className="px-4 pb-2 pt-3">
           <CardTitle className="flex items-center gap-2 text-sm">
             <CreditCard className="h-4 w-4 text-primary" />
-            Billing is not set up
+            {billingConnected ? "Plan and usage" : "Billing is not connected"}
           </CardTitle>
           <CardDescription className="text-[11px]">
-            This workspace is not connected to a paid plan. Billing details will
-            appear here when billing is enabled.
+            {billingConnected
+              ? "Usage limits are enforced on the server for this workspace plan. Contact billing support to change plans."
+              : "This workspace is not connected to a paid billing provider. Scan usage is still tracked and limited by the workspace plan configuration."}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3 px-4 pb-4 pt-0">
-          <div className="grid gap-2 sm:grid-cols-3">
+          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
             <div className="rounded-md border p-2.5">
               <p className="text-[10px] text-muted-foreground">Current Plan</p>
-              <p className="mt-0.5 text-xs font-semibold">No plan connected</p>
+              <p className="mt-0.5 text-xs font-semibold">{plan.planName}</p>
+              <p className="text-[10px] capitalize text-muted-foreground">
+                Plan: {plan.planKey.replace(/_/g, " ")} · {plan.status.replace(/_/g, " ")}
+              </p>
             </div>
             <div className="rounded-md border p-2.5">
               <p className="text-[10px] text-muted-foreground">
                 AI Scans This Month
               </p>
               <p className="mt-0.5 text-xs font-semibold tabular-nums">
-                {scansThisMonth.toLocaleString()}
+                {scanUsage.used.toLocaleString()} / {formatQuotaValue(scanUsage.quota)}
               </p>
-              <p className="text-[10px] text-muted-foreground">{monthLabel}</p>
+              <p className="text-[10px] text-muted-foreground">
+                {monthLabel}
+                {typeof scanUsage.userUsed === "number"
+                  ? ` · ${scanUsage.userUsed.toLocaleString()} by you`
+                  : ""}
+              </p>
             </div>
             <div className="rounded-md border p-2.5">
               <p className="text-[10px] text-muted-foreground">
                 Connected Marketplaces
               </p>
               <p className="mt-0.5 text-xs font-semibold tabular-nums">
-                {connectedMarketplaces.toLocaleString()}
+                {marketplaceAllowance}
               </p>
+              <p className="text-[10px] text-muted-foreground">
+                {memberCount.toLocaleString()} workspace member{memberCount === 1 ? "" : "s"}
+              </p>
+            </div>
+            <div className="rounded-md border p-2.5">
+              <p className="text-[10px] text-muted-foreground">Quota Resets</p>
+              <p className="mt-0.5 text-xs font-semibold">{resetsLabel}</p>
+              <p className="text-[10px] text-muted-foreground">UTC monthly period</p>
             </div>
           </div>
 
           <div className="grid gap-x-6 gap-y-2 border-t pt-3 text-[11px] sm:grid-cols-2">
             {[
-              ["Monthly Price", "Not available"],
-              ["Monthly AI Scan Allowance", "Not set"],
-              ["Scans Remaining", "Not tracked"],
-              ["Connected Marketplace Allowance", "Not set"],
-              ["Subscription Renewal Date", "Not available"],
-              ["Billing Status", "Not set up"],
+              ["Monthly Price", billingConnected ? "Set by billing provider" : "Not configured"],
+              ["Monthly AI Scan Allowance", formatQuotaValue(scanUsage.quota)],
+              ["Scans Remaining", formatQuotaValue(scanUsage.remaining)],
+              [
+                "Connected Marketplace Allowance",
+                plan.maxConnectedMarketplaces === null
+                  ? "Unlimited"
+                  : `${connectedMarketplaces.toLocaleString()} / ${plan.maxConnectedMarketplaces.toLocaleString()}`,
+              ],
+              ["Subscription Renewal Date", renewalLabel],
+              ["Billing Status", billingConnected ? plan.status.replace(/_/g, " ") : "Not connected"],
             ].map(([label, value]) => (
               <div
                 key={label}
@@ -2154,12 +2212,32 @@ function BillingSection({
             ))}
           </div>
 
+          {scanUsage.quotaExceeded ? (
+            <Alert className="border-amber-300 py-2">
+              <AlertTriangle className="h-4 w-4" />
+              <AlertDescription className="text-[11px]">
+                Monthly scan quota reached. New scans are blocked until the quota
+                resets on {resetsLabel} UTC.
+              </AlertDescription>
+            </Alert>
+          ) : null}
+
+          {plan.migrationPending ? (
+            <Alert className="border-amber-300 py-2">
+              <AlertTriangle className="h-4 w-4" />
+              <AlertDescription className="text-[11px]">
+                Usage tracking migration 0015 is not applied yet. Scan limits are
+                shown from the fallback count until the database migration is applied.
+              </AlertDescription>
+            </Alert>
+          ) : null}
+
           <Alert className="py-2">
             <Info className="h-4 w-4" />
             <AlertDescription className="text-[11px]">
-              Plan selection, subscription management, billing history, and
-              payment methods are not available because billing is not connected
-              to this workspace yet.
+              {billingConnected
+                ? "Plan selection, payment methods, and invoice history are managed by the billing provider and are not editable in DeckLedger."
+                : "Plan selection, subscription management, billing history, and payment methods are unavailable until a billing provider is configured. No charges can be created from DeckLedger."}
             </AlertDescription>
           </Alert>
         </CardContent>
@@ -2177,7 +2255,7 @@ export function SettingsWorkspace({
   locations,
   connectedProviders,
   hasEmailIdentity,
-  scansThisMonth,
+  scanUsage,
   connectedMarketplaces,
   monthLabel,
   teamMembers,
@@ -2418,9 +2496,10 @@ export function SettingsWorkspace({
           )}
           {section === "billing" && (
             <BillingSection
-              scansThisMonth={scansThisMonth}
+              scanUsage={scanUsage}
               connectedMarketplaces={connectedMarketplaces}
               monthLabel={monthLabel}
+              memberCount={teamMembers.length}
             />
           )}
         </div>

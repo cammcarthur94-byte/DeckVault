@@ -5,13 +5,16 @@ import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import { rollbackInventoryImport } from "@/lib/inventory/import/rollback";
 import { processInventoryImportJob } from "@/lib/inventory/import/processor";
+import { enforceRateLimit } from "@/lib/api/rate-limit-guard";
+import { recordBackgroundJobFailure } from "@/lib/monitoring/logger";
+import { buildPaginationMeta, parsePagination } from "@/lib/api/pagination";
 
 const actionSchema = z.object({
   action: z.enum(["rollback", "retry"]),
 });
 
 export async function GET(
-  _request: Request,
+  request: Request,
   context: { params: Promise<{ importId: string }> }
 ) {
   const tenant = await getTenantContext();
@@ -27,8 +30,12 @@ export async function GET(
     return NextResponse.json({ error: "Supabase not configured." }, { status: 503 });
   }
   const businessId = tenant.activeBusiness.id;
+  const pagination = parsePagination(new URL(request.url), {
+    defaultPageSize: 200,
+    maxPageSize: 1000,
+  });
 
-  const [{ data: importRecord, error: importError }, { data: rows, error: rowsError }] =
+  const [{ data: importRecord, error: importError }, { data: rows, error: rowsError, count: rowCount }] =
     await Promise.all([
       supabase
         .from("inventory_imports")
@@ -39,11 +46,13 @@ export async function GET(
       supabase
         .from("inventory_import_rows")
         .select(
-          "id, row_index, status, raw_row, normalized_row, match_result, match_status, match_confidence, match_method, duplicate_info, planned_action, errors, warnings, applied_item_id, applied_action, before_snapshot, after_snapshot, review_reason, created_at, updated_at"
+          "id, row_index, status, raw_row, normalized_row, match_result, match_status, match_confidence, match_method, duplicate_info, planned_action, errors, warnings, applied_item_id, applied_action, before_snapshot, after_snapshot, review_reason, created_at, updated_at",
+          { count: "exact" }
         )
         .eq("import_id", importId)
         .eq("business_id", businessId)
-        .order("row_index", { ascending: true }),
+        .order("row_index", { ascending: true })
+        .range(pagination.from, pagination.to),
     ]);
   if (importError || !importRecord) {
     return NextResponse.json(
@@ -54,7 +63,17 @@ export async function GET(
   if (rowsError) {
     return NextResponse.json({ error: rowsError.message }, { status: 500 });
   }
-  return NextResponse.json({ import: importRecord, rows: rows ?? [] });
+  const rowList = rows ?? [];
+  return NextResponse.json({
+    import: importRecord,
+    rows: rowList,
+    pagination: buildPaginationMeta({
+      page: pagination.page,
+      pageSize: pagination.pageSize,
+      total: rowCount ?? null,
+      rowCount: rowList.length,
+    }),
+  });
 }
 
 export async function POST(
@@ -83,6 +102,12 @@ export async function POST(
   }
   const businessId = tenant.activeBusiness.id;
   const userId = tenant.user.id;
+  const rate = await enforceRateLimit(request, supabase, {
+    scope: "import",
+    businessId,
+    userId,
+  });
+  if (rate.blocked) return rate.blocked;
 
   if (parsed.data.action === "rollback") {
     if (tenant.activeRole !== "owner" && tenant.activeRole !== "admin") {
@@ -196,15 +221,29 @@ export async function POST(
         userId,
       });
     } catch (err) {
-      console.error(
-        "inventory import retry failed",
-        err instanceof Error ? err.message : err
+      await recordBackgroundJobFailure(
+        {
+          event: "inventory_import_retry_failed",
+          businessId,
+          jobId,
+          message: err instanceof Error ? err.message : String(err),
+          service: "inventory_import",
+          metadata: { importId, requestId: rate.requestId },
+        },
+        supabase
       );
     }
   });
 
   return NextResponse.json(
-    { ok: true, queued: true, importId, jobId, resetFailedRows: failedIds.length },
-    { status: 202 }
+    {
+      ok: true,
+      queued: true,
+      importId,
+      jobId,
+      resetFailedRows: failedIds.length,
+      requestId: rate.requestId,
+    },
+    { status: 202, headers: rate.headers }
   );
 }

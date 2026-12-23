@@ -17,6 +17,7 @@ import { reconcileDuplicateDatabaseListings } from "@/lib/inventory/duplicate-re
 import { runListingReconciliation } from "@/lib/marketplaces/listing-reconciliation";
 import { syncEbayPoliciesToDb } from "@/lib/marketplaces/ebay-workflows";
 import { getEbayMarketplaceInfo } from "@/lib/marketplaces/ebay";
+import { getEbayDeploymentReadiness } from "@/lib/marketplaces/ebay-readiness";
 import {
   processInventorySyncQueue,
   retryFailedInventorySync,
@@ -55,7 +56,7 @@ async function runDiagnosticsForConnection(
       supabase
         .from("marketplace_credentials")
         .select(
-          "encrypted_access_token, access_token_expires_at, scopes"
+          "encrypted_access_token, encrypted_refresh_token, access_token_expires_at, refresh_token_expires_at, scopes"
         )
         .eq("connection_id", connectionId)
         .eq("business_id", businessId)
@@ -94,7 +95,9 @@ async function runDiagnosticsForConnection(
   const conn = connRes.data as MarketplaceConnectionRecord;
   const cred = credRes.data as {
     encrypted_access_token?: string | null;
+    encrypted_refresh_token?: string | null;
     access_token_expires_at?: string | null;
+    refresh_token_expires_at?: string | null;
     scopes?: string[] | null;
   } | null;
 
@@ -144,12 +147,16 @@ async function runDiagnosticsForConnection(
     hasValidCredentials:
       conn.status === "csv_only" || Boolean(cred?.encrypted_access_token),
     tokenExpiresAt: cred?.access_token_expires_at ?? null,
+    hasRefreshToken: Boolean(cred?.encrypted_refresh_token),
+    refreshTokenExpiresAt: cred?.refresh_token_expires_at ?? null,
     scopes: Array.isArray(cred?.scopes) ? cred.scopes : [],
     listings: normalizedListings,
     pendingSyncJobs,
     failedSyncJobs,
     cachedEbayPolicies: (policiesRes.data ?? []) as EbayBusinessPolicyRecord[],
     defaultEbayProfile: (profileRes.data as EbaySellingProfileRecord | null) ?? null,
+    ebayDeploymentReadiness:
+      conn.provider === "ebay" ? getEbayDeploymentReadiness() : null,
   });
 }
 

@@ -144,19 +144,57 @@ export async function PATCH(
     );
   }
 
+  // Validate location ownership before writing. The database trigger also
+  // enforces this rule for every write path.
+  if (parsed.data.location_id) {
+    const { data: location } = await supabase
+      .from("inventory_locations")
+      .select("id")
+      .eq("id", parsed.data.location_id)
+      .eq("business_id", tenant.activeBusiness.id)
+      .eq("is_archived", false)
+      .maybeSingle();
+    if (!location) {
+      return NextResponse.json(
+        { error: "Selected inventory location was not found or is archived." },
+        { status: 400 }
+      );
+    }
+  }
+
   const { notes, ...updateFields } = parsed.data;
-  const { data: updated, error } = await supabase
+  let updateQuery = supabase
     .from("inventory_items")
     .update(updateFields)
     .eq("id", itemId)
-    .eq("business_id", tenant.activeBusiness.id)
-    .select("*")
-    .single();
+    .eq("business_id", tenant.activeBusiness.id);
 
-  if (error || !updated) {
+  // Manual quantity edits use an optimistic check against the quantity and
+  // reservation that were read. A concurrent sale or reservation change makes
+  // this update match zero rows, so the edit never overwrites the sale.
+  if (parsed.data.quantity !== undefined) {
+    updateQuery = updateQuery
+      .eq("quantity", existing.quantity)
+      .eq("reserved_quantity", existing.reserved_quantity);
+  }
+
+  const { data: updatedRows, error } = await updateQuery.select("*");
+  const updated = Array.isArray(updatedRows) ? updatedRows[0] : updatedRows;
+
+  if (error) {
     return NextResponse.json(
-      { error: error?.message || "Update failed." },
+      { error: error.message || "Update failed." },
       { status: 500 }
+    );
+  }
+
+  if (!updated) {
+    return NextResponse.json(
+      {
+        error:
+          "Inventory changed while you were editing. Refresh the item and try again.",
+      },
+      { status: 409 }
     );
   }
 

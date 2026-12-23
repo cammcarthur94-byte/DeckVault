@@ -1,6 +1,9 @@
 import { NextResponse } from "next/server";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
-import { verifyWooCommerceAuthState } from "@/lib/marketplaces/woocommerce";
+import {
+  normalizeWooCommerceStoreUrl,
+  verifyWooCommerceAuthState,
+} from "@/lib/marketplaces/woocommerce";
 import { saveEncryptedCredentials } from "@/lib/marketplaces/credentials";
 import { getMarketplaceDefinition } from "@/lib/marketplaces/registry";
 
@@ -25,12 +28,17 @@ export async function POST(request: Request) {
   }
 
   const state = verifyWooCommerceAuthState(body.user_id);
-  if (!state) {
+  const storeUrl = state ? normalizeWooCommerceStoreUrl(state.storeUrl) : null;
+  if (!state || !storeUrl) {
     return NextResponse.json(
       { error: "Invalid or expired WooCommerce auth state." },
       { status: 401 }
     );
   }
+  const keyPermissions =
+    body.key_permissions === "read" || body.key_permissions === "read_write"
+      ? body.key_permissions
+      : "read_write";
 
   const supabase = createSupabaseAdminClient();
   const def = getMarketplaceDefinition("woocommerce");
@@ -41,15 +49,15 @@ export async function POST(request: Request) {
     );
   }
 
-  const hostname = new URL(state.storeUrl).hostname;
+  const hostname = new URL(storeUrl).hostname;
   const accountKey = `woocommerce:${hostname}`;
   const nowIso = new Date().toISOString();
   let connectionId = state.connectionId || null;
 
   const nextSettings = {
-    storeUrl: state.storeUrl,
+    storeUrl,
     keyId: body.key_id ?? null,
-    keyPermissions: body.key_permissions || "read_write",
+    keyPermissions,
     authMode: "wc_auth",
   };
 
@@ -68,7 +76,7 @@ export async function POST(request: Request) {
           status: "connected",
           account_key: accountKey,
           account_identifier: hostname,
-          shop_domain: state.storeUrl,
+          shop_domain: storeUrl,
           capabilities: def.capabilities,
           settings: {
             ...((existing.settings as Record<string, unknown>) ?? {}),
@@ -100,7 +108,7 @@ export async function POST(request: Request) {
         .update({
           status: "connected",
           account_identifier: hostname,
-          shop_domain: state.storeUrl,
+          shop_domain: storeUrl,
           capabilities: def.capabilities,
           settings: {
             ...((existingByKey.settings as Record<string, unknown>) ?? {}),
@@ -121,7 +129,7 @@ export async function POST(request: Request) {
           environment: "production",
           account_key: accountKey,
           account_identifier: hostname,
-          shop_domain: state.storeUrl,
+          shop_domain: storeUrl,
           currency: "USD",
           status: "connected",
           capabilities: def.capabilities,
@@ -149,7 +157,7 @@ export async function POST(request: Request) {
     accessToken: body.consumer_key,
     refreshToken: body.consumer_secret,
     tokenType: "WooBasicAuth",
-    scopes: [body.key_permissions || "read_write"],
+    scopes: [keyPermissions],
   });
 
   if (!credSave.ok) {

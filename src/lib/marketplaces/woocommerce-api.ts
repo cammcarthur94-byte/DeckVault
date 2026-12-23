@@ -1,5 +1,11 @@
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import { withExponentialBackoff } from "@/lib/reliability/retry";
 import type { FetchLike } from "@/lib/marketplaces/ebay-api";
+import {
+  isPublicIpAddress,
+  normalizeWooCommerceStoreUrl,
+} from "@/lib/marketplaces/woocommerce";
 
 export interface WooCommerceApiError {
   status: number;
@@ -75,7 +81,53 @@ export async function wooCommerceApiRequest<T>(
     fetchImpl?: FetchLike;
   }
 ): Promise<WooCommerceApiResult<T>> {
-  const cleanStore = storeUrl.replace(/\/+$/, "");
+  const cleanStore = normalizeWooCommerceStoreUrl(storeUrl);
+  if (!cleanStore) {
+    return {
+      ok: false,
+      status: 400,
+      error: {
+        status: 400,
+        message: "WooCommerce store URL must be a public HTTPS host.",
+      },
+    };
+  }
+
+  // Resolve the host before the real outbound request so a public-looking
+  // hostname cannot point at loopback, private, or cloud metadata addresses.
+  // Custom fetch implementations are used by tests and injected transports.
+  if (!options.fetchImpl) {
+    const rawHost = new URL(cleanStore).hostname.replace(/^\[|\]$/g, "");
+    if (isIP(rawHost) === 0) {
+      try {
+        const records = await lookup(rawHost, { all: true, verbatim: true });
+        if (
+          records.length === 0 ||
+          records.some((record) => !isPublicIpAddress(record.address))
+        ) {
+          return {
+            ok: false,
+            status: 400,
+            error: {
+              status: 400,
+              message:
+                "WooCommerce store URL resolves to a private or reserved address.",
+            },
+          };
+        }
+      } catch {
+        return {
+          ok: false,
+          status: 400,
+          error: {
+            status: 400,
+            message: "Could not resolve WooCommerce store hostname.",
+          },
+        };
+      }
+    }
+  }
+
   const cleanPath = path.startsWith("/") ? path : `/${path}`;
   const url = `${cleanStore}/wp-json/wc/v3${cleanPath}`;
   const fetchFn = options.fetchImpl ?? fetch;

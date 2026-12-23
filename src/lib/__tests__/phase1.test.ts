@@ -36,7 +36,7 @@ describe("Phase 1: Tenant RBAC & Business Slug Helpers", () => {
 });
 
 describe("Phase 1: Route Protection Matchers", () => {
-  it("protects all 12 dashboard workspace paths", () => {
+  it("protects all sidebar workspace paths", () => {
     for (const item of SIDEBAR_NAVIGATION) {
       expect(isProtectedPath(item.href)).toBe(true);
     }
@@ -73,21 +73,25 @@ describe("Phase 1: Supported Games & Navigation Registry", () => {
     );
   });
 
-  it("exposes all 12 sidebar navigation modules", () => {
+  it("exposes all expected sidebar navigation modules", () => {
     const labels = SIDEBAR_NAVIGATION.map((n) => n.label);
     expect(labels).toEqual([
       "Dashboard",
       "Analytics",
       "Scanning",
       "Scan & Sift",
+      "Scan History",
       "Inventory",
       "Locations",
+      "Inventory Cleanup",
       "Listings",
       "Orders",
       "Pick Lists",
       "Repricing",
       "Marketplaces",
+      "Activity Log",
       "Settings",
+      "Help & Support",
     ]);
   });
 });

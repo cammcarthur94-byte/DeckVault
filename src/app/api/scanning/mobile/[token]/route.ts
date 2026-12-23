@@ -17,6 +17,16 @@ import {
 } from "@/lib/scanning/session-policy";
 import { SUPPORTED_GAME_SLUGS } from "@/lib/config/games";
 import { getPreferencesForBusiness } from "@/lib/settings/preferences";
+import { enforceRateLimit } from "@/lib/api/rate-limit-guard";
+import {
+  consumeScanUsage,
+  scanQuotaExceededMessage,
+} from "@/lib/entitlements";
+import {
+  logEvent,
+  recordBackgroundJobFailure,
+  recordOperationalError,
+} from "@/lib/monitoring/logger";
 
 export const maxDuration = 60;
 
@@ -200,6 +210,17 @@ export async function POST(
     );
   }
 
+  const rate = await enforceRateLimit(request, supabase, {
+    scope: "scan_upload",
+    businessId: String(session.business_id),
+    userId: user?.id ?? null,
+    bucketSuffix:
+      user?.id ??
+      `qr:${createHash("sha256").update(token).digest("hex").slice(0, 16)}`,
+  });
+  if (rate.blocked) return rate.blocked;
+  const requestId = rate.requestId;
+
   const formData = await request.formData();
   const frontFile = formData.get("front");
   const backFile = formData.get("back");
@@ -256,6 +277,46 @@ export async function POST(
           ? "This image is already being processed."
           : "Duplicate image already processed in this session.",
     });
+  }
+
+  const quota = await consumeScanUsage(supabase, {
+    businessId: String(session.business_id),
+    userId: user?.id ?? null,
+    sessionId: String(session.id),
+    scanItemId: existing?.id ?? null,
+    sourceType: "mobile_qr",
+    idempotencyKey: `scan:${contentHash}`,
+  });
+  if (!quota.allowed) {
+    if (quota.error) {
+      await recordOperationalError(
+        {
+          category: "application",
+          event: "scan_quota_check_failed",
+          message: quota.error,
+          requestId,
+          businessId: String(session.business_id),
+        },
+        supabase
+      );
+      return NextResponse.json(
+        {
+          error: quota.error,
+          code: "SCAN_USAGE_UNAVAILABLE",
+          requestId,
+        },
+        { status: quota.error.includes("migration 0015") ? 503 : 500 }
+      );
+    }
+    return NextResponse.json(
+      {
+        error: scanQuotaExceededMessage(quota),
+        code: "SCAN_QUOTA_EXCEEDED",
+        quota,
+        requestId,
+      },
+      { status: 429, headers: rate.headers }
+    );
   }
 
   const itemId = existing?.id ?? randomUUID();
@@ -379,27 +440,39 @@ export async function POST(
       })
       .eq("id", itemId)
       .eq("business_id", session.business_id);
+    await recordBackgroundJobFailure(
+      {
+        event: "mobile_scan_enqueue_failed",
+        businessId: String(session.business_id),
+        message: "Could not queue recognition job.",
+        service: "scanning",
+        metadata: { scanItemId: itemId, requestId },
+      },
+      supabase
+    );
     return NextResponse.json(
-      { error: "Could not queue recognition job. Please retry.", scanItemId: itemId },
+      {
+        error: "Could not queue recognition job. Please retry.",
+        scanItemId: itemId,
+        requestId,
+      },
       { status: 500 }
     );
   }
 
   await recomputeSessionCounters(supabase, session.id);
 
-  console.info(
-    JSON.stringify({
-      event: "mobile_scan_uploaded",
-      scanItemId: itemId,
-      clientScanId,
-      captureMethod,
-      captureDimensions,
-      uploadBytes: frontBuffer.length,
-      mimeType: frontMime,
-      imageSha256: createHash("sha256").update(frontBuffer).digest("hex"),
-      reprocessed: Boolean(existing),
-    })
-  );
+  logEvent("info", "mobile_scan_uploaded", {
+    requestId,
+    businessId: String(session.business_id),
+    scanItemId: itemId,
+    clientScanId,
+    captureMethod,
+    captureDimensions,
+    uploadBytes: frontBuffer.length,
+    mimeType: frontMime,
+    reprocessed: Boolean(existing),
+  });
 
   // Respond immediately with the upload acknowledgment, then process the queue
   // after the response has been sent.
@@ -411,9 +484,15 @@ export async function POST(
         concurrency: 1,
       });
     } catch (err) {
-      console.error(
-        "mobile scan queue processing failed",
-        err instanceof Error ? err.message : err
+      await recordBackgroundJobFailure(
+        {
+          event: "mobile_scan_queue_processing_failed",
+          businessId: String(session.business_id),
+          message: err instanceof Error ? err.message : String(err),
+          service: "scanning",
+          metadata: { requestId },
+        },
+        supabase
       );
     }
   });
@@ -424,7 +503,8 @@ export async function POST(
       status: "queued",
       queued: true,
       reprocessed: Boolean(existing),
+      requestId,
     },
-    { status: 202 }
+    { status: 202, headers: rate.headers }
   );
 }

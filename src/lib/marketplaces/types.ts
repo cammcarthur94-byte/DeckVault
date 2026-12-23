@@ -63,6 +63,12 @@ export interface MarketplaceConnectionRecord {
   auth_error?: string | null;
   last_synced_at: string | null;
   last_error: string | null;
+  webhook_verified_at?: string | null;
+  webhook_status?: Record<string, unknown> | null;
+  last_webhook_delivery_at?: string | null;
+  last_webhook_topic?: string | null;
+  last_sync_attempt_at?: string | null;
+  last_successful_sync_at?: string | null;
   created_at: string;
   updated_at: string;
 }

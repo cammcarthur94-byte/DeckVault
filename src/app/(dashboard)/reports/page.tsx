@@ -11,6 +11,7 @@ import type {
 import { AnalyticsWorkspace } from "@/components/analytics/analytics-workspace";
 import { PageHeader } from "@/components/shared/page-header";
 import { PageLoadingSkeleton } from "@/components/shared/loading-skeleton";
+import { extractConnectionFeeOverride } from "@/lib/marketplaces/fee-schedules";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 
 export const metadata = { title: "Reports & Analytics" };
@@ -33,7 +34,7 @@ async function ReportsContent() {
     );
   }
 
-  const baseCurrency = tenant.activeBusiness.base_currency || "USD";
+  const baseCurrency = (tenant.activeBusiness.base_currency || "USD").toUpperCase();
   const supabase = await createSupabaseServerClient();
   const [invRes, ordersRes, scansRes, listingsRes, connRes] = supabase
     ? await Promise.all([
@@ -61,7 +62,7 @@ async function ReportsContent() {
         supabase
           .from("marketplace_connections")
           .select(
-            "id, provider, account_identifier, shop_domain, status, last_synced_at"
+            "id, provider, region, settings, account_identifier, shop_domain, status, last_synced_at"
           )
           .eq("business_id", tenant.activeBusiness.id),
       ])
@@ -72,6 +73,14 @@ async function ReportsContent() {
         { data: [] },
         { data: [] },
       ];
+
+  const loadErrors = [
+    invRes.error ? `Inventory: ${invRes.error.message}` : null,
+    ordersRes.error ? `Orders: ${ordersRes.error.message}` : null,
+    scansRes.error ? `Scans: ${scansRes.error.message}` : null,
+    listingsRes.error ? `Listings: ${listingsRes.error.message}` : null,
+    connRes.error ? `Marketplace connections: ${connRes.error.message}` : null,
+  ].filter((value): value is string => Boolean(value));
 
   const rawInventory = invRes.data ?? [];
   const costByItemId = new Map<string, number | null>();
@@ -111,6 +120,27 @@ async function ReportsContent() {
     });
 
   const connectionRows = connRes.data ?? [];
+  const regionByConnection = new Map<string, string>();
+  const feeOverrideByConnection = new Map<
+    string,
+    ReturnType<typeof extractConnectionFeeOverride>
+  >();
+  const currencyRegionFallback: Record<string, string> = {
+    CAD: "CA",
+    GBP: "GB",
+    AUD: "AU",
+  };
+  for (const conn of connectionRows) {
+    const id = String(conn.id ?? "");
+    const region = String(conn.region ?? "").trim().toUpperCase();
+    if (region) regionByConnection.set(id, region);
+    feeOverrideByConnection.set(
+      id,
+      extractConnectionFeeOverride(
+        (conn.settings ?? null) as Record<string, unknown> | null
+      )
+    );
+  }
 
   // Active listings use the same dedupe rule as the Dashboard: one listing per
   // account + external listing ID, so duplicate DB rows do not inflate counts.
@@ -141,13 +171,20 @@ async function ReportsContent() {
           : null,
       };
     });
+    const connectionId = String(o.connection_id ?? "");
+    const orderCurrency = (o.currency || baseCurrency).trim().toUpperCase();
+    const region =
+      regionByConnection.get(connectionId) ||
+      currencyRegionFallback[orderCurrency] ||
+      "US";
     return {
       marketplace: o.marketplace,
       order_status: o.order_status,
       total_value: Number(o.total_value ?? 0),
       order_date: o.order_date,
-      currency: o.currency || baseCurrency,
-      region: "US",
+      currency: orderCurrency,
+      region,
+      connection_fee_override: feeOverrideByConnection.get(connectionId) ?? null,
       items,
     };
   });
@@ -181,6 +218,15 @@ async function ReportsContent() {
           { label: "Analytics" },
         ]}
       />
+      {loadErrors.length > 0 ? (
+        <Alert variant="destructive">
+          <AlertTriangle className="h-4 w-4" />
+          <AlertTitle>Some analytics data could not be loaded</AlertTitle>
+          <AlertDescription className="text-xs">
+            {loadErrors.join(" ")} Charts and totals may be incomplete until the failed queries succeed.
+          </AlertDescription>
+        </Alert>
+      ) : null}
       <AnalyticsWorkspace
         inventory={inventory}
         orders={orderRows}

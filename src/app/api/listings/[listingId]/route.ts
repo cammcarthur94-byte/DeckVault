@@ -14,6 +14,7 @@ import {
 } from "@/lib/marketplaces/ebay-workflows";
 import { publishInventoryItemToShopify } from "@/lib/marketplaces/shopify-workflows";
 import type { MarketplaceConnectionRecord } from "@/lib/marketplaces/types";
+import { enforceRateLimit } from "@/lib/api/rate-limit-guard";
 
 const patchListingSchema = z.object({
   title: z.string().trim().min(3).max(80).optional(),
@@ -45,6 +46,16 @@ export async function PATCH(
   if (!supabase) {
     return NextResponse.json({ error: "Supabase not configured." }, { status: 503 });
   }
+
+  const rate =
+    parsed.data.action === "publish"
+      ? await enforceRateLimit(request, supabase, {
+          scope: "publish",
+          businessId: tenant.activeBusiness.id,
+          userId: tenant.user?.id ?? null,
+        })
+      : { blocked: null, headers: {}, requestId: "" };
+  if (rate.blocked) return rate.blocked;
 
   const { data: listing } = await supabase
     .from("marketplace_listings")

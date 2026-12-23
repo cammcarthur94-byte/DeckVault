@@ -4,6 +4,7 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import { buildMobileScanQr } from "@/lib/scanning/mobile-qr";
+import { enforceRateLimit } from "@/lib/api/rate-limit-guard";
 
 const createSessionSchema = z.object({
   name: z.string().trim().max(120).optional(),
@@ -72,6 +73,13 @@ export async function POST(request: Request) {
     );
   }
 
+  const rate = await enforceRateLimit(request, supabase, {
+    scope: "session",
+    businessId: tenant.activeBusiness.id,
+    userId: tenant.user.id,
+  });
+  if (rate.blocked) return rate.blocked;
+
   const resolvedName =
     parsed.data.name && parsed.data.name.length > 0
       ? parsed.data.name
@@ -99,6 +107,6 @@ export async function POST(request: Request) {
 
   return NextResponse.json(
     { session, ...qr },
-    { status: 201 }
+    { status: 201, headers: rate.headers }
   );
 }

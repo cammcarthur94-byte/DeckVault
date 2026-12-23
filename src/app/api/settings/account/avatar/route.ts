@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { getTenantContext } from "@/lib/tenant/context";
+import { enforceRateLimit } from "@/lib/api/rate-limit-guard";
 
 const MAX_AVATAR_BYTES = 5 * 1024 * 1024;
 const ALLOWED_TYPES: Record<string, string> = {
@@ -15,6 +16,14 @@ export async function POST(request: Request) {
   if (tenant.status !== "ready" || !tenant.user) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
+
+  const serverClient = await createSupabaseServerClient();
+  const rate = await enforceRateLimit(request, serverClient, {
+    scope: "upload",
+    businessId: tenant.activeBusiness?.id ?? `user:${tenant.user.id}`,
+    userId: tenant.user.id,
+  });
+  if (rate.blocked) return rate.blocked;
 
   const form = await request.formData().catch(() => null);
   const file = form?.get("file");
@@ -38,7 +47,6 @@ export async function POST(request: Request) {
     );
   }
 
-  const serverClient = await createSupabaseServerClient();
   const supabase = createSupabaseAdminClient() ?? serverClient;
   if (!supabase) {
     return NextResponse.json(

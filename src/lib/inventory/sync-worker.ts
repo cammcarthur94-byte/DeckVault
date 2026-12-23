@@ -11,6 +11,10 @@ import {
   isMissingRelationError,
   recordInventoryConflict,
 } from "@/lib/inventory/stock";
+import {
+  recordBackgroundJobFailure,
+  recordMarketplaceApiFailure,
+} from "@/lib/monitoring/logger";
 
 export interface InventorySyncQueueSummary {
   processed: number;
@@ -87,6 +91,80 @@ async function resolveListingConflicts(
   }
 }
 
+export async function recoverStaleInventorySyncJobs(
+  supabase: SupabaseClient,
+  opts: {
+    businessId?: string;
+    staleBefore: Date;
+    nowIso?: string;
+  }
+): Promise<{ requeued: number; failed: number; error?: string }> {
+  const nowIso = opts.nowIso ?? new Date().toISOString();
+  let query = supabase
+    .from("inventory_sync_queue")
+    .select("id, business_id, attempts, max_attempts")
+    .eq("status", "processing")
+    .lt("updated_at", opts.staleBefore.toISOString());
+  if (opts.businessId) query = query.eq("business_id", opts.businessId);
+
+  const { data: staleJobs, error } = await query;
+  if (error) {
+    if (isMissingRelationError(error)) return { requeued: 0, failed: 0 };
+    return { requeued: 0, failed: 0, error: error.message };
+  }
+
+  let requeued = 0;
+  let failed = 0;
+  for (const raw of staleJobs ?? []) {
+    const id = String((raw as { id?: unknown }).id ?? "");
+    if (!id) continue;
+    const attempts = Math.max(0, Number((raw as { attempts?: unknown }).attempts) || 0);
+    const maxAttempts = Math.max(
+      1,
+      Number((raw as { max_attempts?: unknown }).max_attempts) || 5
+    );
+    const shouldRetry = attempts < maxAttempts;
+    const recoveryError = shouldRetry
+      ? "Recovered abandoned inventory sync job."
+      : "Inventory sync job exceeded maximum attempts after interruption.";
+    const { error: updateError } = await supabase
+      .from("inventory_sync_queue")
+      .update(
+        shouldRetry
+          ? {
+              status: "pending",
+              next_attempt_at: nowIso,
+              last_error: recoveryError,
+              updated_at: nowIso,
+            }
+          : {
+              status: "failed",
+              last_error: recoveryError,
+              updated_at: nowIso,
+            }
+      )
+      .eq("id", id)
+      .eq("status", "processing");
+    if (updateError) continue;
+    if (shouldRetry) {
+      requeued += 1;
+    } else {
+      failed += 1;
+      await recordBackgroundJobFailure(
+        {
+          event: "inventory_sync_stale_failed",
+          jobId: id,
+          businessId: opts.businessId ?? null,
+          message: recoveryError,
+          service: "inventory_sync",
+        },
+        supabase
+      );
+    }
+  }
+  return { requeued, failed };
+}
+
 export async function processInventorySyncQueue(
   supabase: SupabaseClient,
   opts?: { businessId?: string; limit?: number; fetchImpl?: FetchLike }
@@ -99,6 +177,22 @@ export async function processInventorySyncQueue(
     errors: [],
   };
   const nowIso = new Date().toISOString();
+
+  // Recover jobs abandoned in "processing" by a crashed or timed-out worker.
+  const staleRecovery = await recoverStaleInventorySyncJobs(supabase, {
+    businessId: opts?.businessId,
+    staleBefore: new Date(Date.now() - 15 * 60 * 1000),
+    nowIso,
+  });
+  summary.failed += staleRecovery.failed;
+  if (staleRecovery.requeued > 0) {
+    summary.errors.push(
+      `Recovered ${staleRecovery.requeued} abandoned inventory sync job${staleRecovery.requeued === 1 ? "" : "s"}.`
+    );
+  }
+  if (staleRecovery.error) {
+    summary.error = staleRecovery.error;
+  }
 
   let query = supabase
     .from("inventory_sync_queue")
@@ -154,6 +248,7 @@ export async function processInventorySyncQueue(
     let failure: { message: string; retryable: boolean } | null = null;
     let confirmed = false;
     let resolvedAction: "set_quantity" | "end_listing" = job.action;
+    let plannedQuantity = 0;
 
     try {
       if (!listing) {
@@ -176,7 +271,17 @@ export async function processInventorySyncQueue(
           reserved_quantity: inventory.reserved_quantity,
           sold_quantity: inventory.sold_quantity,
         }).availableQuantity;
-        resolvedAction = available <= 0 ? "end_listing" : "set_quantity";
+        // Respect the allocation plan stored on the job. Older jobs without a
+        // target quantity fall back to the current available stock. Never send
+        // more than current available stock, even when a queued target is stale.
+        const queuedTarget =
+          job.target_quantity === null || job.target_quantity === undefined
+            ? null
+            : Math.max(0, Math.floor(Number(job.target_quantity) || 0));
+        const targetQuantity =
+          queuedTarget === null ? available : Math.min(queuedTarget, available);
+        resolvedAction = job.action === "end_listing" ? "end_listing" : "set_quantity";
+        plannedQuantity = resolvedAction === "end_listing" ? 0 : targetQuantity;
         const provider = (
           job.provider ||
           connection.provider ||
@@ -240,7 +345,7 @@ export async function processInventorySyncQueue(
                 connection: connection as unknown as MarketplaceConnectionRecord,
                 offerId,
                 marketplaceId: listing.marketplace_id ?? null,
-                quantity: available,
+                quantity: plannedQuantity,
                 fetchImpl: opts?.fetchImpl,
               });
               if (!res.ok) {
@@ -253,7 +358,7 @@ export async function processInventorySyncQueue(
                 const { error: patchErr } = await supabase
                   .from("marketplace_listings")
                   .update({
-                    quantity: available,
+                    quantity: plannedQuantity,
                     last_synced_at: confirmedIso,
                     last_error: null,
                   })
@@ -281,7 +386,7 @@ export async function processInventorySyncQueue(
               businessId: job.business_id,
               connectionId: job.connection_id,
               listingId: listing.id,
-              availableQuantity: resolvedAction === "end_listing" ? 0 : available,
+              availableQuantity: plannedQuantity,
               fetchImpl: opts?.fetchImpl,
             });
             if (!res.ok) {
@@ -339,6 +444,28 @@ export async function processInventorySyncQueue(
           updated_at: failIso,
         })
         .eq("id", job.id);
+      await recordBackgroundJobFailure(
+        {
+          event: "inventory_sync_failed",
+          jobId: job.id,
+          businessId: job.business_id,
+          message: errorLabel,
+          service: "inventory_sync",
+          metadata: { provider: job.provider, action: resolvedAction },
+        },
+        supabase
+      );
+      await recordMarketplaceApiFailure(
+        {
+          provider: (job.provider || "unknown").toLowerCase(),
+          event: resolvedAction === "end_listing" ? "delist_failed" : "quantity_update_failed",
+          message: errorLabel,
+          businessId: job.business_id,
+          connectionId: job.connection_id,
+          metadata: { listingId: job.listing_id, inventoryItemId: job.inventory_item_id },
+        },
+        supabase
+      );
       summary.failed += 1;
     } else {
       const nextAt = new Date(Date.now() + retryDelayMs(nextAttempts)).toISOString();

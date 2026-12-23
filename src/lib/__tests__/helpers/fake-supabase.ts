@@ -1,7 +1,11 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 type Row = Record<string, unknown>;
-type Filter = { column: string; op: "eq" | "lt" | "lte" | "in"; value: unknown };
+type Filter = {
+  column: string;
+  op: "eq" | "neq" | "is" | "lt" | "lte" | "gt" | "gte" | "in";
+  value: unknown;
+};
 type RpcHandler = (
   fn: string,
   args: Record<string, unknown>,
@@ -26,10 +30,15 @@ function matches(row: Row, filters: Filter[]): boolean {
   return filters.every(({ column, op, value }) => {
     const actual = row[column];
     if (op === "eq") return actual === value;
+    if (op === "neq") return actual !== value;
+    if (op === "is") return value === null ? actual === null || actual === undefined : actual === value;
     if (op === "in") return Array.isArray(value) && value.includes(actual);
     const left = typeof actual === "string" ? Date.parse(actual) : Number(actual);
     const right = typeof value === "string" ? Date.parse(value) : Number(value);
-    return op === "lt" ? left < right : left <= right;
+    if (op === "lt") return left < right;
+    if (op === "lte") return left <= right;
+    if (op === "gt") return left > right;
+    return left >= right;
   });
 }
 
@@ -69,6 +78,7 @@ export function createFakeSupabase(options?: {
       let singleMode: "single" | "maybeSingle" | null = null;
       let orderBy: { column: string; ascending: boolean } | null = null;
       let maxRows: number | null = null;
+      let rangeBounds: { from: number; to: number } | null = null;
 
       const builder = {
         select(_columns?: string, opts?: { count?: string; head?: boolean }) {
@@ -100,12 +110,28 @@ export function createFakeSupabase(options?: {
           filters.push({ column, op: "eq", value });
           return builder;
         },
+        neq(column: string, value: unknown) {
+          filters.push({ column, op: "neq", value });
+          return builder;
+        },
+        is(column: string, value: unknown) {
+          filters.push({ column, op: "is", value });
+          return builder;
+        },
         lt(column: string, value: unknown) {
           filters.push({ column, op: "lt", value });
           return builder;
         },
         lte(column: string, value: unknown) {
           filters.push({ column, op: "lte", value });
+          return builder;
+        },
+        gt(column: string, value: unknown) {
+          filters.push({ column, op: "gt", value });
+          return builder;
+        },
+        gte(column: string, value: unknown) {
+          filters.push({ column, op: "gte", value });
           return builder;
         },
         in(column: string, values: unknown[]) {
@@ -118,6 +144,10 @@ export function createFakeSupabase(options?: {
         },
         limit(count: number) {
           maxRows = count;
+          return builder;
+        },
+        range(from: number, to: number) {
+          rangeBounds = { from, to };
           return builder;
         },
         single() {
@@ -156,8 +186,12 @@ export function createFakeSupabase(options?: {
                 : String(b[column] ?? "").localeCompare(String(a[column] ?? ""))
             );
           }
+          const totalCount = rows.length;
+          if (rangeBounds) {
+            rows = rows.slice(rangeBounds.from, rangeBounds.to + 1);
+          }
           if (maxRows !== null) rows = rows.slice(0, maxRows);
-          const count = rows.length;
+          const count = selectOptions?.count === "exact" ? totalCount : rows.length;
           if (selectOptions?.head) {
             return { data: null, error: null, count };
           }

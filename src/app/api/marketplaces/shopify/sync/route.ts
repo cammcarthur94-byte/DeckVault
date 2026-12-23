@@ -3,6 +3,11 @@ import { z } from "zod";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { processInventorySyncQueue } from "@/lib/inventory/sync-worker";
+import {
+  finishMarketplaceSyncJob,
+  recordMarketplaceSyncOutcome,
+  startMarketplaceSyncJob,
+} from "@/lib/marketplaces/sync-jobs";
 import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import {
@@ -74,7 +79,7 @@ export async function GET(request: Request) {
     );
   }
 
-  const [{ data: connection }, { data: listings }, { data: jobs }] =
+  const [connectionRes, listingsRes, jobsRes] =
     await Promise.all([
       supabase
         .from("marketplace_connections")
@@ -100,6 +105,9 @@ export async function GET(request: Request) {
         .order("created_at", { ascending: false })
         .limit(20),
     ]);
+  const connection = connectionRes.data;
+  const listings = listingsRes.data;
+  const jobs = jobsRes.data;
 
   if (!connection) {
     return NextResponse.json(
@@ -112,6 +120,7 @@ export async function GET(request: Request) {
     connection,
     listings: listings ?? [],
     jobs: jobs ?? [],
+    ...(jobsRes.error ? { jobsWarning: jobsRes.error.message } : {}),
   });
 }
 
@@ -173,47 +182,47 @@ export async function POST(request: Request) {
     return NextResponse.json({ ok: true, settings: merged });
   }
 
-  // Prevent concurrent sync operations on the same Shopify store from overwriting changes
-  const twoMinutesAgo = new Date(Date.now() - 2 * 60 * 1000).toISOString();
-  const { data: activeJob } = await supabase
-    .from("marketplace_sync_jobs")
-    .select("id, job_type, started_at")
-    .eq("business_id", businessId)
-    .eq("connection_id", connectionId)
-    .eq("status", "running")
-    .gte("started_at", twoMinutesAgo)
-    .limit(1)
-    .maybeSingle();
-
-  if (activeJob) {
+  // Recover stale jobs, reject parallel runs, and persist a running job.
+  const jobStart = await startMarketplaceSyncJob(supabase, {
+    businessId,
+    connectionId,
+    provider: "shopify",
+    jobType: action,
+  });
+  if (!jobStart.ok || !jobStart.jobId) {
+    if (jobStart.inProgress) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error:
+            jobStart.error ||
+            "A Shopify sync is already running for this store. Wait a moment and try again.",
+          syncInProgress: true,
+          activeJob: jobStart.activeJob ?? null,
+          staleRecovered: jobStart.staleRecovered ?? 0,
+        },
+        { status: 409 }
+      );
+    }
+    const status = String(jobStart.error || "").includes("migration 0014")
+      ? 503
+      : 500;
     return NextResponse.json(
       {
         ok: false,
-        error: `A Shopify ${activeJob.job_type} sync is already running for this store. Wait a moment and try again.`,
-        syncInProgress: true,
+        error: jobStart.error || "Could not create the Shopify sync job.",
+        staleRecovered: jobStart.staleRecovered ?? 0,
       },
-      { status: 409 }
+      { status }
     );
   }
-
-  const startedAt = new Date().toISOString();
-  const { data: jobRow } = await supabase
-    .from("marketplace_sync_jobs")
-    .insert({
-      business_id: businessId,
-      connection_id: connectionId,
-      provider: "shopify",
-      job_type: action,
-      status: "running",
-      started_at: startedAt,
-    })
-    .select("id")
-    .single();
+  const jobId = jobStart.jobId;
 
   const summary: Record<string, unknown> = {};
   let overallOk = true;
   let errorMessage: string | null = null;
 
+  try {
   if (action === "health" || action === "locations" || action === "full") {
     const storeRes = await syncShopifyStoreAndLocations(
       supabase,
@@ -287,20 +296,43 @@ export async function POST(request: Request) {
     }
   }
 
-  if (jobRow?.id) {
-    await supabase
-      .from("marketplace_sync_jobs")
-      .update({
-        status: overallOk ? "completed" : "failed",
-        summary,
-        error_message: errorMessage,
-        completed_at: new Date().toISOString(),
-      })
-      .eq("id", jobRow.id);
+  } catch (error) {
+    overallOk = false;
+    const msg =
+      error instanceof Error ? error.message : "Unexpected Shopify sync error.";
+    errorMessage = errorMessage || msg;
+    summary.unexpectedError = msg;
   }
 
+  const jobFinish = await finishMarketplaceSyncJob(supabase, {
+    businessId,
+    jobId,
+    status: overallOk ? "completed" : "failed",
+    summary,
+    errorMessage,
+  });
+  if (!jobFinish.ok) {
+    overallOk = false;
+    errorMessage =
+      errorMessage || jobFinish.error || "Could not save the sync job result.";
+    summary.jobPersistError = jobFinish.error;
+  }
+  const outcome = await recordMarketplaceSyncOutcome(supabase, {
+    businessId,
+    connectionId,
+    ok: overallOk,
+  });
+  if (!outcome.ok) summary.syncOutcomeWarning = outcome.error;
+
   return NextResponse.json(
-    { ok: overallOk, summary, error: errorMessage },
+    {
+      ok: overallOk,
+      summary,
+      error: errorMessage,
+      jobId,
+      staleRecovered: jobStart.staleRecovered ?? 0,
+      jobPersisted: jobFinish.ok,
+    },
     { status: overallOk ? 200 : 422 }
   );
 }

@@ -37,6 +37,7 @@ Set these names in `.env.local`:
 - `NEXT_PUBLIC_MOBILE_APP_URL` — optional public HTTPS URL for mobile scanning QR codes (overrides `NEXT_PUBLIC_APP_URL` for that use)
 - `NEXT_PUBLIC_ENABLE_GOOGLE_AUTH` — set to `false` to hide Google sign-in
 - `NEXT_PUBLIC_ENABLE_APPLE_AUTH` — set to `false` to hide Apple sign-in
+- `NEXT_PUBLIC_SUPPORT_EMAIL` — optional support contact shown in Help & Support (default `support@deckledger.app`)
 
 **Catalog and scanning**
 
@@ -45,14 +46,15 @@ Set these names in `.env.local`:
 - `POKEMON_TCG_API_KEY`
 - `CATALOG_CONTACT_EMAIL` — optional contact email for outbound catalog requests
 
-**Marketplaces and jobs**
+**Marketplaces, jobs, and SaaS limits**
 
 - `EBAY_ENV`
 - `EBAY_CLIENT_ID`
 - `EBAY_CLIENT_SECRET`
 - `EBAY_RU_NAME`
 - `MARKETPLACE_ENCRYPTION_KEY`
-- `CRON_SECRET`
+- `CRON_SECRET` — required for scheduled workers (`/api/cron/marketplace-sync`, `/api/cron/scan-jobs`)
+- `DEFAULT_MONTHLY_SCAN_QUOTA` — optional default monthly scan quota per business (default `500`; `0` or `unlimited` disables the default quota). Per-business overrides live in `business_entitlements`.
 
 Add `<your-app-url>/auth/callback` to Supabase Authentication > URL Configuration > Redirect URLs so sign-in works in every environment.
 
@@ -65,6 +67,26 @@ The SQL files in `supabase/migrations/` apply in filename order:
 3. `0003_inventory_imports.sql`
 4. `0003_marketplace_integrations.sql`
 5. `0004_add_marketplace_providers.sql`
+6. `0005_inventory_sync_and_reconciliation.sql`
+7. `0006_inventory_combine_duplicates.sql`
+8. `0007_inventory_merge_alias_normalization.sql`
+9. `0008_inventory_undo_merge_and_cost_lots.sql`
+10. `0009_marketplace_listing_deduplication.sql`
+11. `0010_profile_avatars.sql`
+12. `0011_repricing_automation.sql`
+13. `0012_security_hardening.sql`
+14. `0013_inventory_accuracy_and_sync.sql`
+15. `0014_marketplace_publishing_reliability.sql`
+16. `0015_saas_production_infrastructure.sql` — entitlements, scan quotas/usage, rate limits, error monitoring
+17. `0016_critical_security_and_quota_fixes.sql` — removes client entitlement/usage writes, adds explicit unlimited quota flag, hardens quota and rate-limit RPCs
+
+Run the static migration check before deploying:
+
+```bash
+npm run verify:migrations
+```
+
+Production deployment, backup/restore, rollback, and scheduler procedures are documented in `docs/PRODUCTION_RUNBOOK.md`.
 
 Apply them to the target Supabase project with the Supabase CLI:
 
@@ -87,8 +109,11 @@ Until you apply it, Square, Wix, and WooCommerce connections cannot be saved. Ap
 npm test          # Vitest unit tests (src/**/*.test.ts)
 npm run lint      # ESLint
 npm run typecheck # TypeScript, no emit
+npm run verify:migrations # Validate migration files and 0015/0016 infrastructure SQL
 npm run build     # Production build
 ```
+
+CI (`.github/workflows/ci.yml`) runs migration verification, typecheck, lint, tests, and the production build on pushes and pull requests. `vercel.json` defines the scheduled marketplace sync and scan job workers.
 
 Run the production build locally:
 

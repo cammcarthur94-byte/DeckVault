@@ -1,5 +1,7 @@
 import { getEbayMarketplaceInfo } from "@/lib/marketplaces/ebay";
 import { validateEbayConnectionPolicies } from "@/lib/marketplaces/ebay-workflows";
+import type { EbayDeploymentReadiness } from "@/lib/marketplaces/ebay-readiness";
+import { getMissingShopifyScopes } from "@/lib/marketplaces/shopify";
 import {
   planDuplicateListingReconciliation,
   type ReconcilableListingRow,
@@ -29,6 +31,8 @@ export type DiagnosticFixAction =
 export interface DiagnosticCheckItem {
   id:
     | "auth"
+    | "scopes"
+    | "configuration"
     | "policies"
     | "mappings"
     | "locations"
@@ -118,12 +122,15 @@ export interface EvaluateDiagnosticsInput {
   connection: MarketplaceConnectionRecord;
   hasValidCredentials: boolean;
   tokenExpiresAt?: string | null;
+  hasRefreshToken?: boolean;
+  refreshTokenExpiresAt?: string | null;
   scopes?: string[];
   listings: readonly DiagnosticListingInput[];
   pendingSyncJobs: number;
   failedSyncJobs: number;
   cachedEbayPolicies?: readonly EbayBusinessPolicyRecord[];
   defaultEbayProfile?: EbaySellingProfileRecord | null;
+  ebayDeploymentReadiness?: EbayDeploymentReadiness | null;
   checkedAt?: string;
 }
 
@@ -191,12 +198,15 @@ export function evaluateConnectionDiagnostics(
     connection,
     hasValidCredentials,
     tokenExpiresAt,
+    hasRefreshToken = false,
+    refreshTokenExpiresAt = null,
     scopes = [],
     listings,
     pendingSyncJobs,
     failedSyncJobs,
     cachedEbayPolicies = [],
     defaultEbayProfile = null,
+    ebayDeploymentReadiness = null,
     checkedAt = new Date().toISOString(),
   } = input;
 
@@ -219,6 +229,12 @@ export function evaluateConnectionDiagnostics(
     Boolean(tokenExpiresAt) &&
     Number.isFinite(Date.parse(tokenExpiresAt!)) &&
     Date.parse(tokenExpiresAt!) <= Date.now();
+  const refreshExpired =
+    Boolean(refreshTokenExpiresAt) &&
+    Number.isFinite(Date.parse(refreshTokenExpiresAt!)) &&
+    Date.parse(refreshTokenExpiresAt!) <= Date.now();
+  const canRefresh = hasRefreshToken && !refreshExpired;
+  const tokenNeedsReconnect = tokenExpired && !canRefresh;
 
   if (isDisconnected) {
     checks.push({
@@ -230,12 +246,12 @@ export function evaluateConnectionDiagnostics(
       href: "/marketplaces",
       fixLabel: "Reconnect Account",
     });
-  } else if (!hasValidCredentials || connection.status === "error" || tokenExpired) {
+  } else if (!hasValidCredentials || connection.status === "error" || tokenNeedsReconnect) {
     hasOperationalFailure = true;
     const msg =
       connection.auth_error ||
-      (tokenExpired
-        ? "OAuth access token has expired."
+      (tokenNeedsReconnect
+        ? "OAuth access token has expired and no valid refresh token is available."
         : "OAuth credentials are missing or invalid.");
     checks.push({
       id: "auth",
@@ -286,7 +302,64 @@ export function evaluateConnectionDiagnostics(
         scopes.length > 0
           ? `Authenticated (${scopes.length} scope${scopes.length === 1 ? "" : "s"} granted)`
           : "Authenticated and valid",
+      ...(tokenExpired && canRefresh
+        ? { detail: "The access token expired. DeckLedger refreshes it automatically on next use." }
+        : {}),
     });
+  }
+
+  if (provider === "shopify" && !isDisconnected) {
+    const scopeVerification =
+      settings.scopeVerification &&
+      typeof settings.scopeVerification === "object"
+        ? (settings.scopeVerification as Record<string, unknown>)
+        : null;
+    const verifiedScopes = Array.isArray(scopeVerification?.grantedScopes)
+      ? (scopeVerification.grantedScopes as unknown[]).filter(
+          (scope): scope is string => typeof scope === "string"
+        )
+      : scopes;
+    const missingScopes = Array.isArray(scopeVerification?.missingScopes)
+      ? (scopeVerification.missingScopes as unknown[]).filter(
+          (scope): scope is string => typeof scope === "string"
+        )
+      : getMissingShopifyScopes(verifiedScopes);
+
+    if (!scopeVerification) {
+      checks.push({
+        id: "scopes",
+        label: "Shopify OAuth Scopes",
+        status: "warning",
+        summary: "Granted scopes not verified against Shopify",
+        detail:
+          "Run Verify webhooks in Shopify settings to check live scopes. Missing scopes block catalog publishing.",
+      });
+    } else if (missingScopes.length > 0 || scopeVerification.verified === false) {
+      hasConfigBlocker = true;
+      checks.push({
+        id: "scopes",
+        label: "Shopify OAuth Scopes",
+        status: "fail",
+        summary:
+          missingScopes.length > 0
+            ? `Missing scopes: ${missingScopes.join(", ")}`
+            : "Could not verify granted scopes against Shopify",
+        detail:
+          typeof scopeVerification.error === "string"
+            ? scopeVerification.error
+            : "Reconnect Shopify OAuth to grant the required scopes.",
+        href: "/marketplaces",
+        fixLabel: "Reconnect Shopify",
+      });
+    } else {
+      checks.push({
+        id: "scopes",
+        label: "Shopify OAuth Scopes",
+        status: "pass",
+        summary: `${verifiedScopes.length} scope${verifiedScopes.length === 1 ? "" : "s"} verified against Shopify`,
+        detail: "Write scopes include their matching read access.",
+      });
+    }
   }
 
   // 2. Shopify-specific: Product/Variant/Inventory Item Mappings & Locations
@@ -399,20 +472,120 @@ export function evaluateConnectionDiagnostics(
       });
     }
 
-    // Webhook connectivity check
-    const hasWebhookSecret = Boolean(settings.webhookVerifiedAt || settings.shopDomain || connection.shop_domain);
-    checks.push({
-      id: "webhooks",
-      label: "Webhook Connectivity",
-      status: hasWebhookSecret ? "pass" : "warning",
-      summary: hasWebhookSecret
-        ? "Order & inventory webhook endpoint ready"
-        : "Verify Shopify webhook configuration in Store Settings",
-    });
+    // Webhook health uses verified Shopify registrations and delivery records,
+    // never the presence of a shop domain.
+    const webhookSnapshot =
+      connection.webhook_status && typeof connection.webhook_status === "object"
+        ? (connection.webhook_status as Record<string, unknown>)
+        : null;
+    const missingTopics = Array.isArray(webhookSnapshot?.missingTopics)
+      ? (webhookSnapshot.missingTopics as unknown[]).filter(
+          (topic): topic is string => typeof topic === "string"
+        )
+      : [];
+    const mismatchedTopics = Array.isArray(webhookSnapshot?.mismatchedTopics)
+      ? webhookSnapshot.mismatchedTopics
+      : [];
+    const lastDeliveryAt = connection.last_webhook_delivery_at ?? null;
+    const lastDeliveryNote = lastDeliveryAt
+      ? `Last successful delivery: ${new Date(lastDeliveryAt).toLocaleString()}${connection.last_webhook_topic ? ` (${connection.last_webhook_topic})` : ""}.`
+      : "No successful webhook delivery has been recorded yet.";
+    const webhooksChecked =
+      Boolean(connection.webhook_verified_at) &&
+      webhookSnapshot !== null &&
+      typeof webhookSnapshot.healthy === "boolean";
+    const webhooksHealthy =
+      webhooksChecked &&
+      webhookSnapshot?.healthy === true &&
+      missingTopics.length === 0 &&
+      mismatchedTopics.length === 0 &&
+      !webhookSnapshot?.error;
+
+    if (!webhooksChecked) {
+      checks.push({
+        id: "webhooks",
+        label: "Shopify Webhooks",
+        status: "warning",
+        summary: "Webhook registrations not verified against Shopify",
+        detail: `The shop domain alone does not prove webhook health. Run Verify webhooks as an admin or owner. ${lastDeliveryNote}`,
+      });
+    } else if (!webhooksHealthy) {
+      hasConfigBlocker = true;
+      const parts: string[] = [];
+      if (missingTopics.length > 0) {
+        parts.push(`${missingTopics.length} missing`);
+      }
+      if (mismatchedTopics.length > 0) {
+        parts.push(`${mismatchedTopics.length} pointing to another URL`);
+      }
+      checks.push({
+        id: "webhooks",
+        label: "Shopify Webhooks",
+        status: "fail",
+        summary:
+          parts.length > 0
+            ? `Webhook subscriptions need attention: ${parts.join(", ")}`
+            : "Webhook verification failed",
+        detail:
+          (typeof webhookSnapshot?.error === "string"
+            ? `${webhookSnapshot.error}. `
+            : "") + lastDeliveryNote,
+        href: "/marketplaces",
+        fixLabel: "Verify Webhooks",
+      });
+    } else {
+      const registeredCount = Array.isArray(webhookSnapshot?.registeredTopics)
+        ? webhookSnapshot.registeredTopics.length
+        : 0;
+      checks.push({
+        id: "webhooks",
+        label: "Shopify Webhooks",
+        status: "pass",
+        summary: `All ${registeredCount} required webhook subscriptions verified`,
+        detail: `${lastDeliveryNote} Verified against ${String(webhookSnapshot?.callbackUrl ?? "the configured callback URL")}.`,
+      });
+    }
   }
 
-  // 3. eBay-specific: Business Policies (shipping, return, payment) + EBAY_CA compatibility
+  // 3. eBay-specific: deployment config, Business Policies + EBAY_CA compatibility
   if (provider === "ebay") {
+    if (ebayDeploymentReadiness) {
+      const ready = ebayDeploymentReadiness.blockers.length === 0;
+      checks.push({
+        id: "configuration",
+        label: "eBay OAuth & Endpoint Configuration",
+        status: ready ? "pass" : "fail",
+        summary: ready
+          ? `Production configuration is valid for ${ebayDeploymentReadiness.environment}`
+          : `${ebayDeploymentReadiness.blockers.length} configuration blocker${ebayDeploymentReadiness.blockers.length === 1 ? "" : "s"} found`,
+        detail: ready
+          ? `Callback: ${ebayDeploymentReadiness.callbackUrl}. Account deletion: ${ebayDeploymentReadiness.accountDeletionEndpoint}.`
+          : ebayDeploymentReadiness.blockers.join(" "),
+        href: "/marketplaces",
+        fixLabel: "View eBay Readiness",
+      });
+      if (!ready) {
+        hasConfigBlocker = true;
+        issues.push({
+          id: `${connection.id}:ebay_configuration`,
+          code: "other",
+          severity: "critical",
+          title: "eBay Publishing Configuration Incomplete",
+          marketplace,
+          accountLabel,
+          connectionId: connection.id,
+          affectedCount: openListings.length,
+          affectedCards: [],
+          problemDescription: ebayDeploymentReadiness.blockers.join(" "),
+          recommendedResolution:
+            ebayDeploymentReadiness.setupInstructions.join(" ") ||
+            "Complete eBay OAuth, callback, account-deletion, policy, and location setup.",
+          lastAttemptedSync: connection.last_synced_at ?? null,
+          fixLabel: "View Setup Steps",
+          href: "/marketplaces",
+        });
+      }
+    }
     const mpInfo = getEbayMarketplaceInfo(
       defaultEbayProfile?.marketplace_id || connection.region
     );
@@ -687,14 +860,16 @@ export function evaluateConnectionDiagnostics(
       summary: `${pendingSyncJobs} inventory sync update${pendingSyncJobs === 1 ? "" : "s"} in progress`,
     });
   } else {
-    checks.push({
-      id: "sync",
-      label: "Inventory Synchronization",
-      status: "pass",
-      summary: connection.last_synced_at
-        ? `In sync · Last synced ${new Date(connection.last_synced_at).toLocaleString()}`
-        : "No synchronization errors",
-    });
+          const lastSuccessfulSync =
+        connection.last_successful_sync_at ?? connection.last_synced_at ?? null;
+      checks.push({
+        id: "sync",
+        label: "Inventory Synchronization",
+        status: "pass",
+        summary: lastSuccessfulSync
+          ? `In sync · Last successful sync ${new Date(lastSuccessfulSync).toLocaleString()}`
+          : "No synchronization errors",
+      });
   }
 
   const healthStatus = computeMarketplaceHealthStatus({
@@ -710,7 +885,8 @@ export function evaluateConnectionDiagnostics(
     provider,
     accountLabel,
     healthStatus,
-    lastSuccessfulSync: connection.last_synced_at ?? null,
+    lastSuccessfulSync:
+      connection.last_successful_sync_at ?? connection.last_synced_at ?? null,
     checkedAt,
     checks,
     issues,

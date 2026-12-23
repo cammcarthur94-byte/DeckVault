@@ -255,12 +255,13 @@ describe("Dashboard overview aggregation", () => {
     expect(overview.kpis.uniqueItems).toBe(2);
     // Deduplicated active listings: 1, not 2!
     expect(overview.kpis.activeListings).toBe(1);
-    // Revenue excludes canceled order: 25 + 35 = 60, avg = 30
-    expect(overview.kpis.salesRevenue).toBe(60);
+    // Completed revenue counts realized (shipped/completed) orders only: 35.
+    // Awaiting fulfillment stays an open order and canceled orders always excluded.
+    expect(overview.kpis.salesRevenue).toBe(35);
     expect(overview.kpis.openOrders).toBe(1);
     expect(overview.kpis.ordersAwaitingFulfillment).toBe(1);
-    expect(overview.performance.averageSellingPrice).toBe(30);
-    expect(overview.performance.completedOrders).toBe(2);
+    expect(overview.performance.averageSellingPrice).toBe(35);
+    expect(overview.performance.completedOrders).toBe(1);
     // Only active published listings count; failed publications and duplicate rows do not.
     expect(overview.performance.cardsListed).toBe(1);
 

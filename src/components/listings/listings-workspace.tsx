@@ -226,17 +226,7 @@ export function ListingsWorkspace({
   const [conflicts, setConflicts] = useState<InventoryConflictSnapshot[]>(initialConflicts);
   const [activeTab, setActiveTab] = useState<InventoryGroupTab>(initialTab);
   const [viewMode, setViewMode] = useState<ListingsViewMode>("inventory");
-  const [savedViews, setSavedViews] = useState<SavedListingView[]>(() => {
-    if (typeof window === "undefined") return [];
-    try {
-      const raw = window.localStorage.getItem(SAVED_VIEWS_STORAGE_KEY);
-      if (!raw) return [];
-      const parsed = JSON.parse(raw) as SavedListingView[];
-      return Array.isArray(parsed) ? parsed.slice(0, 12) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [savedViews, setSavedViews] = useState<SavedListingView[]>([]);
   const [savedViewName, setSavedViewName] = useState("");
   const [marketplaceFilter, setMarketplaceFilter] = useState<string>("all");
   const [accountFilter, setAccountFilter] = useState<string>("all");
@@ -267,17 +257,30 @@ export function ListingsWorkspace({
   const [limitDrafts, setLimitDrafts] = useState<Record<string, ListingLimits>>(
     {}
   );
-  const [optionalColumns, setOptionalColumns] = useState<ListingColumnId[]>(() => {
-    if (typeof window === "undefined") return [];
-    try {
-      const raw = window.localStorage.getItem(COLUMNS_STORAGE_KEY);
-      if (!raw) return [];
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? (parsed as ListingColumnId[]) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [optionalColumns, setOptionalColumns] = useState<ListingColumnId[]>([]);
+
+  // Read browser storage after mount so server and client render the same HTML.
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      try {
+        const rawViews = window.localStorage.getItem(SAVED_VIEWS_STORAGE_KEY);
+        if (rawViews) {
+          const parsedViews = JSON.parse(rawViews) as SavedListingView[];
+          if (Array.isArray(parsedViews)) setSavedViews(parsedViews.slice(0, 12));
+        }
+        const rawColumns = window.localStorage.getItem(COLUMNS_STORAGE_KEY);
+        if (rawColumns) {
+          const parsedColumns = JSON.parse(rawColumns);
+          if (Array.isArray(parsedColumns)) {
+            setOptionalColumns(parsedColumns as ListingColumnId[]);
+          }
+        }
+      } catch {
+        // Ignore malformed or unavailable storage.
+      }
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   const [editListing, setEditListing] = useState<ListingRow | null>(null);
   const [editTitle, setEditTitle] = useState("");

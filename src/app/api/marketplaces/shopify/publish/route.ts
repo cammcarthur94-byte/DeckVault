@@ -9,6 +9,8 @@ import {
   getListingLimitBlockMessage,
 } from "@/lib/marketplaces/listing-limits";
 import type { MarketplaceConnectionRecord } from "@/lib/marketplaces/types";
+import { enforceRateLimit } from "@/lib/api/rate-limit-guard";
+import { recordMarketplaceApiFailure } from "@/lib/monitoring/logger";
 
 const publishSchema = z.object({
   connectionId: z.string().uuid(),
@@ -54,6 +56,12 @@ export async function POST(request: Request) {
     allowAdditionalListing,
   } = parsed.data;
   const businessId = tenant.activeBusiness.id;
+  const rate = await enforceRateLimit(request, supabase, {
+    scope: "publish",
+    businessId,
+    userId: tenant.user?.id ?? null,
+  });
+  if (rate.blocked) return rate.blocked;
 
   // Enforce listing limits for this Shopify connection
   const { data: connection } = await supabase
@@ -116,6 +124,20 @@ export async function POST(request: Request) {
         allowAdditionalListing: allowAdditionalListing === true,
       }
     );
+    if (!res.ok && res.error) {
+      await recordMarketplaceApiFailure(
+        {
+          provider: "shopify",
+          event: "publish_failed",
+          message: res.error,
+          businessId,
+          connectionId,
+          requestId: rate.requestId,
+          metadata: { inventoryItemId: itemId },
+        },
+        supabase
+      );
+    }
     results.push({
       inventoryItemId: itemId,
       ok: res.ok,
@@ -146,10 +168,14 @@ export async function POST(request: Request) {
     });
   }
 
-  return NextResponse.json({
-    ok: failed === 0,
-    succeeded,
-    failed,
-    results,
-  });
+  return NextResponse.json(
+    {
+      ok: failed === 0,
+      succeeded,
+      failed,
+      results,
+      requestId: rate.requestId,
+    },
+    { headers: rate.headers }
+  );
 }

@@ -5,11 +5,13 @@ import Link from "next/link";
 import {
   ArrowUpRight,
   BookOpen,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   CircleHelp,
   ExternalLink,
   LifeBuoy,
+  Mail,
   RotateCcw,
   Search,
   X,
@@ -27,6 +29,7 @@ import { Card, CardContent } from "@/components/ui/card";
 
 interface HelpWorkspaceProps {
   businessName: string;
+  supportEmail?: string;
 }
 
 function categoryClass(category: HelpCategory): string {
@@ -90,7 +93,10 @@ function HelpLinkItem({
   );
 }
 
-export function HelpWorkspace({ businessName }: HelpWorkspaceProps) {
+export function HelpWorkspace({
+  businessName,
+  supportEmail = "support@deckledger.app",
+}: HelpWorkspaceProps) {
   const [search, setSearch] = useState("");
   const [category, setCategory] = useState<"all" | HelpCategory>("all");
   const [openIds, setOpenIds] = useState<Set<string>>(
@@ -157,6 +163,34 @@ export function HelpWorkspace({ businessName }: HelpWorkspaceProps) {
           { label: "Help & Support" },
         ]}
       />
+
+      <Card className="shadow-xs">
+        <CardContent className="space-y-2 p-3">
+          <div className="flex items-center gap-1.5">
+            <CheckCircle2 className="h-3.5 w-3.5 text-primary" />
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+              Getting started
+            </h3>
+          </div>
+          <div className="grid gap-1.5 text-[11px] sm:grid-cols-2 lg:grid-cols-4">
+            {[
+              ["1. Confirm workspace settings", "/settings"],
+              ["2. Add inventory locations", "/locations"],
+              ["3. Connect a marketplace", "/marketplaces"],
+              ["4. Scan or import your first cards", "/scanning"],
+            ].map(([label, href]) => (
+              <Link
+                key={href}
+                href={href}
+                className="flex items-center justify-between gap-2 rounded-md border px-2.5 py-2 font-medium hover:bg-muted/40"
+              >
+                {label}
+                <ArrowUpRight className="h-3 w-3 shrink-0 text-muted-foreground" />
+              </Link>
+            ))}
+          </div>
+        </CardContent>
+      </Card>
 
       <Card className="shadow-xs">
         <CardContent className="space-y-3 p-3">
@@ -364,7 +398,7 @@ export function HelpWorkspace({ businessName }: HelpWorkspaceProps) {
         )}
       </section>
 
-      <section aria-label="Quick links">
+      <section aria-label="Quick links" className="grid gap-2 md:grid-cols-2">
         <Card className="shadow-xs">
           <CardContent className="flex flex-wrap items-center gap-x-4 gap-y-2 p-3">
             <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
@@ -380,6 +414,25 @@ export function HelpWorkspace({ businessName }: HelpWorkspaceProps) {
                 <ArrowUpRight className="h-3 w-3" />
               </Link>
             ))}
+          </CardContent>
+        </Card>
+        <Card className="shadow-xs">
+          <CardContent className="flex items-start gap-3 p-3">
+            <Mail className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+            <div className="space-y-1">
+              <p className="text-xs font-semibold">Contact support</p>
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
+                Include your workspace name, the page you used, and any error
+                reference shown on screen.
+              </p>
+              <a
+                href={`mailto:${supportEmail}?subject=${encodeURIComponent("DeckLedger support request")}`}
+                className="inline-flex items-center gap-1 text-xs font-medium text-primary underline-offset-2 hover:underline"
+              >
+                {supportEmail}
+                <ExternalLink className="h-3 w-3" />
+              </a>
+            </div>
           </CardContent>
         </Card>
       </section>

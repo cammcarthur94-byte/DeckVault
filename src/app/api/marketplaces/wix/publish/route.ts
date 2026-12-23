@@ -10,6 +10,7 @@ import {
   getConnectionListingLimitStatus,
   getListingLimitBlockMessage,
 } from "@/lib/marketplaces/listing-limits";
+import { enforceRateLimit } from "@/lib/api/rate-limit-guard";
 
 const publishSchema = z.object({
   connectionId: z.string().uuid(),
@@ -41,6 +42,13 @@ export async function POST(request: Request) {
       { status: 503 }
     );
   }
+
+  const rate = await enforceRateLimit(request, supabase, {
+    scope: "publish",
+    businessId: tenant.activeBusiness.id,
+    userId: tenant.user?.id ?? null,
+  });
+  if (rate.blocked) return rate.blocked;
 
   const [{ data: connection }, { data: invItems }] = await Promise.all([
     supabase

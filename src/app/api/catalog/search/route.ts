@@ -2,12 +2,20 @@ import { NextResponse } from "next/server";
 import { getTenantContext } from "@/lib/tenant/context";
 import { searchCatalogByGame } from "@/lib/scanning/catalog-adapters";
 import { SUPPORTED_GAME_SLUGS } from "@/lib/config/games";
+import { enforceRateLimit } from "@/lib/api/rate-limit-guard";
 
 export async function GET(request: Request) {
   const tenant = await getTenantContext();
-  if (tenant.status !== "ready") {
+  if (tenant.status !== "ready" || !tenant.activeBusiness) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
+
+  const rate = await enforceRateLimit(request, null, {
+    scope: "catalog_search",
+    businessId: tenant.activeBusiness.id,
+    userId: tenant.user?.id ?? null,
+  });
+  if (rate.blocked) return rate.blocked;
 
   const { searchParams } = new URL(request.url);
   const gameSlug = (searchParams.get("game") || "pokemon").trim().toLowerCase();
@@ -72,5 +80,5 @@ export async function GET(request: Request) {
     fuzzy: true,
   });
 
-  return NextResponse.json(result);
+  return NextResponse.json(result, { headers: rate.headers });
 }

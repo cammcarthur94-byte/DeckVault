@@ -33,6 +33,50 @@ export interface InventorySummary {
   otherCurrencyUnits: number;
 }
 
+/**
+ * Choose which single currency to show by default.
+ *
+ * The goal is to avoid an empty Dashboard/Analytics view when the business
+ * base currency has no inventory. Values are never converted or blended: this
+ * only picks one existing currency from real rows.
+ */
+export function pickInventoryDisplayCurrency(
+  baseCurrency: string,
+  rows: readonly InventorySummaryRow[],
+  orders: ReadonlyArray<{ currency?: string | null }> = []
+): string {
+  const base = (baseCurrency || "USD").toUpperCase();
+  const unitsByCurrency = new Map<string, number>();
+  let hasBaseInventory = false;
+  let activeRowCount = 0;
+
+  for (const row of rows) {
+    if (!isActiveInventoryRow(row)) continue;
+    activeRowCount += 1;
+    const rowCurrency = String(row.currency || base).toUpperCase();
+    const qty = Math.max(0, Math.floor(Number(row.quantity ?? 0)));
+    if (rowCurrency === base && qty > 0) hasBaseInventory = true;
+    unitsByCurrency.set(rowCurrency, (unitsByCurrency.get(rowCurrency) ?? 0) + qty);
+  }
+
+  if (hasBaseInventory) return base;
+
+  // If there is no base-currency stock, select the currency with the most units.
+  if (activeRowCount > 0) {
+    const ranked = Array.from(unitsByCurrency.entries()).sort(
+      (a, b) => b[1] - a[1] || a[0].localeCompare(b[0])
+    );
+    if (ranked[0] && ranked[0][1] > 0) return ranked[0][0];
+  }
+
+  for (const order of orders) {
+    const orderCurrency = String(order.currency || base).toUpperCase();
+    if (orderCurrency) return orderCurrency;
+  }
+
+  return base;
+}
+
 export function isActiveInventoryRow(
   row: Pick<InventorySummaryRow, "archived_at" | "merged_into_item_id">
 ): boolean {

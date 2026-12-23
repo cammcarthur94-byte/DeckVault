@@ -667,9 +667,9 @@ export async function queueInventorySyncForItem(
       | null;
   }>;
 
-  // Allocate shared stock across every active listing. Excluded connections
-  // still consume their share so other accounts are not given stock that is
-  // already advertised on the marketplace that processed the sale.
+  // Allocate shared stock across every active listing. Every active listing,
+  // including listings on the same connected account, receives its planned
+  // share so sales, cancellations, and refunds never leave stale quantities.
   const allocationByListing = new Map(
     allocateSharedListingStock({
       availableQuantity,
@@ -692,13 +692,6 @@ export async function queueInventorySyncForItem(
 
     if (params.excludeListingId && listing.id === params.excludeListingId) {
       skipped.push({ listingId: listing.id, reason: "Sale already processed on this listing." });
-      continue;
-    }
-    if (
-      params.excludeConnectionId &&
-      listing.connection_id === params.excludeConnectionId
-    ) {
-      skipped.push({ listingId: listing.id, reason: "Marketplace already has the order." });
       continue;
     }
     const settings =

@@ -106,13 +106,15 @@ export async function getDashboardMetrics(
     let ordersAwaitingFulfillment = 0;
     let salesRevenue = 0;
     let hasCompletedRevenue = false;
+    const completedStatuses = new Set(["shipped", "completed"]);
 
     for (const order of orders) {
       if (openStatuses.has(order.order_status)) openOrders += 1;
       if (awaitingStatuses.has(order.order_status)) ordersAwaitingFulfillment += 1;
       const orderCurrency = String(order.currency || currency).toUpperCase();
+      const normalizedStatus = String(order.order_status ?? "").trim().toLowerCase();
       if (
-        order.order_status !== "canceled" &&
+        completedStatuses.has(normalizedStatus) &&
         order.total_value !== null &&
         orderCurrency === baseCurrency
       ) {

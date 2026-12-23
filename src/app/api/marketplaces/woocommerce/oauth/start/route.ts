@@ -6,6 +6,8 @@ import {
   normalizeWooCommerceStoreUrl,
   signWooCommerceAuthState,
 } from "@/lib/marketplaces/woocommerce";
+import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { checkMarketplaceConnectionAllowance } from "@/lib/entitlements";
 
 /**
  * Initiates WooCommerce's built-in 1-click REST API approval flow (`/wc-auth/v1/authorize`).
@@ -14,7 +16,7 @@ import {
  */
 export async function GET(request: Request) {
   const tenant = await getTenantContext();
-  if (tenant.status !== "ready" || !tenant.activeBusiness) {
+  if (tenant.status !== "ready" || !tenant.activeBusiness || !tenant.user) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
   if (!canManageBusinessSettings(tenant.activeRole)) {
@@ -34,12 +36,38 @@ export async function GET(request: Request) {
   }
 
   const connectionId = searchParams.get("connectionId")?.trim() || null;
+  if (!connectionId) {
+    const supabase = await createSupabaseServerClient();
+    if (supabase) {
+      const allowance = await checkMarketplaceConnectionAllowance(supabase, {
+        businessId: tenant.activeBusiness.id,
+      });
+      if (!allowance.allowed) {
+        return NextResponse.json(
+          {
+            error: allowance.error ?? "Marketplace connection limit reached for this workspace plan.",
+            code: "ENTITLEMENT_LIMIT_REACHED",
+            current: allowance.current,
+            limit: allowance.limit,
+          },
+          { status: 403 }
+        );
+      }
+    }
+  }
   const appUrl = getWooCommerceAppUrl();
   const signedState = signWooCommerceAuthState({
     businessId: tenant.activeBusiness.id,
+    userId: tenant.user.id,
     storeUrl,
     connectionId,
   });
+  if (!signedState) {
+    return NextResponse.json(
+      { error: "OAuth state signing is not configured on this server." },
+      { status: 503 }
+    );
+  }
 
   const authUrl = new URL(`${storeUrl}/wc-auth/v1/authorize`);
   authUrl.searchParams.set("app_name", "DeckLedger");

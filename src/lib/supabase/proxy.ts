@@ -2,11 +2,13 @@ import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 import { getPublicEnv } from "@/lib/config/env";
 import { getSafeNextPath } from "@/lib/auth/redirect";
+import { resolveRequestId } from "@/lib/monitoring/request-id";
 
 const AUTH_ROUTES = ["/login", "/signup"];
 const PROTECTED_PREFIXES = [
   "/dashboard",
   "/scanning",
+  "/scan-history",
   "/sift",
   "/inventory",
   "/locations",
@@ -17,6 +19,8 @@ const PROTECTED_PREFIXES = [
   "/marketplaces",
   "/reports",
   "/settings",
+  "/activity-log",
+  "/help",
 ];
 
 export function isProtectedPath(pathname: string): boolean {
@@ -32,15 +36,33 @@ export function isAuthPath(pathname: string): boolean {
 }
 
 export async function updateSession(request: NextRequest) {
+  const requestId = resolveRequestId(request);
+  const requestHeaders = new Headers(request.headers);
+  requestHeaders.set("x-request-id", requestId);
+
+  const nextResponse = () => {
+    const response = NextResponse.next({
+      request: { headers: requestHeaders },
+    });
+    response.headers.set("x-request-id", requestId);
+    return response;
+  };
+
+  const redirectTo = (url: URL) => {
+    const response = NextResponse.redirect(url);
+    response.headers.set("x-request-id", requestId);
+    return response;
+  };
+
   const { supabaseUrl, supabaseAnonKey, isSupabaseConfigured } = getPublicEnv();
 
   // If Supabase is not configured yet, allow requests through so the UI
   // can display an honest configuration diagnostic instead of crashing.
   if (!isSupabaseConfigured || !supabaseUrl || !supabaseAnonKey) {
-    return NextResponse.next({ request });
+    return nextResponse();
   }
 
-  let supabaseResponse = NextResponse.next({ request });
+  let supabaseResponse = nextResponse();
 
   const supabase = createServerClient(supabaseUrl, supabaseAnonKey, {
     cookies: {
@@ -49,9 +71,9 @@ export async function updateSession(request: NextRequest) {
       },
       setAll(cookiesToSet) {
         cookiesToSet.forEach(({ name, value }) =>
-          request.cookies.set(name, value)
+          request.headers.set(name, value)
         );
-        supabaseResponse = NextResponse.next({ request });
+        supabaseResponse = nextResponse();
         cookiesToSet.forEach(({ name, value, options }) =>
           supabaseResponse.cookies.set(name, value, options)
         );
@@ -69,12 +91,12 @@ export async function updateSession(request: NextRequest) {
     const loginUrl = request.nextUrl.clone();
     loginUrl.pathname = "/login";
     loginUrl.searchParams.set("next", pathname);
-    return NextResponse.redirect(loginUrl);
+    return redirectTo(loginUrl);
   }
 
   if (user && isAuthPath(pathname)) {
     const safeNext = getSafeNextPath(request.nextUrl.searchParams.get("next"));
-    return NextResponse.redirect(new URL(safeNext, request.url));
+    return redirectTo(new URL(safeNext, request.url));
   }
 
   return supabaseResponse;

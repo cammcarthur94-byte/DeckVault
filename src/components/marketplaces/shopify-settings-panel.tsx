@@ -221,6 +221,38 @@ export function ShopifySettingsPanel({
   const defaultProductStatus =
     settings.defaultProductStatus === "DRAFT" ? "DRAFT" : "ACTIVE";
   const autoSyncInventory = settings.autoSyncInventory !== false;
+  const webhookStatus =
+    liveConn.webhook_status && typeof liveConn.webhook_status === "object"
+      ? (liveConn.webhook_status as Record<string, unknown>)
+      : null;
+  const webhookCheckedAt = liveConn.webhook_verified_at ?? null;
+  const webhookMissing = Array.isArray(webhookStatus?.missingTopics)
+    ? (webhookStatus.missingTopics as string[])
+    : [];
+  const webhookMismatched = Array.isArray(webhookStatus?.mismatchedTopics)
+    ? (webhookStatus.mismatchedTopics as unknown[])
+    : [];
+  const webhooksHealthy =
+    Boolean(webhookCheckedAt) &&
+    webhookStatus !== null &&
+    webhookStatus.healthy === true &&
+    webhookMissing.length === 0 &&
+    webhookMismatched.length === 0 &&
+    !webhookStatus.error;
+  const scopeVerification =
+    settings.scopeVerification &&
+    typeof settings.scopeVerification === "object"
+      ? (settings.scopeVerification as Record<string, unknown>)
+      : null;
+  const scopeMissing = Array.isArray(scopeVerification?.missingScopes)
+    ? (scopeVerification.missingScopes as string[])
+    : [];
+  const scopesHealthy =
+    scopeVerification !== null &&
+    scopeVerification.verified === true &&
+    scopeMissing.length === 0;
+  const lastSuccessfulSync =
+    liveConn.last_successful_sync_at || liveConn.last_synced_at || null;
   const savedTemplate =
     (settings.listingTemplate as CustomListingTemplateOverrides | undefined) ??
     {};
@@ -329,6 +361,40 @@ export function ShopifySettingsPanel({
       await onConnectionChanged();
     } catch {
       setError("Network error contacting Shopify sync endpoint.");
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function runWebhookAction(action: "verify" | "register_missing") {
+    setBusyAction(action);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await fetch("/api/marketplaces/shopify/webhooks/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ connectionId: liveConn.id, action }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.ok) {
+        setError(
+          json.error ||
+            "Shopify verification found missing scopes or webhook subscriptions."
+        );
+      } else {
+        const created = json.verification?.registeredTopics?.length ?? 0;
+        const updated = json.verification?.updatedTopics?.length ?? 0;
+        setNotice(
+          action === "register_missing" && (created > 0 || updated > 0)
+            ? `Shopify verification passed. Registered ${created} missing webhook${created === 1 ? "" : "s"} and updated ${updated} callback${updated === 1 ? "" : "s"}.`
+            : "Shopify OAuth scopes and required webhook registrations verified."
+        );
+      }
+      await loadData();
+      await onConnectionChanged();
+    } catch {
+      setError("Network error contacting Shopify verification endpoint.");
     } finally {
       setBusyAction(null);
     }
@@ -1299,18 +1365,32 @@ export function ShopifySettingsPanel({
 
               <Card className="shadow-xs">
                 <CardHeader className="pb-2">
-                  <CardTitle className="text-sm">
-                    Shopify Webhook Endpoint
-                  </CardTitle>
-                  <CardDescription className="text-xs">
-                    HMAC-SHA256 verified receiver for{" "}
-                    <code className="font-mono">orders/create</code>,{" "}
-                    <code className="font-mono">orders/cancelled</code>,{" "}
-                    <code className="font-mono">orders/updated</code>, and{" "}
-                    <code className="font-mono">app/uninstalled</code>.
-                  </CardDescription>
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <CardTitle className="text-sm">
+                        Shopify Webhooks &amp; OAuth Scopes
+                      </CardTitle>
+                      <CardDescription className="text-xs">
+                        HMAC-SHA256 verified receiver. Health comes from live
+                        Shopify verification, never from the shop domain.
+                      </CardDescription>
+                    </div>
+                    <Badge
+                      variant="outline"
+                      className={cn(
+                        "text-[10px]",
+                        webhooksHealthy && scopesHealthy
+                          ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                          : "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300"
+                      )}
+                    >
+                      {webhooksHealthy && scopesHealthy
+                        ? "Verified"
+                        : "Needs verification"}
+                    </Badge>
+                  </div>
                 </CardHeader>
-                <CardContent>
+                <CardContent className="space-y-3 text-xs">
                   <div className="flex items-center gap-2 rounded-lg border bg-muted/30 px-3 py-2">
                     <code className="min-w-0 flex-1 truncate font-mono text-[11px] text-foreground">
                       {webhookUrl}
@@ -1338,6 +1418,103 @@ export function ShopifySettingsPanel({
                       )}
                     </Button>
                   </div>
+                  <dl className="grid gap-2 sm:grid-cols-2">
+                    <div className="rounded-lg border p-2.5">
+                      <dt className="text-[11px] text-muted-foreground">
+                        OAuth scopes
+                      </dt>
+                      <dd className="mt-0.5 font-medium">
+                        {scopeVerification === null
+                          ? "Not verified against Shopify"
+                          : scopesHealthy
+                            ? `${Array.isArray(scopeVerification.grantedScopes) ? scopeVerification.grantedScopes.length : 0} granted scopes verified`
+                            : scopeMissing.length > 0
+                              ? `Missing: ${scopeMissing.join(", ")}`
+                              : "Verification failed"}
+                      </dd>
+                    </div>
+                    <div className="rounded-lg border p-2.5">
+                      <dt className="text-[11px] text-muted-foreground">
+                        Webhook registrations
+                      </dt>
+                      <dd className="mt-0.5 font-medium">
+                        {!webhookCheckedAt
+                          ? "Not verified against Shopify"
+                          : webhooksHealthy
+                            ? `All ${Array.isArray(webhookStatus?.requiredTopics) ? webhookStatus.requiredTopics.length : 0} required topics registered`
+                            : webhookMissing.length > 0
+                              ? `Missing: ${webhookMissing.join(", ")}`
+                              : webhookMismatched.length > 0
+                                ? `${webhookMismatched.length} callback URL mismatch${webhookMismatched.length === 1 ? "" : "es"}`
+                                : "Verification failed"}
+                      </dd>
+                    </div>
+                    <div className="rounded-lg border p-2.5">
+                      <dt className="text-[11px] text-muted-foreground">
+                        Last successful webhook delivery
+                      </dt>
+                      <dd className="mt-0.5 font-medium">
+                        {liveConn.last_webhook_delivery_at
+                          ? `${formatFullDateTime(liveConn.last_webhook_delivery_at)}${liveConn.last_webhook_topic ? ` · ${liveConn.last_webhook_topic}` : ""}`
+                          : "No successful delivery recorded yet"}
+                      </dd>
+                    </div>
+                    <div className="rounded-lg border p-2.5">
+                      <dt className="text-[11px] text-muted-foreground">
+                        Last successful sync
+                      </dt>
+                      <dd className="mt-0.5 font-medium">
+                        {lastSuccessfulSync
+                          ? formatFullDateTime(lastSuccessfulSync)
+                          : "No completed sync recorded yet"}
+                      </dd>
+                    </div>
+                  </dl>
+                  {webhookCheckedAt && !webhooksHealthy && typeof webhookStatus?.error === "string" && (
+                    <p className="text-[11px] text-destructive">
+                      {webhookStatus.error}
+                    </p>
+                  )}
+                  {!scopesHealthy && scopeVerification && typeof scopeVerification.error === "string" && (
+                    <p className="text-[11px] text-destructive">
+                      {scopeVerification.error}
+                    </p>
+                  )}
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={busyAction !== null}
+                      onClick={() => runWebhookAction("verify")}
+                    >
+                      {busyAction === "verify" ? (
+                        <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                      ) : (
+                        <RefreshCw className="mr-1 h-3 w-3" />
+                      )}
+                      Verify with Shopify
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      disabled={busyAction !== null}
+                      onClick={() => runWebhookAction("register_missing")}
+                    >
+                      {busyAction === "register_missing" ? (
+                        <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                      ) : (
+                        <Plus className="mr-1 h-3 w-3" />
+                      )}
+                      Register Missing Webhooks
+                    </Button>
+                  </div>
+                  {webhookCheckedAt && (
+                    <p className="text-[11px] text-muted-foreground">
+                      Last checked {formatFullDateTime(webhookCheckedAt)}. Only
+                      owners and admins can verify or register webhooks.
+                    </p>
+                  )}
                 </CardContent>
               </Card>
 

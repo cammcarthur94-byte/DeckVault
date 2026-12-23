@@ -29,7 +29,7 @@ describe("Phase 5: Marketplace Adapter Registry & eBay Engine", () => {
     );
 
     const square = getMarketplaceDefinition("square");
-    expect(square?.capabilities.authentication).toBe("csv_only");
+    expect(square?.capabilities.authentication).toBe("oauth");
     expect(square?.capabilities.csvExportFallback).toBe(true);
     expect(getMarketplaceDefinition("wix")?.name).toBe("Wix");
     expect(getMarketplaceDefinition("woocommerce")?.name).toBe("WooCommerce");
@@ -40,8 +40,9 @@ describe("Phase 5: Marketplace Adapter Registry & eBay Engine", () => {
     expect(ebay?.capabilities.csvExportFallback).toBe(true);
 
     const whatnot = getMarketplaceDefinition("whatnot");
-    expect(whatnot?.capabilities.authentication).toBe("csv_only");
-    expect(whatnot?.capabilities.productListing).toBe(false);
+    expect(whatnot?.capabilities.authentication).toBe("api_key");
+    expect(whatnot?.capabilities.productListing).toBe(true);
+    expect(whatnot?.capabilities.inventorySynchronization).toBe(true);
     expect(whatnot?.capabilities.csvExportFallback).toBe(true);
   });
 

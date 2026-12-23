@@ -10,6 +10,10 @@ async function HelpContent() {
   return (
     <HelpWorkspace
       businessName={tenant.activeBusiness?.name ?? "DeckLedger"}
+      supportEmail={
+        process.env.NEXT_PUBLIC_SUPPORT_EMAIL?.trim() ||
+        "support@deckledger.app"
+      }
     />
   );
 }

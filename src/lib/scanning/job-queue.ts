@@ -5,6 +5,7 @@ import {
   recomputeSessionCounters,
 } from "@/lib/scanning/persist";
 import { logStructuredEvent } from "@/lib/reliability/retry";
+import { recordBackgroundJobFailure } from "@/lib/monitoring/logger";
 import type { ConditionMode } from "@/lib/settings/preferences";
 
 export const SCAN_JOB_TYPE = "scan_recognition";
@@ -95,6 +96,16 @@ export async function processQueuedScanJobs(
       .eq("status", "running");
 
     if (!canRetry) {
+      await recordBackgroundJobFailure(
+        {
+          event: "scan_job_stale_failed",
+          jobId: stale.id,
+          businessId: params.businessId,
+          message: staleError,
+          service: "scanning",
+        },
+        supabase
+      );
       const payload = stale.payload as ScanJobPayload | null;
       if (payload?.scanItemId) {
         await supabase
@@ -222,6 +233,17 @@ export async function processQueuedScanJobs(
           .eq("id", job.id);
 
         if (!shouldRetry) {
+          await recordBackgroundJobFailure(
+            {
+              event: "scan_job_failed",
+              jobId: job.id,
+              businessId: params.businessId,
+              message: msg,
+              service: "scanning",
+              metadata: { attempts, scanItemId: payload.scanItemId },
+            },
+            supabase
+          );
           await supabase
             .from("scan_items")
             .update({

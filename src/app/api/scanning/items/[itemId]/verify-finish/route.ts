@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import { NextResponse } from "next/server";
+import { enforceRateLimit } from "@/lib/api/rate-limit-guard";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { getTenantContext } from "@/lib/tenant/context";
@@ -7,6 +9,7 @@ import {
   analyzeMultiAngleFoilFrames,
   classifyCardFinish,
 } from "@/lib/scanning/foil-detection";
+import { getSessionUploadBlock } from "@/lib/scanning/session-policy";
 import type { CatalogCardResult } from "@/lib/scanning/types";
 
 export const maxDuration = 30;
@@ -37,18 +40,33 @@ export async function POST(
 
   let supabase = await createSupabaseServerClient();
   let businessId: string | null = null;
+  let qrSessionId: string | null = null;
+  let rateUserId: string | null = null;
+  let rateBucketSuffix: string | undefined;
 
   if (qrToken && qrToken.length >= 32) {
     const admin = createSupabaseAdminClient();
     if (admin) {
       const { data: session } = await admin
         .from("scan_sessions")
-        .select("id, business_id")
+        .select("id, business_id, status, created_at, updated_at")
         .eq("qr_token", qrToken)
         .maybeSingle();
       if (session) {
+        const block = getSessionUploadBlock(session);
+        if (block) {
+          return NextResponse.json(
+            { error: block.message },
+            { status: block.status }
+          );
+        }
         supabase = admin;
         businessId = session.business_id;
+        qrSessionId = session.id;
+        rateBucketSuffix = `qr:${createHash("sha256")
+          .update(qrToken)
+          .digest("hex")
+          .slice(0, 16)}`;
       }
     }
   }
@@ -62,6 +80,7 @@ export async function POST(
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
     businessId = tenant.activeBusiness.id;
+    rateUserId = tenant.user?.id ?? null;
   }
 
   if (!supabase) {
@@ -71,12 +90,25 @@ export async function POST(
     );
   }
 
-  const { data: item, error: itemErr } = await supabase
+  const rate = await enforceRateLimit(request, supabase, {
+    scope: "finish_verify",
+    businessId,
+    userId: rateUserId,
+    bucketSuffix: rateBucketSuffix,
+  });
+  if (rate.blocked) return rate.blocked;
+
+  let itemQuery = supabase
     .from("scan_items")
     .select("*, card_catalog:matched_catalog_id(*)")
     .eq("id", itemId)
-    .eq("business_id", businessId)
-    .maybeSingle();
+    .eq("business_id", businessId);
+  if (qrSessionId) {
+    // A QR token is scoped to one scanning session; only items from that
+    // session may be updated through the mobile token path.
+    itemQuery = itemQuery.eq("session_id", qrSessionId);
+  }
+  const { data: item, error: itemErr } = await itemQuery.maybeSingle();
 
   if (itemErr || !item) {
     return NextResponse.json({ error: "Scan item not found." }, { status: 404 });
@@ -143,7 +175,47 @@ export async function POST(
       : {};
 
   if (manualFinish) {
+    if (manualFinish.length > 64) {
+      return NextResponse.json(
+        { error: "Selected finish value is invalid." },
+        { status: 400 }
+      );
+    }
     const prevFoil =
+      existingVision.foilDetection &&
+      typeof existingVision.foilDetection === "object"
+        ? (existingVision.foilDetection as Record<string, unknown>)
+        : {};
+    const visionFinishes = Array.isArray(prevFoil.available_finishes)
+      ? (prevFoil.available_finishes as unknown[]).filter(
+          (v): v is string => typeof v === "string" && v.length > 0
+        )
+      : [];
+    const catalogMetaFinishes = Array.isArray(
+      catalogCard?.metadata?.availableFinishes
+    )
+      ? (catalogCard!.metadata.availableFinishes as unknown[]).filter(
+          (v): v is string => typeof v === "string" && v.length > 0
+        )
+      : [];
+    const catalogFinish =
+      typeof catalogCard?.finish === "string" && catalogCard.finish
+        ? [catalogCard.finish]
+        : [];
+    const availableFinishes = Array.from(
+      new Set([...visionFinishes, ...catalogMetaFinishes, ...catalogFinish])
+    );
+    const allowedFinishes =
+      availableFinishes.length > 0
+        ? availableFinishes
+        : ["normal", "holofoil", "reverseHolofoil"];
+    if (!allowedFinishes.includes(manualFinish)) {
+      return NextResponse.json(
+        { error: "Selected finish is not valid for this card." },
+        { status: 400 }
+      );
+    }
+    const prevFoilForUpdate =
       existingVision.foilDetection &&
       typeof existingVision.foilDetection === "object"
         ? (existingVision.foilDetection as Record<string, unknown>)
@@ -153,7 +225,7 @@ export async function POST(
       vision_raw: {
         ...existingVision,
         foilDetection: {
-          ...prevFoil,
+          ...prevFoilForUpdate,
           catalog_finish_label: manualFinish,
           finish_confidence: 1,
           verification_status: "verified",

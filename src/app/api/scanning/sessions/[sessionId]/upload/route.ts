@@ -17,6 +17,16 @@ import {
   shouldReprocessUpload,
 } from "@/lib/scanning/session-policy";
 import { SUPPORTED_GAME_SLUGS } from "@/lib/config/games";
+import type { RecognitionDecision } from "@/lib/scanning/types";
+import { enforceRateLimit } from "@/lib/api/rate-limit-guard";
+import {
+  consumeScanUsage,
+  scanQuotaExceededMessage,
+} from "@/lib/entitlements";
+import {
+  recordBackgroundJobFailure,
+  recordOperationalError,
+} from "@/lib/monitoring/logger";
 
 export const maxDuration = 60;
 
@@ -42,6 +52,14 @@ export async function POST(
   }
 
   const businessId = tenant.activeBusiness.id;
+  const rate = await enforceRateLimit(request, supabase, {
+    scope: "scan_upload",
+    businessId,
+    userId: tenant.user?.id ?? null,
+  });
+  if (rate.blocked) return rate.blocked;
+  const requestId = rate.requestId;
+
   const { data: session } = await supabase
     .from("scan_sessions")
     .select("id, status, created_at, updated_at")
@@ -130,6 +148,46 @@ export async function POST(
             : "Duplicate image already processed in this session.",
       },
       { status: 200 }
+    );
+  }
+
+  const quota = await consumeScanUsage(supabase, {
+    businessId,
+    userId: tenant.user?.id ?? null,
+    sessionId,
+    scanItemId: existing?.id ?? null,
+    sourceType,
+    idempotencyKey: `scan:${contentHash}`,
+  });
+  if (!quota.allowed) {
+    if (quota.error) {
+      await recordOperationalError(
+        {
+          category: "application",
+          event: "scan_quota_check_failed",
+          message: quota.error,
+          requestId,
+          businessId,
+        },
+        supabase
+      );
+      return NextResponse.json(
+        {
+          error: quota.error,
+          code: "SCAN_USAGE_UNAVAILABLE",
+          requestId,
+        },
+        { status: quota.error.includes("migration 0015") ? 503 : 500 }
+      );
+    }
+    return NextResponse.json(
+      {
+        error: scanQuotaExceededMessage(quota),
+        code: "SCAN_QUOTA_EXCEEDED",
+        quota,
+        requestId,
+      },
+      { status: 429, headers: rate.headers }
     );
   }
 
@@ -253,8 +311,21 @@ export async function POST(
           review_reason: "Could not queue recognition job.",
         })
         .eq("id", itemId);
+      await recordBackgroundJobFailure(
+        {
+          event: "scan_enqueue_failed",
+          businessId,
+          message: "Could not queue recognition job.",
+          service: "scanning",
+          metadata: { scanItemId: itemId, requestId },
+        },
+        supabase
+      );
       return NextResponse.json(
-        { error: "Could not queue recognition job. Please retry." },
+        {
+          error: "Could not queue recognition job. Please retry.",
+          requestId,
+        },
         { status: 500 }
       );
     }
@@ -267,9 +338,15 @@ export async function POST(
           concurrency: 3,
         });
       } catch (err) {
-        console.error(
-          "desktop scan queue processing failed",
-          err instanceof Error ? err.message : err
+        await recordBackgroundJobFailure(
+          {
+            event: "scan_queue_processing_failed",
+            businessId,
+            message: err instanceof Error ? err.message : String(err),
+            service: "scanning",
+            metadata: { requestId },
+          },
+          supabase
         );
       }
     });
@@ -278,31 +355,53 @@ export async function POST(
         scanItemId: itemId,
         status: "queued",
         queued: true,
+        requestId,
       },
-      { status: 202 }
+      { status: 202, headers: rate.headers }
     );
   }
 
   // Run hybrid OCR + Vision + Catalog validation pipeline (with shared Supabase catalog cache)
-  const decision = await runHybridRecognitionPipeline({
-    frontImageBase64: frontBuffer.toString("base64"),
-    frontMimeType: frontMime,
-    backImageBase64: backBuffer ? backBuffer.toString("base64") : null,
-    backMimeType: backMime,
-    gameHint,
-    languageHint:
-      tenant.user?.preferences.defaultLanguage === "auto"
-        ? null
-        : tenant.user?.preferences.defaultLanguage ?? null,
-    supabase,
-  });
+  let decision: RecognitionDecision;
+  try {
+    decision = await runHybridRecognitionPipeline({
+      frontImageBase64: frontBuffer.toString("base64"),
+      frontMimeType: frontMime,
+      backImageBase64: backBuffer ? backBuffer.toString("base64") : null,
+      backMimeType: backMime,
+      gameHint,
+      languageHint:
+        tenant.user?.preferences.defaultLanguage === "auto"
+          ? null
+          : tenant.user?.preferences.defaultLanguage ?? null,
+      supabase,
+    });
+  } catch (err) {
+    const message =
+      err instanceof Error ? err.message : "Card recognition failed.";
+    await recordOperationalError(
+      {
+        category: "application",
+        event: "scan_recognition_failed",
+        message,
+        requestId,
+        businessId,
+        metadata: { scanItemId: itemId, sessionId },
+      },
+      supabase
+    );
+    return NextResponse.json(
+      { error: "Card recognition failed. The image is saved; retry processing.", requestId },
+      { status: 500, headers: rate.headers }
+    );
+  }
 
   if (tenant.user?.preferences.conditionMode === "manual_confirmation") {
     decision.conditionEstimate = "review_required";
   }
 
   await persistRecognitionResult(supabase, {
-    businessId: tenant.activeBusiness.id,
+    businessId,
     sessionId,
     scanItemId: itemId,
     decision,
@@ -316,7 +415,8 @@ export async function POST(
       reviewReason: decision.reviewReason,
       candidateCount: decision.candidates.length,
       processingTimeMs: decision.processingTimeMs ?? null,
+      requestId,
     },
-    { status: 201 }
+    { status: 201, headers: rate.headers }
   );
 }

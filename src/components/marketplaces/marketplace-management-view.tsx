@@ -38,6 +38,7 @@ import {
   type ManagementInventoryItem,
   type ManagementListing,
   type ManagementSyncJob,
+  type ManagementSyncRun,
   type MarketplaceProductGroup,
   type MarketplaceProductSyncStatus,
 } from "@/lib/marketplaces/management";
@@ -84,6 +85,7 @@ interface ManagementData {
   syncJobs: ManagementSyncJob[];
   conflicts: ManagementConflict[];
   syncLogs: MarketplaceSyncLogRecord[];
+  syncRuns: ManagementSyncRun[];
 }
 
 interface MarketplaceManagementViewProps {
@@ -281,6 +283,7 @@ export function MarketplaceManagementView({
           syncJobs: Array.isArray(json.syncJobs) ? json.syncJobs : [],
           conflicts: Array.isArray(json.conflicts) ? json.conflicts : [],
           syncLogs: Array.isArray(json.syncLogs) ? json.syncLogs : [],
+          syncRuns: Array.isArray(json.syncRuns) ? json.syncRuns : [],
         });
         if (json.connection) setLiveConnection(json.connection);
         setLoadError(null);
@@ -341,6 +344,7 @@ export function MarketplaceManagementView({
     [data]
   );
   const lastSuccessfulSync =
+    liveConnection.last_successful_sync_at ||
     lastSuccessfulLog?.completed_at ||
     lastSuccessfulLog?.started_at ||
     liveConnection.last_synced_at;
@@ -1186,6 +1190,56 @@ export function MarketplaceManagementView({
             orphanListings={orphanListings}
             inventoryItems={data?.inventoryItems ?? []}
           />
+
+          <div className="rounded-xl border bg-card p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold">Scheduled &amp; Manual Sync Runs</h3>
+              {liveConnection.last_sync_attempt_at && (
+                <span className="text-xs text-muted-foreground">
+                  Last attempt {formatFullDateTime(liveConnection.last_sync_attempt_at)}
+                </span>
+              )}
+            </div>
+            {(data?.syncRuns ?? []).length === 0 ? (
+              <p className="mt-2 text-xs text-muted-foreground">
+                No durable sync runs recorded for this connection yet.
+              </p>
+            ) : (
+              <ul className="mt-3 divide-y">
+                {(data?.syncRuns ?? []).map((run) => (
+                  <li
+                    key={run.id}
+                    className="flex flex-wrap items-center justify-between gap-2 py-3 text-sm"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <p className="font-medium capitalize">
+                        {run.job_type.replace(/_/g, " ")}
+                      </p>
+                      <p className="text-xs text-muted-foreground">
+                        {formatFullDateTime(run.started_at || run.created_at)} ·{" "}
+                        {run.attempts ?? 1} attempt{(run.attempts ?? 1) === 1 ? "" : "s"}
+                      </p>
+                      {run.error_message && (
+                        <p className="text-xs text-destructive">{run.error_message}</p>
+                      )}
+                    </div>
+                    <span
+                      className={cn(
+                        "rounded-full border px-2 py-0.5 text-[11px] font-medium capitalize",
+                        run.status === "completed"
+                          ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                          : run.status === "failed"
+                            ? "border-destructive/30 bg-destructive/10 text-destructive"
+                            : "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300"
+                      )}
+                    >
+                      {run.status === "failed" ? "Failed · retry with reconciliation" : run.status}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
 
           <div className="rounded-xl border bg-card p-5">
             <h3 className="text-sm font-semibold">Recent Sync Logs</h3>

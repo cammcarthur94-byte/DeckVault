@@ -9,6 +9,7 @@ import {
   getListingLimitBlockMessage,
 } from "@/lib/marketplaces/listing-limits";
 import type { MarketplaceConnectionRecord } from "@/lib/marketplaces/types";
+import { buildPaginationMeta, parsePagination } from "@/lib/api/pagination";
 
 const createListingsSchema = z.object({
   connectionId: z.string().uuid("Select a marketplace connection"),
@@ -29,9 +30,13 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: "Supabase not configured." }, { status: 503 });
   }
 
-  const { searchParams } = new URL(request.url);
-  const status = (searchParams.get("status") || "all").trim();
+  const url = new URL(request.url);
+  const status = (url.searchParams.get("status") || "all").trim();
   const businessId = tenant.activeBusiness.id;
+  const pagination = parsePagination(url, {
+    defaultPageSize: 500,
+    maxPageSize: 500,
+  });
 
   let query = supabase
     .from("marketplace_listings")
@@ -40,11 +45,12 @@ export async function GET(request: Request) {
       *,
       connection:marketplace_connections(id, provider, region, status, account_identifier, shop_domain, settings, policies),
       inventory_item:inventory_items(*, card_catalog:card_catalog(image_url))
-    `
+    `,
+      { count: "exact" }
     )
     .eq("business_id", businessId)
     .order("created_at", { ascending: false })
-    .limit(500);
+    .range(pagination.from, pagination.to);
 
   if (status === "all") {
     // Archived duplicate rows stay in the DB for history but are not active
@@ -58,7 +64,7 @@ export async function GET(request: Request) {
     query,
     supabase
       .from("inventory_items")
-      .select("*, card_catalog:card_catalog(image_url)")
+      .select("*, card_catalog:card_catalog(image_url)", { count: "exact" })
       .eq("business_id", businessId)
       .order("created_at", { ascending: false })
       .limit(500),
@@ -83,16 +89,37 @@ export async function GET(request: Request) {
   }
 
   // The sync tables may not exist until migration 0005 is applied.
+  const listings = listingsRes.data ?? [];
   const activeInventoryItems = (invRes.error ? [] : invRes.data ?? []).filter(
     (item) =>
       !(item as { archived_at?: string | null }).archived_at &&
       !(item as { merged_into_item_id?: string | null }).merged_into_item_id
   );
+  const inventoryTotal = invRes.count ?? null;
+  const syncJobs = jobsRes.error ? [] : jobsRes.data ?? [];
+  const conflicts = conflictsRes.error ? [] : conflictsRes.data ?? [];
+  const warnings: string[] = [];
+  if (invRes.error) warnings.push(`Inventory items could not be loaded: ${invRes.error.message}`);
+  if (jobsRes.error) warnings.push(`Sync jobs could not be loaded: ${jobsRes.error.message}`);
+  if (conflictsRes.error) warnings.push(`Conflicts could not be loaded: ${conflictsRes.error.message}`);
+
   return NextResponse.json({
-    listings: listingsRes.data ?? [],
+    listings,
     inventoryItems: activeInventoryItems,
-    syncJobs: jobsRes.error ? [] : jobsRes.data ?? [],
-    conflicts: conflictsRes.error ? [] : conflictsRes.data ?? [],
+    syncJobs,
+    conflicts,
+    pagination: buildPaginationMeta({
+      page: pagination.page,
+      pageSize: pagination.pageSize,
+      total: listingsRes.count ?? null,
+      rowCount: listings.length,
+    }),
+    limits: {
+      inventoryItems: { limit: 500, total: inventoryTotal, truncated: inventoryTotal !== null && inventoryTotal > 500 },
+      syncJobs: { limit: 300, truncated: syncJobs.length >= 300 },
+      conflicts: { limit: 200, truncated: conflicts.length >= 200 },
+    },
+    warnings,
   });
 }
 

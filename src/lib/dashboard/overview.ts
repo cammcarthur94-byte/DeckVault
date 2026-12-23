@@ -1,6 +1,9 @@
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { buildInventoryCleanupReport } from "@/lib/inventory/cleanup";
-import { summarizeInventory } from "@/lib/inventory/selectors";
+import {
+  pickInventoryDisplayCurrency,
+  summarizeInventory,
+} from "@/lib/inventory/selectors";
 import { isMissingMergeSchemaError } from "@/lib/inventory/merge-server";
 import type {
   MergeInventoryRecord,
@@ -547,9 +550,13 @@ export function computeDashboardOverview(
       Number.isFinite(orderMs) && orderMs >= fromMs && orderMs <= toMs;
     const orderCurrency = String(order.currency || baseCurrency).toUpperCase();
 
+    const normalizedOrderStatus = String(order.order_status ?? "")
+      .trim()
+      .toLowerCase();
     if (
       inRange &&
-      order.order_status !== "canceled" &&
+      (normalizedOrderStatus === "shipped" ||
+        normalizedOrderStatus === "completed") &&
       order.total_value !== null &&
       orderCurrency === baseCurrency
     ) {
@@ -1173,9 +1180,15 @@ export async function loadDashboardOverview(params: {
       invData = retry.data as typeof invData;
     }
 
+    const displayCurrency = pickInventoryDisplayCurrency(
+      params.currency,
+      (invData ?? []) as ComputeDashboardInput["inventoryItems"],
+      (ordersRes.data ?? []) as ComputeDashboardInput["orders"]
+    );
+
     const overview = computeDashboardOverview({
       businessId: params.businessId,
-      currency: params.currency,
+      currency: displayCurrency,
       range,
       inventoryItems: (invData ?? []) as ComputeDashboardInput["inventoryItems"],
       locationAllocations: allocRes.error

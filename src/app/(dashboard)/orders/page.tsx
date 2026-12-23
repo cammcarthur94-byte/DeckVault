@@ -27,7 +27,7 @@ async function OrdersContent() {
   }
 
   const supabase = await createSupabaseServerClient();
-  const [{ data: orders }, { data: invItems }] = supabase
+  const [ordersResult, invResult] = supabase
     ? await Promise.all([
         supabase
           .from("orders")
@@ -45,15 +45,38 @@ async function OrdersContent() {
           .order("card_name", { ascending: true })
           .limit(150),
       ])
-    : [{ data: [] }, { data: [] }];
+    : [{ data: [], error: null }, { data: [], error: null }];
+
+  if (ordersResult.error) {
+    return (
+      <Alert variant="destructive">
+        <AlertTriangle className="h-4 w-4" />
+        <AlertTitle>Could not load orders</AlertTitle>
+        <AlertDescription className="text-xs">
+          {ordersResult.error.message || "The orders query failed."} Reload the page to try again.
+        </AlertDescription>
+      </Alert>
+    );
+  }
 
   return (
-    <OrdersWorkspace
-      initialOrders={(orders as never) ?? []}
-      inventoryItems={invItems ?? []}
-      businessName={tenant.activeBusiness.name}
-      baseCurrency={tenant.activeBusiness.base_currency || "USD"}
-    />
+    <div className="space-y-3">
+      {invResult.error ? (
+        <Alert>
+          <AlertTriangle className="h-4 w-4" />
+          <AlertTitle>Inventory picker limited</AlertTitle>
+          <AlertDescription className="text-xs">
+            Available inventory could not be loaded: {invResult.error.message}
+          </AlertDescription>
+        </Alert>
+      ) : null}
+      <OrdersWorkspace
+        initialOrders={(ordersResult.data as never) ?? []}
+        inventoryItems={invResult.data ?? []}
+        businessName={tenant.activeBusiness.name}
+        baseCurrency={tenant.activeBusiness.base_currency || "USD"}
+      />
+    </div>
   );
 }
 

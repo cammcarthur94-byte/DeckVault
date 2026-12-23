@@ -13,6 +13,8 @@ import {
   validateMappingForCommit,
 } from "@/lib/inventory/import/preview";
 import { processInventoryImportJob } from "@/lib/inventory/import/processor";
+import { enforceRateLimit } from "@/lib/api/rate-limit-guard";
+import { recordBackgroundJobFailure } from "@/lib/monitoring/logger";
 import type {
   ExistingInventoryItem,
   ExistingLocationOption,
@@ -107,6 +109,13 @@ export async function POST(request: Request) {
   if (!supabase) {
     return NextResponse.json({ error: "Supabase not configured." }, { status: 503 });
   }
+
+  const rate = await enforceRateLimit(request, supabase, {
+    scope: "import",
+    businessId: tenant.activeBusiness.id,
+    userId: tenant.user.id,
+  });
+  if (rate.blocked) return rate.blocked;
 
   let csv: ReturnType<typeof parseCsvText>;
   try {
@@ -348,9 +357,16 @@ export async function POST(request: Request) {
         userId,
       });
     } catch (err) {
-      console.error(
-        "inventory import background processing failed",
-        err instanceof Error ? err.message : err
+      await recordBackgroundJobFailure(
+        {
+          event: "inventory_import_processing_failed",
+          businessId,
+          jobId,
+          message: err instanceof Error ? err.message : String(err),
+          service: "inventory_import",
+          metadata: { importId, requestId: rate.requestId },
+        },
+        supabase
       );
     }
   });
@@ -368,7 +384,8 @@ export async function POST(request: Request) {
         validCount,
         invalidCount,
       },
+      requestId: rate.requestId,
     },
-    { status: 202 }
+    { status: 202, headers: rate.headers }
   );
 }

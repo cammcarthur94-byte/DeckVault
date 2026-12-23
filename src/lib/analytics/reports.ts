@@ -1,4 +1,7 @@
-import { calculateMarketplaceEstimatedFees } from "@/lib/marketplaces/fee-schedules";
+import {
+  calculateMarketplaceEstimatedFees,
+  type SellerFeeOverride,
+} from "@/lib/marketplaces/fee-schedules";
 
 export interface AnalyticsInventoryRow {
   game_slug: string;
@@ -28,6 +31,7 @@ export interface AnalyticsOrderRow {
   order_date: string;
   currency?: string | null;
   region?: string | null;
+  connection_fee_override?: SellerFeeOverride | null;
   items?: AnalyticsOrderItem[];
 }
 
@@ -167,8 +171,12 @@ export function computeBusinessAnalytics(input: {
   const sortByValueDesc = (m: Map<string, BreakdownBucket>) =>
     Array.from(m.values()).sort((a, b) => b.value - a.value || b.units - a.units);
 
-  // Sales Overview (exclude canceled orders)
-  const validOrders = input.orders.filter((o) => o.order_status !== "canceled");
+  // Completed revenue counts realized sales only: shipped or completed.
+  // Open, canceled, and exception orders never inflate completed revenue.
+  const completedStatuses = new Set(["shipped", "completed"]);
+  const validOrders = input.orders.filter((o) =>
+    completedStatuses.has(String(o.order_status ?? "").trim().toLowerCase())
+  );
   const mktMap = new Map<
     string,
     {
@@ -220,9 +228,9 @@ export function computeBusinessAnalytics(input: {
         )
       : null;
     const fee = calculateMarketplaceEstimatedFees({
-      provider: order.marketplace.toLowerCase(),
-      region: order.region || "US",
-      currency: order.currency || "USD",
+      provider: order.marketplace.trim().toLowerCase(),
+      region: (order.region || "US").trim().toUpperCase(),
+      currency: (order.currency || "USD").trim().toUpperCase(),
       listingPrice: val,
       acquisitionCost,
       itemsInOrder: Math.max(
@@ -230,6 +238,7 @@ export function computeBusinessAnalytics(input: {
         items.reduce((sum, item) => sum + Number(item.quantity ?? 0), 0)
       ),
       sellerPaidShipping: 0,
+      connectionOverride: order.connection_fee_override ?? null,
     });
     const estimatedFees = fee.totalEstimatedFees;
     if (estimatedFees !== null) {

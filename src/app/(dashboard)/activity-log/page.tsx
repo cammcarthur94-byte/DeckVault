@@ -100,6 +100,27 @@ async function ActivityLogContent() {
         { data: [] },
       ];
 
+  const loadErrors = [
+    movementsRes.error ? `Inventory movements: ${movementsRes.error.message}` : null,
+    itemsRes.error ? `Inventory items: ${itemsRes.error.message}` : null,
+    sessionsRes.error ? `Scan sessions: ${sessionsRes.error.message}` : null,
+    listingsRes.error ? `Listings: ${listingsRes.error.message}` : null,
+    ordersRes.error ? `Orders: ${ordersRes.error.message}` : null,
+    conflictsRes.error ? `Conflicts: ${conflictsRes.error.message}` : null,
+  ].filter((value): value is string => Boolean(value));
+
+  if (loadErrors.length > 0) {
+    return (
+      <Alert variant="destructive">
+        <AlertTriangle className="h-4 w-4" />
+        <AlertTitle>Could not load the full activity log</AlertTitle>
+        <AlertDescription className="text-xs">
+          {loadErrors.join(" ")} Reload the page to try again.
+        </AlertDescription>
+      </Alert>
+    );
+  }
+
   const events = buildActivityLog({
     movements: (movementsRes.data as RawActivityMovement[] | null) ?? [],
     inventoryItems: (itemsRes.data as RawActivityInventoryItem[] | null) ?? [],

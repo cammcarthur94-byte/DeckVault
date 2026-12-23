@@ -21,6 +21,7 @@ import type { DeckLedgerCardForSquare } from "@/lib/marketplaces/square";
 import type { DeckLedgerCardForWhatnot } from "@/lib/marketplaces/whatnot";
 import type { DeckLedgerCardForWix } from "@/lib/marketplaces/wix";
 import type { DeckLedgerCardForWooCommerce } from "@/lib/marketplaces/woocommerce";
+import { enforceRateLimit } from "@/lib/api/rate-limit-guard";
 
 const studioPublishItemSchema = z.object({
   inventoryItemId: z.string().uuid(),
@@ -106,6 +107,12 @@ export async function POST(request: Request) {
   }
 
   const businessId = tenant.activeBusiness.id;
+  const rate = await enforceRateLimit(request, supabase, {
+    scope: "publish",
+    businessId,
+    userId: tenant.user?.id ?? null,
+  });
+  if (rate.blocked) return rate.blocked;
   const invIds = Array.from(
     new Set(parsed.data.items.map((i) => i.inventoryItemId))
   );

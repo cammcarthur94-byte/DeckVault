@@ -1,14 +1,19 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import type {
   CatalogCardResult,
   RecognitionDecision,
 } from "@/lib/scanning/types";
 
 export async function upsertCatalogCard(
-  supabase: SupabaseClient,
+  _supabase: SupabaseClient,
   card: CatalogCardResult
 ): Promise<string | null> {
-  const { data, error } = await supabase
+  // Shared reference catalog tables are read-only for user clients. Catalog
+  // cache writes run through the service-role client only.
+  const catalogClient = createSupabaseAdminClient();
+  if (!catalogClient) return null;
+  const { data, error } = await catalogClient
     .from("card_catalog")
     .upsert(
       {
@@ -39,7 +44,7 @@ export async function upsertCatalogCard(
   }
 
   if (card.marketValue !== null && card.currency && card.priceSource) {
-    await supabase.from("market_prices").insert({
+    await catalogClient.from("market_prices").insert({
       card_catalog_id: data.id,
       printing: card.printing || "standard",
       finish: card.finish || "non-foil",

@@ -49,7 +49,7 @@ describe("Marketplace listing limits", () => {
   });
 
   it("counts sends per window and finds the tightest remaining limit", () => {
-    const now = new Date();
+    const now = new Date("2026-12-20T15:30:00.000Z"); // Sunday
     const todayStart = getListingLimitWindowStart("day", now).getTime();
     const twoDaysAgo = new Date(todayStart - 2 * 24 * 60 * 60 * 1000).toISOString();
     const tenDaysAgo = new Date(todayStart - 10 * 24 * 60 * 60 * 1000).toISOString();
@@ -67,7 +67,8 @@ describe("Marketplace listing limits", () => {
         { started_at: now.toISOString(), items_processed: 1 },
         { started_at: twoDaysAgo, items_processed: 2 },
         { started_at: tenDaysAgo, items_processed: 4 },
-      ]
+      ],
+      now
     );
 
     expect(status.usage).toEqual({ day: 1, week: 3, month: 7 });
@@ -84,7 +85,8 @@ describe("Marketplace listing limits", () => {
         shop_domain: null,
         settings: { listingLimits: { day: 1, week: null, month: 10 } },
       },
-      [{ started_at: now.toISOString(), items_processed: 1 }]
+      [{ started_at: now.toISOString(), items_processed: 1 }],
+      now
     );
     expect(blocked.effectiveRemaining).toBe(0);
     expect(blocked.blockedWindows).toEqual(["day"]);

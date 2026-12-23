@@ -1226,3 +1226,218 @@ export async function fetchEbayOrders(params: {
     },
   };
 }
+
+// ============================================================================
+// EBAY APPLICATION TOKEN + NOTIFICATION PUBLIC KEY
+// ============================================================================
+let cachedEbayApplicationToken: {
+  accessToken: string;
+  expiresAtMs: number;
+} | null = null;
+
+export async function getEbayApplicationAccessToken(
+  fetchImpl: FetchLike = fetch
+): Promise<EbayApiResult<{ access_token: string; expires_in: number }>> {
+  const cfg = getEbayConfig();
+  const clientSecret = process.env.EBAY_CLIENT_SECRET?.trim();
+  if (!cfg.isConfigured || !cfg.clientId || !clientSecret) {
+    return {
+      ok: false,
+      status: 503,
+      error: {
+        status: 503,
+        message: "eBay application credentials are not configured.",
+      },
+    };
+  }
+
+  if (
+    cachedEbayApplicationToken &&
+    Date.now() < cachedEbayApplicationToken.expiresAtMs
+  ) {
+    return {
+      ok: true,
+      status: 200,
+      data: {
+        access_token: cachedEbayApplicationToken.accessToken,
+        expires_in: 7200,
+      },
+    };
+  }
+
+  const basicAuth = Buffer.from(`${cfg.clientId}:${clientSecret}`).toString(
+    "base64"
+  );
+  try {
+    const res = await fetchImpl(
+      `${cfg.apiBaseUrl}/identity/v1/oauth2/token`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Authorization: `Basic ${basicAuth}`,
+        },
+        body: new URLSearchParams({
+          grant_type: "client_credentials",
+          scope: "https://api.ebay.com/oauth/api_scope",
+        }),
+        cache: "no-store",
+      }
+    );
+    const text = await res.text();
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        error: parseEbayErrorPayload(res.status, text),
+      };
+    }
+    const parsed = JSON.parse(text) as {
+      access_token?: string;
+      expires_in?: number;
+    };
+    if (!parsed.access_token) {
+      return {
+        ok: false,
+        status: res.status,
+        error: {
+          status: res.status,
+          message: "eBay did not return an application access token.",
+        },
+      };
+    }
+    const expiresIn = Math.max(60, Number(parsed.expires_in) || 7200);
+    cachedEbayApplicationToken = {
+      accessToken: parsed.access_token,
+      expiresAtMs: Date.now() + (expiresIn - 60) * 1000,
+    };
+    return {
+      ok: true,
+      status: res.status,
+      data: { access_token: parsed.access_token, expires_in: expiresIn },
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      error: {
+        status: 0,
+        message:
+          err instanceof Error
+            ? err.message
+            : "Network error requesting eBay application token",
+      },
+    };
+  }
+}
+
+const notificationPublicKeyCache = new Map<
+  string,
+  { key: string; algorithm?: string; digest?: string; expiresAtMs: number }
+>();
+
+export interface EbayNotificationPublicKey {
+  key: string;
+  algorithm?: string;
+  digest?: string;
+}
+
+export async function fetchEbayNotificationPublicKey(
+  kid: string,
+  fetchImpl: FetchLike = fetch
+): Promise<EbayApiResult<EbayNotificationPublicKey>> {
+  const cleanKid = kid.trim();
+  if (!cleanKid || !/^[A-Za-z0-9._:-]{1,128}$/.test(cleanKid)) {
+    return {
+      ok: false,
+      status: 400,
+      error: { status: 400, message: "Invalid eBay public key ID." },
+    };
+  }
+
+  const cached = notificationPublicKeyCache.get(cleanKid);
+  if (cached && Date.now() < cached.expiresAtMs) {
+    return {
+      ok: true,
+      status: 200,
+      data: {
+        key: cached.key,
+        algorithm: cached.algorithm,
+        digest: cached.digest,
+      },
+    };
+  }
+
+  const tokenRes = await getEbayApplicationAccessToken(fetchImpl);
+  if (!tokenRes.ok || !tokenRes.data?.access_token) {
+    return {
+      ok: false,
+      status: tokenRes.status,
+      error: tokenRes.error ?? {
+        status: tokenRes.status,
+        message: "Could not obtain eBay application access token.",
+      },
+    };
+  }
+
+  const cfg = getEbayConfig();
+  try {
+    const res = await fetchImpl(
+      `${cfg.apiBaseUrl}/commerce/notification/v1/public_key/${encodeURIComponent(cleanKid)}`,
+      {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${tokenRes.data.access_token}`,
+          Accept: "application/json",
+        },
+        cache: "no-store",
+      }
+    );
+    const text = await res.text();
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        error: parseEbayErrorPayload(res.status, text),
+      };
+    }
+    const parsed = JSON.parse(text) as {
+      key?: string;
+      algorithm?: string;
+      digest?: string;
+      metadata?: { algorithm?: string; digest?: string; kid?: string };
+    };
+    if (!parsed.key || typeof parsed.key !== "string") {
+      return {
+        ok: false,
+        status: res.status,
+        error: {
+          status: res.status,
+          message: "eBay did not return a notification public key.",
+        },
+      };
+    }
+    const result: EbayNotificationPublicKey = {
+      key: parsed.key,
+      algorithm: parsed.algorithm ?? parsed.metadata?.algorithm,
+      digest: parsed.digest ?? parsed.metadata?.digest,
+    };
+    notificationPublicKeyCache.set(cleanKid, {
+      ...result,
+      expiresAtMs: Date.now() + 60 * 60 * 1000,
+    });
+    return { ok: true, status: res.status, data: result };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      error: {
+        status: 0,
+        message:
+          err instanceof Error
+            ? err.message
+            : "Network error fetching eBay notification public key",
+      },
+    };
+  }
+}

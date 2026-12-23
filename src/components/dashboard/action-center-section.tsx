@@ -18,6 +18,10 @@ export function ActionCenterSection({ actionCenter }: ActionCenterSectionProps) 
     ...actionCenter.needsReview,
     ...actionCenter.cleanup,
   ].slice(0, MAX_VISIBLE);
+  const hiddenIssueCount = Math.max(
+    0,
+    actionCenter.totalIssues - prioritized.reduce((sum, item) => sum + item.count, 0)
+  );
 
   return (
     <Card className="shadow-xs gap-2.5 py-3">
@@ -84,9 +88,9 @@ export function ActionCenterSection({ actionCenter }: ActionCenterSectionProps) 
                 </Link>
               );
             })}
-            {actionCenter.totalIssues > MAX_VISIBLE && (
+            {hiddenIssueCount > 0 && (
               <p className="px-1 pt-1 text-[11px] text-muted-foreground">
-                +{(actionCenter.totalIssues - prioritized.reduce((sum, item) => sum + item.count, 0)).toLocaleString()} more items in Inventory Cleanup.
+                +{hiddenIssueCount.toLocaleString()} more items in Inventory Cleanup.
               </p>
             )}
           </div>

@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import {
   BarChart3,
   BarChartHorizontal,
@@ -171,6 +171,7 @@ export function RevenueTrendChart({
   metric?: "revenue" | "orders";
 }) {
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
+  const gradientId = `revenueAreaGrad-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const width = 680;
   const height = 235;
   const pad = { top: 18, right: 20, bottom: 34, left: 60 };
@@ -248,7 +249,7 @@ export function RevenueTrendChart({
         onPointerLeave={() => setActiveIndex(null)}
       >
         <defs>
-          <linearGradient id="revenueAreaGrad" x1="0" y1="0" x2="0" y2="1">
+          <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
             <stop offset="0%" stopColor={accentColor} stopOpacity="0.28" />
             <stop offset="100%" stopColor={accentColor} stopOpacity="0.02" />
           </linearGradient>
@@ -310,7 +311,7 @@ export function RevenueTrendChart({
             {points.length > 1 ? (
               <>
                 {chartType === "area" && (
-                  <path d={areaPath} fill="url(#revenueAreaGrad)" />
+                  <path d={areaPath} fill={`url(#${gradientId})`} />
                 )}
                 <path
                   d={linePath}

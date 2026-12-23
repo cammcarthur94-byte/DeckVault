@@ -308,11 +308,7 @@ export function DashboardWorkspace({
         <MetricCard
           compact
           label="Revenue"
-          value={
-            kpis.salesRevenue !== null
-              ? formatMoney(kpis.salesRevenue, currency)
-              : formatMoney(0, currency)
-          }
+          value={formatMoney(kpis.salesRevenue, currency)}
           subtext={
             kpis.completedOrders > 0
               ? `${kpis.completedOrders} order${kpis.completedOrders === 1 ? "" : "s"} · ${range.label}`

@@ -7,10 +7,13 @@ import {
   SQUARE_OAUTH_SCOPES,
   getSquareConfig,
 } from "@/lib/marketplaces/square";
+import { signOAuthState } from "@/lib/marketplaces/oauth-state";
+import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { checkMarketplaceConnectionAllowance } from "@/lib/entitlements";
 
 export async function GET(request: Request) {
   const tenant = await getTenantContext();
-  if (tenant.status !== "ready" || !tenant.activeBusiness) {
+  if (tenant.status !== "ready" || !tenant.activeBusiness || !tenant.user) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
   if (!canManageBusinessSettings(tenant.activeRole)) {
@@ -34,17 +37,45 @@ export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
   const region = (searchParams.get("region") || "US").trim().toUpperCase();
   const reconnectConnectionId = searchParams.get("connectionId")?.trim() || null;
+  if (!reconnectConnectionId) {
+    const supabase = await createSupabaseServerClient();
+    if (supabase) {
+      const allowance = await checkMarketplaceConnectionAllowance(supabase, {
+        businessId: tenant.activeBusiness.id,
+      });
+      if (!allowance.allowed) {
+        return NextResponse.json(
+          {
+            error: allowance.error ?? "Marketplace connection limit reached for this workspace plan.",
+            code: "ENTITLEMENT_LIMIT_REACHED",
+            current: allowance.current,
+            limit: allowance.limit,
+          },
+          { status: 403 }
+        );
+      }
+    }
+  }
   const state = randomBytes(24).toString("hex");
+  const signedState = signOAuthState({
+    provider: "square",
+    state,
+    businessId: tenant.activeBusiness.id,
+    userId: tenant.user.id,
+    region,
+    reconnectConnectionId,
+  });
+  if (!signedState) {
+    return NextResponse.json(
+      { error: "OAuth state signing is not configured on this server." },
+      { status: 503 }
+    );
+  }
 
   const cookieStore = await cookies();
   cookieStore.set(
     "square_oauth_state",
-    JSON.stringify({
-      state,
-      businessId: tenant.activeBusiness.id,
-      region,
-      reconnectConnectionId,
-    }),
+    signedState,
     {
       httpOnly: true,
       sameSite: "lax",
