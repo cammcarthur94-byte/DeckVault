@@ -3,6 +3,10 @@ import type {
   PokemonObservations,
   VisionExtractionResult,
 } from "@/lib/scanning/types";
+import {
+  orderGeminiModelsForAttempt,
+  resolveGeminiVisionModels,
+} from "@/lib/scanning/gemini-models";
 import type { PokemonRoiCropImages } from "@/lib/scanning/pokemon-roi";
 import type { ImageQualityMetrics } from "@/lib/scanning/image-preprocess";
 import { runLocalOcr, type LocalOcrResult } from "@/lib/scanning/local-ocr";
@@ -38,6 +42,7 @@ Return ONLY valid JSON matching this schema:
   "gameSlug": "pokemon" | "mtg" | "yugioh" | "riftbound" | "lorcana" | "one-piece" | "naruto" | "star-wars-unlimited" | "flesh-and-blood" | "digimon" | "dragon-ball-super" | "sports" | null,
   "cardName": string | null,
   "cardNumber": string | null,
+  "hp": string | null,
   "setName": string | null,
   "setCode": string | null,
   "setSymbolDescription": string | null,
@@ -70,7 +75,7 @@ Universal Evidence Rules:
   * texturedSurface: true ONLY if etched/fingerprint/embossed foil ridges are visibly present.
   * specialFoilPattern: name any clearly visible pattern (e.g. "Poké Ball", "Master Ball", "Cosmos", "Shattered Ice", "Confetti", "Surge", "Etched", "Quarter Century", "Starlight", "Gold Stamped"), else null.
   * Do NOT treat flat white lamp glare as foil. If lighting makes any foilRegion or finishHint uncertain, return null and add "finishHint" to uncertainFields.
-- Read cardName (exact printed card title ONLY — use straight ASCII apostrophe ') and copyrightYear directly from the image.
+- Read cardName (exact printed card title ONLY — use straight ASCII apostrophe '), HP (digits only, e.g. "220", for Pokémon cards), and copyrightYear directly from the image.
 - Keep identifierLines to at most 4 short strings (title, collector number, set code, copyright year ONLY — never rules/flavor text).
 - NEVER invent a market price. Leave unknown fields as null.
 - Set isAdequateForCondition=false and conditionEstimate="review_required" if blurry, glared, or cropped.`;
@@ -150,6 +155,7 @@ interface RawVisionJson {
   gameSlug?: string | null;
   cardName?: string | null;
   cardNumber?: string | null;
+  hp?: string | number | null;
   setName?: string | null;
   setCode?: string | null;
   setSymbolDescription?: string | null;
@@ -457,6 +463,10 @@ function parseVisionJson(
     gameSlug: resolvedGame,
     cardName: resolvedCardName,
     cardNumber,
+    hp:
+      parsed.hp !== null && parsed.hp !== undefined && String(parsed.hp).trim()
+        ? String(parsed.hp).replace(/[^\d]/g, "") || null
+        : null,
     setName: parsed.setName?.trim() || resolvedSet.canonicalSetName || null,
     setCode: resolvedSetCode,
     setSymbolDescription: parsed.setSymbolDescription?.trim() || null,
@@ -738,21 +748,17 @@ export async function extractCardWithVision(input: {
   try {
     if (provider === "gemini") {
       const apiKey = process.env.GEMINI_API_KEY!.trim();
-      const primaryModel =
-        process.env.GEMINI_VISION_MODEL?.trim() || "gemini-3-flash-preview";
-      const allModels = Array.from(
-        new Set([
-          primaryModel,
-          "gemini-2.5-flash",
-          "gemini-3.5-flash-lite",
-          "gemini-3.1-flash-lite",
-        ])
+      const allModels = resolveGeminiVisionModels(
+        process.env.GEMINI_VISION_MODEL
       );
       const nowMs = Date.now();
-      const nonCooled = allModels.filter(
-        (m) => (geminiModelCooldownUntil.get(m) ?? 0) <= nowMs
+      // Try models outside cooldown first, but keep cooled models as last-resort
+      // fallbacks so a burst of 429s never leaves a batch with no working model.
+      const fallbackModels = orderGeminiModelsForAttempt(
+        allModels,
+        geminiModelCooldownUntil,
+        nowMs
       );
-      const fallbackModels = nonCooled.length > 0 ? nonCooled : allModels;
       const prompt = buildVisionExtractionPrompt(input.gameHint, input.languageHint);
       const extraCrops = buildVisionExtraCrops(input);
 

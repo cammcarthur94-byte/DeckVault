@@ -156,6 +156,7 @@ export interface VisionExtractionResult {
   gameSlug: string | null;
   cardName: string | null;
   cardNumber: string | null;
+  hp?: string | null;
   setName: string | null;
   setCode: string | null;
   setSymbolDescription?: string | null;

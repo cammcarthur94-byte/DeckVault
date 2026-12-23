@@ -890,6 +890,7 @@ interface TcgdexCardDetail {
   id: string;
   localId?: string;
   name: string;
+  hp?: number | string | null;
   rarity?: string;
   illustrator?: string;
   image?: string;
@@ -1431,6 +1432,7 @@ async function searchPokemonTcgdex(
         variantsDetailed: d.variants_detailed ?? null,
         finishPrices: extractedPricing.finishPrices,
         artist: d.illustrator ?? null,
+        hp: d.hp !== null && d.hp !== undefined ? String(d.hp) : null,
       },
     } satisfies CatalogCardResult);
     accepted += 1;

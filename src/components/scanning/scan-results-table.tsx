@@ -113,7 +113,7 @@ const STATUS_FILTER_LABELS: Record<string, string> = {
   needs_review: "Needs Review",
   unidentified: "Unidentified",
   in_inventory: "In Inventory",
-  processing_error: "Processing Error",
+  processing_error: "Scan Failed",
 };
 
 function getGameDisplayName(slug: string): string {
@@ -142,6 +142,7 @@ interface ScanResultsTableProps {
   onRefresh: () => Promise<void> | void;
   onReviewItem: (item: ScanItemRecord) => void;
   onDeleteItem: (itemId: string) => Promise<void> | void;
+  onRetryItem?: (item: ScanItemRecord) => Promise<void> | void;
 }
 
 export function ScanResultsTable({
@@ -150,8 +151,10 @@ export function ScanResultsTable({
   onRefresh,
   onReviewItem,
   onDeleteItem,
+  onRetryItem,
 }: ScanResultsTableProps) {
   const { notify } = useToast();
+  const [retryingId, setRetryingId] = useState<string | null>(null);
 
   // Locations (loaded once for Add All / Assign Location / Bulk Edit)
   const [locations, setLocations] = useState<InventoryLocationOption[]>([]);
@@ -184,9 +187,9 @@ export function ScanResultsTable({
   const [savingCellKey, setSavingCellKey] = useState<string | null>(null);
   const tableContainerRef = useRef<HTMLDivElement | null>(null);
 
-  // Sorting
+  // Sorting (upload order ascending by default so batch rows stay in place)
   const [sortCol, setSortCol] = useState<SortColumn>("created");
-  const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
+  const [sortDir, setSortDir] = useState<"asc" | "desc">("asc");
 
   // Pagination
   const [page, setPage] = useState(1);
@@ -522,8 +525,18 @@ export function ScanResultsTable({
         case "status":
           return a.status.label.localeCompare(b.status.label) * dir;
         case "created":
-        default:
-          return a.item.created_at.localeCompare(b.item.created_at) * dir;
+        default: {
+          const aBatch =
+            typeof a.item.batch_index === "number" ? a.item.batch_index : null;
+          const bBatch =
+            typeof b.item.batch_index === "number" ? b.item.batch_index : null;
+          if (aBatch !== null && bBatch !== null && aBatch !== bBatch) {
+            return (aBatch - bBatch) * dir;
+          }
+          if (aBatch !== null && bBatch === null) return -1 * dir;
+          if (aBatch === null && bBatch !== null) return 1 * dir;
+          return (a.item.created_at ?? "").localeCompare(b.item.created_at ?? "") * dir;
+        }
       }
     });
   }, [
@@ -638,6 +651,36 @@ export function ScanResultsTable({
     a.download = `${sessionName || "scan-session"}-results.csv`;
     a.click();
     URL.revokeObjectURL(url);
+  }
+
+  async function handleRetryScan(item: ScanItemRecord) {
+    setRetryingId(item.id);
+    try {
+      if (onRetryItem) {
+        await onRetryItem(item);
+        return;
+      }
+      const res = await fetch(`/api/scanning/items/${item.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "retry" }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        notify({
+          variant: "error",
+          title: "Retry failed",
+          description: json.error || "Please try again.",
+        });
+        return;
+      }
+      notify({ variant: "success", title: "Card re-queued for scanning" });
+      await onRefresh();
+    } catch {
+      notify({ variant: "error", title: "Network error while retrying scan" });
+    } finally {
+      setRetryingId(null);
+    }
   }
 
   async function handleQuickConfirmSuggestion(item: ScanItemRecord) {
@@ -894,6 +937,11 @@ export function ScanResultsTable({
                     label: "In Inventory",
                     count: statusCounts.counts.in_inventory,
                   },
+                  {
+                    key: "processing_error",
+                    label: "Scan Failed",
+                    count: statusCounts.counts.processing_error,
+                  },
                 ] as const
               )
                 .filter((tab) => tab.key === "all" || tab.count > 0)
@@ -960,7 +1008,7 @@ export function ScanResultsTable({
                 <SelectItem value="unidentified">Unidentified</SelectItem>
                 <SelectItem value="in_inventory">In Inventory</SelectItem>
                 <SelectItem value="processing_error">
-                  Processing Error
+                  Scan Failed
                 </SelectItem>
               </SelectContent>
             </Select>
@@ -1546,7 +1594,12 @@ export function ScanResultsTable({
                           ? item.source_type.replace("_", " ")
                           : item.vision_raw?.cardName
                             ? "Partial match"
-                            : item.error_message || item.review_reason || null,
+                            : null,
+                      status.key === "processing_error"
+                        ? item.error_message ||
+                          item.review_reason ||
+                          "Scan failed"
+                        : null,
                       item.confidence_score !== null
                         ? `${Math.round(item.confidence_score * 100)}%`
                         : item.vision_raw?.userConfirmed
@@ -2038,6 +2091,23 @@ export function ScanResultsTable({
                         {/* 12. Actions */}
                         <td className="border-l border-border/60 px-2 py-2.5 align-middle text-right">
                           <div className="flex flex-wrap items-center justify-end gap-1">
+                            {status.key === "processing_error" && (
+                              <Button
+                                type="button"
+                                size="xs"
+                                variant="secondary"
+                                disabled={retryingId === item.id}
+                                onClick={() => handleRetryScan(item)}
+                                title="Retry this scan"
+                              >
+                                {retryingId === item.id ? (
+                                  <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                                ) : (
+                                  <RotateCcw className="mr-1 h-3 w-3" />
+                                )}
+                                Retry
+                              </Button>
+                            )}
                             {fields.isSuggestedOnly &&
                               fields.topCandidate?.card && (
                                 <Button
@@ -2160,6 +2230,14 @@ export function ScanResultsTable({
                       />
                     </div>
 
+                    {status.key === "processing_error" && (
+                      <p className="pl-6 text-[11px] text-destructive">
+                        {item.error_message ||
+                          item.review_reason ||
+                          "Scan failed"}
+                      </p>
+                    )}
+
                     <div className="grid grid-cols-3 gap-1.5 text-[11px] pl-6">
                       <div>
                         <span className="text-muted-foreground block text-[10px]">
@@ -2210,6 +2288,22 @@ export function ScanResultsTable({
                     </div>
 
                     <div className="flex flex-wrap items-center justify-end gap-1.5 pl-6">
+                      {status.key === "processing_error" && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="secondary"
+                          disabled={retryingId === item.id}
+                          onClick={() => handleRetryScan(item)}
+                        >
+                          {retryingId === item.id ? (
+                            <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                          ) : (
+                            <RotateCcw className="mr-1 h-3 w-3" />
+                          )}
+                          Retry
+                        </Button>
+                      )}
                       {fields.isSuggestedOnly && fields.topCandidate?.card && (
                         <Button
                           type="button"

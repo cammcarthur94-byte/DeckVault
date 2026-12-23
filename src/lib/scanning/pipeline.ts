@@ -11,6 +11,7 @@ import {
   normalizeGameSlug,
 } from "@/lib/scanning/game-detection";
 import { resolveSetFromSymbols } from "@/lib/scanning/symbol-catalog";
+import { runThreeTierCatalogFallback } from "@/lib/scanning/catalog-fallback";
 import {
   computePerceptualSignature,
   fetchRemoteImageSignature,
@@ -290,6 +291,7 @@ export async function runHybridRecognitionPipeline(input: {
 
   // 5B: If a narrow search (with set/number) returned cards that all failed ranking,
   // retry once with a broader name-only search so the user still gets accurate candidates.
+  let catalogFallbackTier: number | null = null;
   if (
     decision.status !== "matched" &&
     decision.candidates.length === 0 &&
@@ -316,6 +318,36 @@ export async function runHybridRecognitionPipeline(input: {
         catalogResponse = broader;
         decision = broaderDecision;
       }
+    }
+  }
+
+  // 5C: 3-tier catalog fallback before marking a card as "Unidentified Card".
+  // Tier 1 exact set + normalized number, Tier 2 name + denominator across sets,
+  // Tier 3 fuzzy name + HP/set name (top 3 candidates for one-click pick).
+  if (
+    decision.status !== "matched" &&
+    decision.candidates.length === 0 &&
+    (extraction.cardName || extraction.cardNumber)
+  ) {
+    const fallback = await runThreeTierCatalogFallback({
+      extraction,
+      gameSlug,
+      setCode,
+      setName,
+      conditionEstimate: decision.conditionEstimate,
+      existingCards: catalogResponse.cards,
+      baseProvider: catalogResponse.provider,
+    });
+    if (fallback) {
+      decision = fallback.decision;
+      catalogFallbackTier = fallback.tier;
+      catalogResponse = {
+        ...catalogResponse,
+        provider: fallback.decision.catalogProvider,
+        providerStatus: "ok",
+        cards: fallback.decision.candidates.map((c) => c.card),
+        totalCount: fallback.decision.candidates.length,
+      };
     }
   }
 
@@ -448,6 +480,7 @@ export async function runHybridRecognitionPipeline(input: {
       finishStatus: decision.foilDetection?.verification_status ?? null,
       confidence: decision.confidenceScore,
       candidateCount: decision.candidates.length,
+      catalogFallbackTier,
       catalogProvider: decision.catalogProvider,
       reviewReason: decision.reviewReason,
       originalDimensions: preprocessed

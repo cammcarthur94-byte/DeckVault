@@ -69,7 +69,8 @@ describe("Scan Results Table & Bulk Inventory Helpers", () => {
     expect(fields.setName).toBe("Base Set");
     expect(fields.cardNumber).toBe("4/102");
     expect(fields.language).toBe("en");
-    expect(fields.rarity).toBe("Rare Holo");
+    // Pokémon rarity is locked to the strict official enum.
+    expect(fields.rarity).toBe("Rare");
     expect(fields.finish).toBe("Holo");
     expect(fields.condition).toBe("near_mint");
     expect(fields.quantity).toBe(1);
@@ -94,7 +95,7 @@ describe("Scan Results Table & Bulk Inventory Helpers", () => {
 
     const fields = resolveEffectiveCardFields(item);
     expect(fields.setName).toBe("Base Set (Shadowless)");
-    expect(fields.rarity).toBe("Holo Rare");
+    expect(fields.rarity).toBe("Rare");
     expect(fields.finish).toBe("Reverse Holo");
     expect(fields.language).toBe("ja");
     expect(fields.condition).toBe("lightly_played");

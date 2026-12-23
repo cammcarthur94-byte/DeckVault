@@ -1,11 +1,13 @@
 /**
- * Client-side image quality validation, high-resolution preservation,
+ * Client-side image quality validation, batch upload compression,
  * perceptual frame stability hashing, and duplicate detection for Desktop & Mobile scanning.
  *
  * Key invariants:
- * - Uploads the original camera image unchanged when it is within the 15 MB limit,
- *   so the original resolution, small text, and symbols are preserved.
- * - Only recompresses images that exceed the upload limit (one encode, max 2048px).
+ * - Desktop batch uploads are downscaled to max 1024px on the longest side and
+ *   encoded as JPEG at ~84% quality. Multi-step halving keeps the bottom-left /
+ *   bottom-right set code and rarity ROI crops crisp and readable.
+ * - Mobile capture passes preserveOriginalIfAlreadySized so the original camera
+ *   image is preserved when it fits the 15 MB limit.
  * - Never upscales low-resolution frames.
  * - Evaluates resolution, sharpness, glare, and exposure BEFORE upload.
  */
@@ -45,6 +47,10 @@ export interface ClientImageQualityReport {
 
 export const RECOGNITION_MAX_DIMENSION = 2048;
 export const RECOGNITION_JPEG_QUALITY = 0.92;
+/** Desktop batch upload target: max longest side in pixels. */
+export const BATCH_UPLOAD_MAX_DIMENSION = 1024;
+/** Desktop batch upload JPEG quality (within the required 80-85% range). */
+export const BATCH_UPLOAD_JPEG_QUALITY = 0.84;
 export const CAPTURE_JPEG_QUALITY = 0.95;
 export const MIN_ACCEPTABLE_SHORT_EDGE = 540;
 export const MIN_ACCEPTABLE_LONG_EDGE = 760;
@@ -343,59 +349,83 @@ export function hammingDistanceHex(a: string | null, b: string | null): number {
 
 export async function optimizeCardImageForUpload(
   file: File,
-  options?: { preserveOriginalIfAlreadySized?: boolean }
+  options?: {
+    preserveOriginalIfAlreadySized?: boolean;
+    maxDimension?: number;
+    quality?: number;
+  }
 ): Promise<OptimizedCardImage> {
-  void options;
   const originalBytes = file.size;
   const fingerprint = await computeBlobFingerprint(file);
+  const originalReturn: OptimizedCardImage = {
+    file,
+    fingerprint,
+    originalBytes,
+    optimizedBytes: originalBytes,
+    wasCompressed: false,
+  };
 
   if (
     typeof document === "undefined" ||
     typeof createImageBitmap === "undefined"
   ) {
-    return {
-      file,
-      fingerprint,
-      originalBytes,
-      optimizedBytes: originalBytes,
-      wasCompressed: false,
-    };
+    return originalReturn;
   }
 
   let bitmap: ImageBitmap | null = null;
   try {
-    // Respect EXIF orientation on iOS/Android camera captures
+    // Respect EXIF orientation on iOS/Android camera captures.
     bitmap = await createImageBitmap(file, {
       imageOrientation: "from-image",
     });
     const { width, height } = bitmap;
     const longest = Math.max(width, height);
 
-    // Preserve the original camera image (resolution, EXIF, small text) whenever
-    // it fits the server limit. This removes the extra lossy JPEG generation.
+    // Mobile capture: keep the original camera image whenever it fits the limit.
     if (
+      options?.preserveOriginalIfAlreadySized === true &&
       ACCEPTED_UPLOAD_MIME.has(file.type) &&
       originalBytes <= MAX_ORIGINAL_UPLOAD_BYTES
     ) {
       bitmap.close();
       bitmap = null;
       return {
-        file,
-        fingerprint,
-        originalBytes,
-        optimizedBytes: originalBytes,
+        ...originalReturn,
         originalWidth: width,
         originalHeight: height,
         outputWidth: width,
         outputHeight: height,
-        wasCompressed: false,
       };
     }
 
-    // Only oversized or unsupported files are compressed (one encode, never upscaled)
-    const scale = longest > RECOGNITION_MAX_DIMENSION ? RECOGNITION_MAX_DIMENSION / longest : 1;
+    // Desktop batch upload: resize to at most 1024px on the longest side and
+    // compress as JPEG at ~84% quality. Never upscale.
+    const maxDimension = options?.maxDimension ?? BATCH_UPLOAD_MAX_DIMENSION;
+    const quality = options?.quality ?? BATCH_UPLOAD_JPEG_QUALITY;
+    const scale = longest > maxDimension ? maxDimension / longest : 1;
     const targetW = Math.max(1, Math.round(width * scale));
     const targetH = Math.max(1, Math.round(height * scale));
+
+    // Multi-step halving before the final draw reduces aliasing so small set
+    // codes, collector numbers, and rarity symbols in the bottom corners stay crisp.
+    let source: CanvasImageSource = bitmap;
+    let currentW = width;
+    let currentH = height;
+    while (currentW >= targetW * 2 && currentH >= targetH * 2) {
+      const nextW = Math.max(targetW, Math.round(currentW / 2));
+      const nextH = Math.max(targetH, Math.round(currentH / 2));
+      const stepCanvas = document.createElement("canvas");
+      stepCanvas.width = nextW;
+      stepCanvas.height = nextH;
+      const stepCtx = stepCanvas.getContext("2d");
+      if (!stepCtx) break;
+      stepCtx.imageSmoothingEnabled = true;
+      stepCtx.imageSmoothingQuality = "high";
+      stepCtx.drawImage(source, 0, 0, nextW, nextH);
+      source = stepCanvas;
+      currentW = nextW;
+      currentH = nextH;
+    }
 
     const canvas = document.createElement("canvas");
     canvas.width = targetW;
@@ -405,41 +435,24 @@ export async function optimizeCardImageForUpload(
       bitmap.close();
       bitmap = null;
       return {
-        file,
-        fingerprint,
-        originalBytes,
-        optimizedBytes: originalBytes,
+        ...originalReturn,
         originalWidth: width,
         originalHeight: height,
         outputWidth: width,
         outputHeight: height,
-        wasCompressed: false,
       };
     }
 
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "high";
-    ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+    ctx.drawImage(source, 0, 0, targetW, targetH);
     bitmap.close();
     bitmap = null;
 
     const compressedBlob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob(resolve, "image/jpeg", RECOGNITION_JPEG_QUALITY)
+      canvas.toBlob(resolve, "image/jpeg", quality)
     );
-
-    if (!compressedBlob || (compressedBlob.size >= originalBytes && scale === 1)) {
-      return {
-        file,
-        fingerprint,
-        originalBytes,
-        optimizedBytes: originalBytes,
-        originalWidth: width,
-        originalHeight: height,
-        outputWidth: width,
-        outputHeight: height,
-        wasCompressed: false,
-      };
-    }
+    if (!compressedBlob) return originalReturn;
 
     const baseName = file.name.replace(/\.[^.]+$/, "");
     const optimizedFile = new File([compressedBlob], `${baseName}.jpg`, {
@@ -459,12 +472,6 @@ export async function optimizeCardImageForUpload(
     };
   } catch {
     bitmap?.close();
-    return {
-      file,
-      fingerprint,
-      originalBytes,
-      optimizedBytes: originalBytes,
-      wasCompressed: false,
-    };
+    return originalReturn;
   }
 }

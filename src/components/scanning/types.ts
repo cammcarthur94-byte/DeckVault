@@ -1,3 +1,5 @@
+import { coercePokemonRarity } from "@/lib/scanning/pokemon-rarity";
+
 export interface ScanSessionRecord {
   id: string;
   business_id: string;
@@ -79,6 +81,8 @@ export interface ScanItemRecord {
   image_quality_notes: string | null;
   review_reason: string | null;
   error_message: string | null;
+  /** Client-assigned upload order for desktop batches (0, 1, 2, ...). */
+  batch_index?: number | null;
   vision_raw?: {
     provider?: string | null;
     gameSlug?: string | null;
@@ -161,13 +165,13 @@ export function resolveDisplayRecognitionStatus(
   tone: "success" | "accent" | "warning" | "info" | "danger" | "neutral";
 } {
   if (item.status === "queued") {
-    return { key: "processing", label: "Queued", tone: "info" };
+    return { key: "processing", label: "Scanning...", tone: "info" };
   }
   if (item.status === "processing") {
-    return { key: "processing", label: "Processing", tone: "info" };
+    return { key: "processing", label: "Scanning...", tone: "info" };
   }
   if (item.status === "failed") {
-    return { key: "processing_error", label: "Failed", tone: "danger" };
+    return { key: "processing_error", label: "Scan Failed", tone: "danger" };
   }
   if (item.status === "added_to_inventory") {
     return { key: "in_inventory", label: "In Inventory", tone: "accent" };
@@ -297,7 +301,9 @@ export function resolveEffectiveCardFields(
     baseCard?.language ||
     item.vision_raw?.language ||
     "";
-  const rarity = manual?.rarity?.trim() || baseCard?.rarity || "";
+  const rawRarity = manual?.rarity?.trim() || baseCard?.rarity || "";
+  const rarity =
+    gameSlug === "pokemon" ? (coercePokemonRarity(rawRarity) ?? "") : rawRarity;
   const finish =
     item.finish_override?.trim() ||
     baseCard?.finish ||

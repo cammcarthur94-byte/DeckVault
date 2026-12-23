@@ -32,6 +32,14 @@ import {
 } from "@/lib/settings/preferences";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 import { optimizeCardImageForUpload } from "@/lib/scanning/client-image";
+import {
+  fetchWithRetry,
+  UploadTimeoutError,
+} from "@/lib/scanning/batch-upload";
+import {
+  mergeScanItemsWithLocal,
+  sortScanItemsByBatchOrder,
+} from "@/lib/scanning/batch-order";
 import type {
   ScanItemRecord,
   ScanSessionRecord,
@@ -65,6 +73,45 @@ interface ScanningWorkspaceProps {
   visionProvider: "gemini" | "openai" | "none";
   businessName: string;
   preferences: UserPreferences;
+}
+
+function makePlaceholderScanItem(params: {
+  id: string;
+  sessionId: string;
+  batchIndex: number;
+  previewUrl: string;
+  createdAt: string;
+}): ScanItemRecord {
+  return {
+    id: params.id,
+    session_id: params.sessionId,
+    source_type: "desktop_upload",
+    front_image_path: "",
+    back_image_path: null,
+    front_signed_url: params.previewUrl,
+    back_signed_url: null,
+    status: "processing",
+    matched_catalog_id: null,
+    matched_card: null,
+    candidates: [],
+    confidence_score: null,
+    condition_estimate: null,
+    condition_override: null,
+    finish_override: null,
+    language_override: null,
+    game_hint: null,
+    target_location_id: null,
+    market_price_snapshot: null,
+    currency: null,
+    price_source: null,
+    price_retrieved_at: null,
+    image_quality_notes: null,
+    review_reason: null,
+    error_message: null,
+    batch_index: params.batchIndex,
+    vision_raw: { cardName: null },
+    created_at: params.createdAt,
+  };
 }
 
 export function ScanningWorkspace({
@@ -139,8 +186,28 @@ export function ScanningWorkspace({
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const seenFingerprintsRef = useRef<Set<string>>(new Set());
+  const localUploadFilesRef = useRef<
+    Map<string, { file: File; batchIndex: number }>
+  >(new Map());
+  const batchIndexRef = useRef(0);
   const realtimeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const loadSeqRef = useRef(0);
+
+  const syncBatchIndexFloor = useCallback((items: ScanItemRecord[]) => {
+    for (const item of items) {
+      if (typeof item.batch_index === "number") {
+        batchIndexRef.current = Math.max(
+          batchIndexRef.current,
+          item.batch_index + 1
+        );
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    batchIndexRef.current = 0;
+    localUploadFilesRef.current.clear();
+  }, [activeSessionId]);
 
   const loadSessionDetail = useCallback(async (sessionId: string) => {
     const seq = ++loadSeqRef.current;
@@ -162,7 +229,10 @@ export function ScanningWorkspace({
           )
         ).values()
       );
-      setItems(dedupedItems);
+      syncBatchIndexFloor(dedupedItems);
+      setItems((prev) =>
+        mergeScanItemsWithLocal(dedupedItems, prev, sessionId)
+      );
       setQrDataUrl(json.qrDataUrl ?? null);
       setMobileUrl(json.mobileUrl ?? null);
       setQrError(json.qrError ?? null);
@@ -178,7 +248,7 @@ export function ScanningWorkspace({
     } finally {
       if (seq === loadSeqRef.current) setLoadingSession(false);
     }
-  }, []);
+  }, [syncBatchIndexFloor]);
 
   useEffect(() => {
     if (!activeSessionId) return;
@@ -192,15 +262,17 @@ export function ScanningWorkspace({
           return;
         }
         setActiveSession(json.session);
-        setItems(
-          Array.from(
-            new Map<string, ScanItemRecord>(
-              (json.items ?? []).map(
-                (item: ScanItemRecord) =>
-                  [item.id, item] as [string, ScanItemRecord]
-              )
-            ).values()
-          )
+        const initialItems: ScanItemRecord[] = Array.from(
+          new Map<string, ScanItemRecord>(
+            (json.items ?? []).map(
+              (item: ScanItemRecord) =>
+                [item.id, item] as [string, ScanItemRecord]
+            )
+          ).values()
+        );
+        syncBatchIndexFloor(initialItems);
+        setItems((prev) =>
+          mergeScanItemsWithLocal(initialItems, prev, activeSessionId)
         );
         setQrDataUrl(json.qrDataUrl ?? null);
         setMobileUrl(json.mobileUrl ?? null);
@@ -219,7 +291,7 @@ export function ScanningWorkspace({
     return () => {
       cancelled = true;
     };
-  }, [activeSessionId]);
+  }, [activeSessionId, syncBatchIndexFloor]);
 
   // Realtime with reconnect, polling fallback, focus refresh, and deduplicated reloads.
   useEffect(() => {
@@ -439,11 +511,82 @@ export function ScanningWorkspace({
     setBannerInfo("New mobile QR generated. Old scan links no longer work.");
   }
 
+  async function sendCardUpload(params: {
+    sessionId: string;
+    file: File;
+    batchIndex: number;
+    gameHintValue: string;
+  }): Promise<
+    | { ok: true; scanItemId: string; duplicate: boolean; savedBytes: number }
+    | { ok: false; reason: string }
+  > {
+    let sessionFingerprint: string | null = null;
+    try {
+      const optimized = await optimizeCardImageForUpload(params.file, {
+        maxDimension: 1024,
+        quality: 0.84,
+      });
+      sessionFingerprint = `${params.sessionId}:${optimized.fingerprint}`;
+
+      // Instant client-side duplicate detection (zero network or AI call).
+      if (seenFingerprintsRef.current.has(sessionFingerprint)) {
+        return { ok: true, scanItemId: "", duplicate: true, savedBytes: 0 };
+      }
+      seenFingerprintsRef.current.add(sessionFingerprint);
+      const savedBytes = Math.max(
+        0,
+        optimized.originalBytes - optimized.optimizedBytes
+      );
+
+      const fd = new FormData();
+      fd.append("front", optimized.file);
+      fd.append("sourceType", "desktop_upload");
+      fd.append("batchIndex", String(params.batchIndex));
+      if (params.gameHintValue !== "auto") {
+        fd.append("gameHint", params.gameHintValue);
+      }
+
+      const res = await fetchWithRetry(
+        `/api/scanning/sessions/${params.sessionId}/upload?async=true`,
+        { method: "POST", body: fd }
+      );
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        seenFingerprintsRef.current.delete(sessionFingerprint);
+        const reason =
+          typeof json.error === "string" && json.error.trim()
+            ? json.error.trim().slice(0, 180)
+            : `Upload failed (HTTP ${res.status})`;
+        return { ok: false, reason };
+      }
+      return {
+        ok: true,
+        scanItemId:
+          typeof json.scanItemId === "string" ? json.scanItemId : "",
+        duplicate: Boolean(json.duplicate),
+        savedBytes,
+      };
+    } catch (err) {
+      if (sessionFingerprint) {
+        seenFingerprintsRef.current.delete(sessionFingerprint);
+      }
+      if (err instanceof UploadTimeoutError) {
+        return { ok: false, reason: err.message };
+      }
+      const rawReason =
+        err instanceof Error && err.message
+          ? err.message
+          : "Network error during upload";
+      return { ok: false, reason: rawReason.slice(0, 180) };
+    }
+  }
+
   async function uploadFiles(fileList: FileList | File[]) {
     if (!activeSessionId) {
       setBannerError("Create or select a scanning session first.");
       return;
     }
+    const sessionId = activeSessionId;
     const imageFiles = Array.from(fileList).filter((f) =>
       f.type.startsWith("image/")
     );
@@ -464,33 +607,63 @@ export function ScanningWorkspace({
     // Keep lightweight previews so users can see which cards are queued or failed.
     for (const url of previewUrlsRef.current) URL.revokeObjectURL(url);
     previewUrlsRef.current = [];
-    const previewEntries = imageFiles.map((file, index) => {
+
+    const batchTimestamp = Date.now();
+    const batchStartIndex = batchIndexRef.current;
+    const entries = imageFiles.map((file, index) => {
+      const batchIndex = batchStartIndex + index;
       const url = URL.createObjectURL(file);
       previewUrlsRef.current.push(url);
+      const previewId = `${batchTimestamp}-${index}-${file.name}`;
+      const placeholderId = `pending-${sessionId}-${batchTimestamp}-${index}`;
       return {
-        id: `${Date.now()}-${index}-${file.name}`,
+        previewId,
+        placeholderId,
         file,
         name: file.name || `Card ${index + 1}`,
         url,
-        status: "queued" as const,
+        batchIndex,
       };
     });
-    const previewByFile = new Map(
-      previewEntries.map((entry) => [entry.file, entry.id])
-    );
+    batchIndexRef.current = batchStartIndex + entries.length;
+
     setUploadPreviews(
-      previewEntries.map(({ id, name, url }) => ({ id, name, url, status: "queued" }))
+      entries.map((entry) => ({
+        id: entry.previewId,
+        name: entry.name,
+        url: entry.url,
+        status: "queued",
+      }))
     );
-    function markPreview(file: File, status: "uploading" | "done" | "failed") {
-      const id = previewByFile.get(file);
-      if (!id) return;
+
+    // Render placeholder rows immediately, in exact upload order.
+    const placeholderItems = entries.map((entry) =>
+      makePlaceholderScanItem({
+        id: entry.placeholderId,
+        sessionId,
+        batchIndex: entry.batchIndex,
+        previewUrl: entry.url,
+        createdAt: new Date(batchTimestamp + entry.batchIndex).toISOString(),
+      })
+    );
+    setItems((prev) =>
+      sortScanItemsByBatchOrder([...prev, ...placeholderItems])
+    );
+
+    function markPreview(
+      previewId: string,
+      status: "uploading" | "done" | "failed"
+    ) {
       setUploadPreviews((prev) =>
-        prev.map((item) => (item.id === id ? { ...item, status } : item))
+        prev.map((item) =>
+          item.id === previewId ? { ...item, status } : item
+        )
       );
     }
 
-    // Safe concurrency limit (4 parallel workers) + client compression + instant dedup
-    const queue = [...imageFiles];
+    // Controlled queue: max 4 simultaneous uploads, 20s per-card timeout,
+    // exponential backoff retries for 429/5xx.
+    const queue = [...entries];
     const CONCURRENCY = Math.min(4, queue.length);
     let completed = 0;
     let duplicates = 0;
@@ -499,67 +672,232 @@ export function ScanningWorkspace({
 
     async function worker() {
       while (queue.length > 0) {
-        const rawFile = queue.shift();
-        if (!rawFile) break;
-        markPreview(rawFile, "uploading");
-        try {
-          const optimized = await optimizeCardImageForUpload(rawFile);
-          const sessionFingerprint = `${activeSessionId}:${optimized.fingerprint}`;
+        const entry = queue.shift();
+        if (!entry) break;
+        markPreview(entry.previewId, "uploading");
 
-          // Instant client-side duplicate detection (zero network or AI call!)
-          if (seenFingerprintsRef.current.has(sessionFingerprint)) {
+        const result = await sendCardUpload({
+          sessionId,
+          file: entry.file,
+          batchIndex: entry.batchIndex,
+          gameHintValue: gameHint,
+        });
+
+        if (result.ok) {
+          savedBytes += result.savedBytes;
+          if (result.duplicate) {
             duplicates += 1;
-            markPreview(rawFile, "done");
-            continue;
-          }
-          seenFingerprintsRef.current.add(sessionFingerprint);
-          savedBytes += Math.max(
-            0,
-            optimized.originalBytes - optimized.optimizedBytes
-          );
-
-          const fd = new FormData();
-          fd.append("front", optimized.file);
-          fd.append("sourceType", "desktop_upload");
-          if (gameHint !== "auto") fd.append("gameHint", gameHint);
-
-          const res = await fetch(
-            `/api/scanning/sessions/${activeSessionId}/upload?async=true`,
-            { method: "POST", body: fd }
-          );
-          const json = await res.json();
-          if (!res.ok) {
-            failed += 1;
-            seenFingerprintsRef.current.delete(sessionFingerprint);
-            markPreview(rawFile, "failed");
-            setBannerError(json.error || `Failed to process ${rawFile.name}`);
-          } else if (json.duplicate) {
-            duplicates += 1;
-            markPreview(rawFile, "done");
+            markPreview(entry.previewId, "done");
+            setItems((prev) =>
+              prev.filter((item) => item.id !== entry.placeholderId)
+            );
+          } else if (result.scanItemId) {
+            markPreview(entry.previewId, "done");
+            const realId = result.scanItemId;
+            setItems((prev) =>
+              sortScanItemsByBatchOrder(
+                prev.map((item) =>
+                  item.id === entry.placeholderId
+                    ? {
+                        ...item,
+                        id: realId,
+                        status: "queued" as const,
+                        batch_index: entry.batchIndex,
+                      }
+                    : item
+                )
+              )
+            );
           } else {
-            markPreview(rawFile, "done");
+            failed += 1;
+            markPreview(entry.previewId, "failed");
+            const reason = "Upload succeeded without a scan item id";
+            localUploadFilesRef.current.set(entry.placeholderId, {
+              file: entry.file,
+              batchIndex: entry.batchIndex,
+            });
+            setItems((prev) =>
+              prev.map((item) =>
+                item.id === entry.placeholderId
+                  ? {
+                      ...item,
+                      status: "failed" as const,
+                      error_message: reason,
+                      review_reason: reason,
+                    }
+                  : item
+              )
+            );
+            setBannerError(`Failed to process ${entry.name}: ${reason}`);
           }
-        } catch {
+        } else {
           failed += 1;
-          markPreview(rawFile, "failed");
-        } finally {
-          completed += 1;
-          setUploadProgress({
-            total: imageFiles.length,
-            completed,
-            duplicates,
-            failed,
+          markPreview(entry.previewId, "failed");
+          localUploadFilesRef.current.set(entry.placeholderId, {
+            file: entry.file,
+            batchIndex: entry.batchIndex,
           });
+          // Keep the row in the table with a short error and Retry action.
+          setItems((prev) =>
+            prev.map((item) =>
+              item.id === entry.placeholderId
+                ? {
+                    ...item,
+                    status: "failed" as const,
+                    error_message: result.reason,
+                    review_reason: result.reason,
+                  }
+                : item
+            )
+          );
+          setBannerError(`Failed to process ${entry.name}: ${result.reason}`);
         }
+
+        completed += 1;
+        setUploadProgress({
+          total: imageFiles.length,
+          completed,
+          duplicates,
+          failed,
+        });
       }
     }
 
     await Promise.all(Array.from({ length: CONCURRENCY }, () => worker()));
-    await loadSessionDetail(activeSessionId);
+    await loadSessionDetail(sessionId);
     const savedMb = (savedBytes / (1024 * 1024)).toFixed(1);
     setBannerInfo(
       `Processed ${completed} file(s)${savedBytes > 50_000 ? ` (${savedMb} MB compressed)` : ""}${duplicates ? ` (${duplicates} duplicate skipped)` : ""}${failed ? ` (${failed} failed)` : ""}.`
     );
+  }
+
+  async function retryLocalUpload(item: ScanItemRecord) {
+    const pending = localUploadFilesRef.current.get(item.id);
+    if (!pending) return;
+    setItems((prev) =>
+      sortScanItemsByBatchOrder(
+        prev.map((entry) =>
+          entry.id === item.id
+            ? {
+                ...entry,
+                status: "processing" as const,
+                error_message: null,
+                review_reason: null,
+              }
+            : entry
+        )
+      )
+    );
+    const result = await sendCardUpload({
+      sessionId: item.session_id,
+      file: pending.file,
+      batchIndex: pending.batchIndex,
+      gameHintValue: gameHint,
+    });
+    if (result.ok) {
+      localUploadFilesRef.current.delete(item.id);
+      if (result.duplicate) {
+        setItems((prev) => prev.filter((entry) => entry.id !== item.id));
+      } else if (result.scanItemId) {
+        const realId = result.scanItemId;
+        setItems((prev) =>
+          sortScanItemsByBatchOrder(
+            prev.map((entry) =>
+              entry.id === item.id
+                ? {
+                    ...entry,
+                    id: realId,
+                    status: "queued" as const,
+                    error_message: null,
+                    review_reason: null,
+                  }
+                : entry
+            )
+          )
+        );
+      }
+      await loadSessionDetail(item.session_id);
+    } else {
+      setItems((prev) =>
+        prev.map((entry) =>
+          entry.id === item.id
+            ? {
+                ...entry,
+                status: "failed" as const,
+                error_message: result.reason,
+                review_reason: result.reason,
+              }
+            : entry
+        )
+      );
+      setBannerError(`Retry failed: ${result.reason}`);
+    }
+  }
+
+  async function handleRetryItem(item: ScanItemRecord) {
+    if (item.id.startsWith("local-") || item.id.startsWith("pending-")) {
+      await retryLocalUpload(item);
+      return;
+    }
+    setItems((prev) =>
+      prev.map((entry) =>
+        entry.id === item.id
+          ? {
+              ...entry,
+              status: "processing" as const,
+              error_message: null,
+              review_reason: null,
+            }
+          : entry
+      )
+    );
+    try {
+      const res = await fetch(`/api/scanning/items/${item.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "retry" }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const reason =
+          typeof json.error === "string" && json.error.trim()
+            ? json.error.trim().slice(0, 180)
+            : `Retry failed (HTTP ${res.status})`;
+        setItems((prev) =>
+          prev.map((entry) =>
+            entry.id === item.id
+              ? {
+                  ...entry,
+                  status: "failed" as const,
+                  error_message: reason,
+                  review_reason: reason,
+                }
+              : entry
+          )
+        );
+        setBannerError(`Retry failed: ${reason}`);
+        return;
+      }
+      if (activeSessionId) await loadSessionDetail(activeSessionId);
+    } catch (err) {
+      const reason =
+        err instanceof Error && err.message
+          ? err.message.slice(0, 180)
+          : "Network error while retrying scan";
+      setItems((prev) =>
+        prev.map((entry) =>
+          entry.id === item.id
+            ? {
+                ...entry,
+                status: "failed" as const,
+                error_message: reason,
+                review_reason: reason,
+              }
+            : entry
+        )
+      );
+      setBannerError(`Retry failed: ${reason}`);
+    }
   }
 
   async function startFreshSessionForMode(mode: "upload" | "qr") {
@@ -669,6 +1007,11 @@ export function ScanningWorkspace({
   }
 
   async function handleDeleteItem(itemId: string) {
+    if (itemId.startsWith("local-") || itemId.startsWith("pending-")) {
+      localUploadFilesRef.current.delete(itemId);
+      setItems((prev) => prev.filter((item) => item.id !== itemId));
+      return;
+    }
     const res = await fetch(`/api/scanning/items/${itemId}`, {
       method: "DELETE",
     });
@@ -1618,6 +1961,7 @@ export function ScanningWorkspace({
           }}
           onReviewItem={(item) => setReviewItem(item)}
           onDeleteItem={handleDeleteItem}
+          onRetryItem={handleRetryItem}
         />
       )}
 

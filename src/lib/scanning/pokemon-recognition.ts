@@ -18,6 +18,10 @@ import {
   resolveSetFromSymbols,
 } from "@/lib/scanning/symbol-catalog";
 import {
+  coercePokemonRarity,
+  type PokemonRarity,
+} from "@/lib/scanning/pokemon-rarity";
+import {
   findPokemonSetByCode,
   findPokemonSetByName,
   findPokemonSetsByPrintedTotal,
@@ -41,8 +45,8 @@ export const POKEMON_RARITY_DISPLAY = {
   hyper_rare: "Hyper Rare",
   black_white_rare: "Black White Rare",
   mega_hyper_rare: "Mega Hyper Rare",
-  secret_rare: "Secret Rare",
-  promo: "Black Star Promo",
+  secret_rare: "Hyper Rare",
+  promo: "Promo",
 } as const;
 
 const KNOWN_RARITY_BUCKETS = new Set(Object.keys(POKEMON_RARITY_DISPLAY));
@@ -74,9 +78,13 @@ function parseCount(value: number | string | null | undefined): number | null {
   return null;
 }
 
-export function mapRarityBucketToDisplay(bucket: string | null | undefined): string | null {
+export function mapRarityBucketToDisplay(
+  bucket: string | null | undefined
+): PokemonRarity | null {
   if (!bucket) return null;
-  return POKEMON_RARITY_DISPLAY[bucket as keyof typeof POKEMON_RARITY_DISPLAY] ?? null;
+  return coercePokemonRarity(
+    POKEMON_RARITY_DISPLAY[bucket as keyof typeof POKEMON_RARITY_DISPLAY] ?? bucket
+  );
 }
 
 /**
@@ -85,7 +93,7 @@ export function mapRarityBucketToDisplay(bucket: string | null | undefined): str
  */
 export function classifyPokemonRarityFromObservation(
   obs: PokemonRarityObservation | null | undefined
-): string | null {
+): PokemonRarity | null {
   if (!obs) return null;
 
   const shapeRaw = normalizeText(obs.shape);
@@ -206,18 +214,16 @@ export function classifyPokemonRarityFromObservation(
 
 export function mapRarityNameToDisplay(
   value: string | null | undefined
-): string | null {
+): PokemonRarity | null {
   const raw = (value ?? "").trim();
   if (!raw) return null;
+  const exact = coercePokemonRarity(raw);
+  if (exact) return exact;
   const bucket = normalizeRaritySymbol(raw);
-  if (!bucket) return null;
-  if (KNOWN_RARITY_BUCKETS.has(bucket)) {
-    return POKEMON_RARITY_DISPLAY[bucket as keyof typeof POKEMON_RARITY_DISPLAY];
-  }
-  // Unknown bucket: preserve recognized display text when it already matches a tier.
-  const target = normalizeText(raw);
-  for (const def of Object.values(POKEMON_RARITY_DISPLAY)) {
-    if (normalizeText(def) === target) return def;
+  if (bucket && KNOWN_RARITY_BUCKETS.has(bucket)) {
+    return coercePokemonRarity(
+      POKEMON_RARITY_DISPLAY[bucket as keyof typeof POKEMON_RARITY_DISPLAY]
+    );
   }
   return null;
 }
@@ -629,7 +635,9 @@ export function buildPokemonIdentification(
   const extractionRarity = mapRarityNameToDisplay(extraction.raritySymbol);
   const catalogRarity = mapRarityNameToDisplay(card?.rarity);
 
-  const rarity = observedRarity ?? mappedObservedRarity ?? extractionRarity ?? catalogRarity;
+  const rarity: PokemonRarity | null = coercePokemonRarity(
+    observedRarity ?? mappedObservedRarity ?? extractionRarity ?? catalogRarity
+  );
 
   const rarityObservationComplete = Boolean(
     rarityObs &&

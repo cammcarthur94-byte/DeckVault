@@ -89,6 +89,18 @@ export async function POST(
   const gameHintRaw = formData.get("gameHint")
     ? String(formData.get("gameHint")).trim().toLowerCase()
     : null;
+  const batchIndexRaw = formData.get("batchIndex");
+  const parsedBatchIndex =
+    batchIndexRaw === null || String(batchIndexRaw).trim() === ""
+      ? null
+      : Number(batchIndexRaw);
+  const batchIndex =
+    parsedBatchIndex !== null &&
+    Number.isInteger(parsedBatchIndex) &&
+    parsedBatchIndex >= 0 &&
+    parsedBatchIndex <= 1_000_000
+      ? parsedBatchIndex
+      : null;
 
   if (!(frontFile instanceof File)) {
     return NextResponse.json(
@@ -130,7 +142,7 @@ export async function POST(
   // failed or stale-processing images (same behavior as mobile uploads).
   const { data: existing } = await supabase
     .from("scan_items")
-    .select("id, status, created_at, updated_at, back_image_path")
+    .select("id, status, created_at, updated_at, back_image_path, batch_index")
     .eq("business_id", tenant.activeBusiness.id)
     .eq("idempotency_key", contentHash)
     .maybeSingle();
@@ -244,32 +256,47 @@ export async function POST(
   }
 
   if (existing) {
-    const { error: updateErr } = await supabase
+    const baseUpdate = {
+      source_type: sourceType,
+      front_image_path: frontPath,
+      back_image_path: backPath,
+      status: asyncMode ? "queued" : "processing",
+      game_hint: gameHint,
+      error_message: null,
+      review_reason: null,
+      confidence_score: null,
+      matched_catalog_id: null,
+      condition_estimate: null,
+      market_price_snapshot: null,
+      currency: null,
+      price_source: null,
+      price_retrieved_at: null,
+    };
+    const effectiveBatchIndex =
+      batchIndex ??
+      (typeof existing.batch_index === "number" ? existing.batch_index : null);
+    let updateResult = await supabase
       .from("scan_items")
-      .update({
-        source_type: sourceType,
-        front_image_path: frontPath,
-        back_image_path: backPath,
-        status: asyncMode ? "queued" : "processing",
-        game_hint: gameHint,
-        error_message: null,
-        review_reason: null,
-        confidence_score: null,
-        matched_catalog_id: null,
-        condition_estimate: null,
-        market_price_snapshot: null,
-        currency: null,
-        price_source: null,
-        price_retrieved_at: null,
-      })
+      .update({ ...baseUpdate, batch_index: effectiveBatchIndex })
       .eq("id", itemId)
       .eq("business_id", tenant.activeBusiness.id);
+    // Tolerate a database where migration 0031 has not been applied yet.
+    if (updateResult.error && /batch_index/i.test(updateResult.error.message)) {
+      updateResult = await supabase
+        .from("scan_items")
+        .update(baseUpdate)
+        .eq("id", itemId)
+        .eq("business_id", tenant.activeBusiness.id);
+    }
 
-    if (updateErr) {
-      return NextResponse.json({ error: updateErr.message }, { status: 500 });
+    if (updateResult.error) {
+      return NextResponse.json(
+        { error: updateResult.error.message },
+        { status: 500 }
+      );
     }
   } else {
-    const { error: insertErr } = await supabase.from("scan_items").insert({
+    const baseInsert = {
       id: itemId,
       business_id: tenant.activeBusiness.id,
       session_id: sessionId,
@@ -279,10 +306,23 @@ export async function POST(
       status: asyncMode ? "queued" : "processing",
       game_hint: gameHint,
       idempotency_key: contentHash,
-    });
+    };
+    const insertPayload = (
+      batchIndex !== null
+        ? { ...baseInsert, batch_index: batchIndex }
+        : baseInsert
+    ) as unknown as typeof baseInsert;
+    let insertResult = await supabase.from("scan_items").insert(insertPayload);
+    // Tolerate a database where migration 0031 has not been applied yet.
+    if (insertResult.error && /batch_index/i.test(insertResult.error.message)) {
+      insertResult = await supabase.from("scan_items").insert(baseInsert);
+    }
 
-    if (insertErr) {
-      return NextResponse.json({ error: insertErr.message }, { status: 500 });
+    if (insertResult.error) {
+      return NextResponse.json(
+        { error: insertResult.error.message },
+        { status: 500 }
+      );
     }
   }
 
@@ -356,6 +396,7 @@ export async function POST(
         scanItemId: itemId,
         status: "queued",
         queued: true,
+        batchIndex,
         requestId,
       },
       { status: 202, headers: rate.headers }

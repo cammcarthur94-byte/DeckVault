@@ -51,10 +51,7 @@ export async function GET(
     defaultPageSize: 200,
     maxPageSize: 500,
   });
-  const { data: items, error: itemsErr, count: itemTotal } = await supabase
-    .from("scan_items")
-    .select(
-      `
+  const itemSelect = `
       *,
       matched_card:card_catalog(*),
       candidates:scan_candidates(
@@ -64,14 +61,28 @@ export async function GET(
         distinguishing_notes,
         card:card_catalog(*)
       )
-    `,
-      { count: "exact" }
-    )
+    `;
+  let itemsResult = await supabase
+    .from("scan_items")
+    .select(itemSelect, { count: "exact" })
     .eq("session_id", sessionId)
     .eq("business_id", tenant.activeBusiness.id)
-    .order("created_at", { ascending: false })
+    .order("batch_index", { ascending: true, nullsFirst: false })
+    .order("created_at", { ascending: true })
     .range(pagination.from, pagination.to);
 
+  // Tolerate a database where migration 0031 has not been applied yet.
+  if (itemsResult.error && /batch_index/i.test(itemsResult.error.message)) {
+    itemsResult = await supabase
+      .from("scan_items")
+      .select(itemSelect, { count: "exact" })
+      .eq("session_id", sessionId)
+      .eq("business_id", tenant.activeBusiness.id)
+      .order("created_at", { ascending: true })
+      .range(pagination.from, pagination.to);
+  }
+
+  const { data: items, error: itemsErr, count: itemTotal } = itemsResult;
   if (itemsErr) {
     return NextResponse.json({ error: itemsErr.message }, { status: 500 });
   }
