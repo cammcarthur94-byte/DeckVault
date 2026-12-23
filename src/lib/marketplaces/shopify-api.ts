@@ -115,7 +115,7 @@ export interface ShopifyOrderNode {
         restockType?: string | null;
         lineItem?: { id?: string; sku?: string | null } | null;
       }>;
-    };
+    } | null;
   }> | null;
 }
 
