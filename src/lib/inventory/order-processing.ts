@@ -368,7 +368,6 @@ export async function processMarketplaceOrder(
       card_name: line.title,
       quantity: line.quantity,
       unit_price: Number(line.unitPrice.toFixed(2)),
-      currency: order.currency,
     };
     let { error: itemInsertErr } = await supabase
       .from("order_items")

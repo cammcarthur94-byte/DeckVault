@@ -635,6 +635,8 @@ describe("Wix order sync through shared processing engine", () => {
     expect(fake.tables.order_items).toHaveLength(3);
     expect(fake.tables.order_items[0].inventory_item_id).toBe("inv-1");
     expect(fake.tables.order_items[0].quantity).toBe(2);
+    // order_items has no currency column; currency lives on the parent order.
+    expect(fake.tables.order_items[0]).not.toHaveProperty("currency");
     // o1 sells 2 + 1, o2 sells 1 more from inv-1.
     expect(fake.tables.inventory_items[0].quantity).toBe(2);
     expect(fake.tables.inventory_items[1].quantity).toBe(3);
