@@ -172,6 +172,7 @@ export async function persistRecognitionResult(
                 : "unidentified"),
           uncertainFields: decision.uncertainFields ?? [],
           evidence: decision.extraction.evidence ?? null,
+          pokemonIdentification: decision.pokemonIdentification ?? null,
           foilDetection: decision.foilDetection
             ? {
                 finish_type: decision.foilDetection.finish_type,

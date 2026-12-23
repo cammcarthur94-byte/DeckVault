@@ -25,6 +25,8 @@ import type {
   RecognitionDecision,
   VisionExtractionResult,
 } from "@/lib/scanning/types";
+import { attachPokemonIdentification } from "@/lib/scanning/pokemon-recognition";
+import { pickPokemonRoiImages } from "@/lib/scanning/pokemon-roi";
 
 async function searchCatalogInPriorityOrder(
   gameSlug: string,
@@ -192,6 +194,7 @@ export async function runHybridRecognitionPipeline(input: {
     headerCropBase64: preprocessed?.headerCropBase64 ?? null,
     footerCropBase64: preprocessed?.footerCropBase64 ?? null,
     midRightSymbolCropBase64: preprocessed?.midRightSymbolCropBase64 ?? null,
+    pokemonCrops: pickPokemonRoiImages(preprocessed?.pokemonCrops),
     preprocessQuality: preprocessed?.quality ?? null,
     gameHint: input.gameHint,
     languageHint: input.languageHint,
@@ -201,7 +204,7 @@ export async function runHybridRecognitionPipeline(input: {
   if (extraction.provider === "none" || (!extraction.cardName && !extraction.cardNumber)) {
     const decision = evaluateRecognitionDecision(extraction, [], "none");
     decision.processingTimeMs = Date.now() - startMs;
-    return decision;
+    return attachPokemonIdentification(decision);
   }
 
   // 3: Game-aware detection. Never default unknown cards to Pokémon.
@@ -231,7 +234,7 @@ export async function runHybridRecognitionPipeline(input: {
     decision.reviewReason =
       "Game could not be determined confidently from the card layout, text, collector number, or a game hint. Please select the game or search the catalog manually.";
     decision.processingTimeMs = Date.now() - startMs;
-    return decision;
+    return attachPokemonIdentification(decision);
   }
   extraction.gameSlug = gameSlug;
 
@@ -262,11 +265,9 @@ export async function runHybridRecognitionPipeline(input: {
         cachedCards,
         `supabase_cache:${cachedCards[0].externalProvider}`
       );
-      if (
-        cachedDecision.status === "matched" &&
-        cachedDecision.bestMatch?.marketValue !== null
-      ) {
+      if (cachedDecision.status === "matched" && cachedDecision.bestMatch?.marketValue !== null) {
         cachedDecision.processingTimeMs = Date.now() - startMs;
+        attachPokemonIdentification(cachedDecision);
         return cachedDecision;
       }
     }
@@ -429,6 +430,7 @@ export async function runHybridRecognitionPipeline(input: {
     }
   }
 
+  attachPokemonIdentification(decision);
   decision.processingTimeMs = Date.now() - startMs;
   console.info(
     JSON.stringify({

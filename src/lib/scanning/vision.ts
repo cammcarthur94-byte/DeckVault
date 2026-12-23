@@ -1,7 +1,9 @@
 import type {
   ConditionEstimate,
+  PokemonObservations,
   VisionExtractionResult,
 } from "@/lib/scanning/types";
+import type { PokemonRoiCropImages } from "@/lib/scanning/pokemon-roi";
 import type { ImageQualityMetrics } from "@/lib/scanning/image-preprocess";
 import { runLocalOcr, type LocalOcrResult } from "@/lib/scanning/local-ocr";
 import {
@@ -73,11 +75,56 @@ Universal Evidence Rules:
 - NEVER invent a market price. Leave unknown fields as null.
 - Set isAdequateForCondition=false and conditionEstimate="review_required" if blurry, glared, or cropped.`;
 
+const POKEMON_IDENTIFICATION_MODULE_PROMPT = `POKÉMON TCG ENGLISH IDENTIFICATION MODULE (apply ONLY when gameSlug="pokemon"; otherwise return the pokemon* fields as null):
+You receive the full card plus these Pokémon ROI crops when present:
+- header_crop: top 15% of the card (card name, HP, stage).
+- bottom_left_crop: bottom-left 25% width x 15% height (2023-2026 set code box, card number, rarity symbol).
+- bottom_right_crop: bottom-right 25% width x 15% height (1999-2016 legacy set symbol, card number, rarity symbol).
+- footer_crop: bottom-center copyright strip (e.g. ©2025 Pokémon).
+
+SET CODE BOX DETECTION:
+- Set pokemonSetCodeBoxDetected=true ONLY if a printed 3-character set code box (e.g. SVI, PAL, OBF, MEW, PAR, PAF, TEF, TWM, SFA, SCR, SSP, PRE, JTG, DRI, BLK, WHT, MEG, PFL, ASC, POR, CRI, PBL, 30C, DLR) is visibly readable in bottom_left_crop. Put the exact code in setCode.
+- Legacy cards (1999-2023) have no 3-letter box; set pokemonSetCodeBoxDetected=false and describe the visual set symbol in setSymbolDescription.
+
+RARITY SYMBOL CHECK (inspect bottom_left_crop for modern cards, bottom_right_crop for legacy cards). FIRST record the symbol visually in pokemonRarityObservation: crop, shape, count, fill (solid/hollow/mixed), color, outline, THEN map it with this strict rubric:
+- Common: 1 solid black circle
+- Uncommon: 1 solid black diamond
+- Rare: 1 solid black star
+- Double Rare: 2 hollow black stars (white outline)
+- ACE SPEC Rare: 1 solid magenta/pink star (white outline)
+- Shiny Rare: 1 hollow gold star
+- Shiny Ultra Rare: 2 hollow gold stars
+- Ultra Rare: 2 solid silver/grey stars (white outline)
+- Mega Attack Rare: 2 stars (1 magenta/purple, 1 green)
+- Illustration Rare: 1 solid gold star (white outline)
+- Special Illustration Rare: 2 solid gold stars (white outline)
+- Hyper Rare: 3 solid gold stars in a triangle (white outline)
+- Black White Rare: 2 stars (1 black with white outline, 1 solid white)
+- Mega Hyper Rare: 1 four-pointed yellow/gold diamond star with black outlines
+Put the exact mapped rarity name in pokemonRarityObservation.mappedRarity and also keep raritySymbol consistent.
+
+FINISH OBSERVATION (pokemonFinishObservation): inspect the artwork box, card borders, and text box.
+- artworkSheen: holo sheen/pattern inside the illustration box.
+- textBoxSheen / borderSheen: foil across the text box or borders (suggesting Reverse Holo when artwork is not foil).
+- reverseHoloPattern: visible reverse-holo pattern across the text box/body.
+- texturedLines: etched/embossed/textured surface lines.
+- fullArt: full-art/borderless artwork layout.
+- specialPattern: name any visible pattern (e.g. "Poké Ball", "Master Ball", "Cosmos", "Etched"), else null.
+Do NOT treat flat white lamp glare as foil.
+
+CONDITION OBSERVATION (pokemonConditionObservation): inspect all 4 corners and edges for whitening, creases, scratches, and heavy wear. Rate cornerWhitening and edgeWhitening as "none" | "minor" | "moderate" | "heavy"; set creases, scratches, heavyWear booleans.
+
+Return these extra keys in the same JSON object (null when gameSlug is not pokemon):
+"pokemonSetCodeBoxDetected": boolean | null,
+"pokemonRarityObservation": { "crop": string | null, "shape": string | null, "count": number | null, "fill": string | null, "color": string | null, "outline": string | null, "mappedRarity": string | null } | null,
+"pokemonFinishObservation": { "artworkSheen": boolean | null, "textBoxSheen": boolean | null, "borderSheen": boolean | null, "reverseHoloPattern": boolean | null, "texturedLines": boolean | null, "fullArt": boolean | null, "specialPattern": string | null } | null,
+"pokemonConditionObservation": { "cornerWhitening": string | null, "edgeWhitening": string | null, "creases": boolean | null, "scratches": boolean | null, "heavyWear": boolean | null } | null.`;
+
 export function buildVisionExtractionPrompt(
   gameHint?: string | null,
   languageHint?: string | null
 ): string {
-  const parts = [BASE_EXTRACTION_PROMPT];
+  const parts = [BASE_EXTRACTION_PROMPT, POKEMON_IDENTIFICATION_MODULE_PROMPT];
   const normalizedHint = normalizeGameSlug(gameHint);
   const profile = getGameRecognitionProfile(normalizedHint);
 
@@ -126,6 +173,103 @@ interface RawVisionJson {
   isAdequateForCondition?: boolean;
   conditionEstimate?: ConditionEstimate;
   qualityNotes?: string[];
+  pokemonSetCodeBoxDetected?: boolean | null;
+  pokemonRarityObservation?: {
+    crop?: string | null;
+    shape?: string | null;
+    count?: number | string | null;
+    fill?: string | null;
+    color?: string | null;
+    outline?: string | null;
+    mappedRarity?: string | null;
+  } | null;
+  pokemonFinishObservation?: {
+    artworkSheen?: boolean | null;
+    textBoxSheen?: boolean | null;
+    borderSheen?: boolean | null;
+    reverseHoloPattern?: boolean | null;
+    texturedLines?: boolean | null;
+    fullArt?: boolean | null;
+    specialPattern?: string | null;
+  } | null;
+  pokemonConditionObservation?: {
+    cornerWhitening?: string | null;
+    edgeWhitening?: string | null;
+    creases?: boolean | null;
+    scratches?: boolean | null;
+    heavyWear?: boolean | null;
+  } | null;
+}
+
+function parseNullableBool(value: unknown): boolean | null {
+  return typeof value === "boolean" ? value : null;
+}
+
+function parseNullableString(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function parseSymbolCount(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string") {
+    const digits = value.match(/\d+/);
+    if (digits) {
+      const n = Number.parseInt(digits[0], 10);
+      if (Number.isInteger(n)) return n;
+    }
+    if (/\b(one|single)\b/i.test(value)) return 1;
+    if (/\b(two|double|pair)\b/i.test(value)) return 2;
+    if (/\b(three|triple)\b/i.test(value)) return 3;
+  }
+  return null;
+}
+
+function parsePokemonObservations(parsed: RawVisionJson): PokemonObservations | null {
+  const hasAny =
+    parsed.pokemonSetCodeBoxDetected !== undefined ||
+    parsed.pokemonRarityObservation !== undefined ||
+    parsed.pokemonFinishObservation !== undefined ||
+    parsed.pokemonConditionObservation !== undefined;
+  if (!hasAny) return null;
+
+  const rarityRaw = parsed.pokemonRarityObservation;
+  const finishRaw = parsed.pokemonFinishObservation;
+  const conditionRaw = parsed.pokemonConditionObservation;
+
+  return {
+    setCodeBoxDetected: parseNullableBool(parsed.pokemonSetCodeBoxDetected),
+    rarity: rarityRaw
+      ? {
+          crop: parseNullableString(rarityRaw.crop),
+          shape: parseNullableString(rarityRaw.shape),
+          count: parseSymbolCount(rarityRaw.count),
+          fill: parseNullableString(rarityRaw.fill),
+          color: parseNullableString(rarityRaw.color),
+          outline: parseNullableString(rarityRaw.outline),
+          mappedRarity: parseNullableString(rarityRaw.mappedRarity),
+        }
+      : null,
+    finish: finishRaw
+      ? {
+          artworkSheen: parseNullableBool(finishRaw.artworkSheen),
+          textBoxSheen: parseNullableBool(finishRaw.textBoxSheen),
+          borderSheen: parseNullableBool(finishRaw.borderSheen),
+          reverseHoloPattern: parseNullableBool(finishRaw.reverseHoloPattern),
+          texturedLines: parseNullableBool(finishRaw.texturedLines),
+          fullArt: parseNullableBool(finishRaw.fullArt),
+          specialPattern: parseNullableString(finishRaw.specialPattern),
+        }
+      : null,
+    condition: conditionRaw
+      ? {
+          cornerWhitening: parseNullableString(conditionRaw.cornerWhitening),
+          edgeWhitening: parseNullableString(conditionRaw.edgeWhitening),
+          creases: parseNullableBool(conditionRaw.creases),
+          scratches: parseNullableBool(conditionRaw.scratches),
+          heavyWear: parseNullableBool(conditionRaw.heavyWear),
+        }
+      : null,
+  };
 }
 
 function parseVisionJson(
@@ -342,6 +486,7 @@ function parseVisionJson(
       modelUsed: modelUsed ?? null,
       usedEnlargedCrops,
     },
+    pokemonObservations: parsePokemonObservations(parsed),
     foilCues: {
       artworkFoil:
         typeof parsed.foilRegions?.artworkFoil === "boolean"
@@ -473,6 +618,73 @@ async function callGeminiOnce(
   };
 }
 
+interface VisionCropInput {
+  headerCropBase64?: string | null;
+  footerCropBase64?: string | null;
+  midRightSymbolCropBase64?: string | null;
+  pokemonCrops?: PokemonRoiCropImages | null;
+}
+
+function buildVisionExtraCrops(
+  input: VisionCropInput
+): Array<{ label: string; base64: string; mimeType: string }> {
+  const crops: Array<{ label: string; base64: string; mimeType: string }> = [];
+  const pokemon = input.pokemonCrops;
+  if (pokemon?.headerCropBase64) {
+    crops.push({
+      label: "header_crop — top 15% of card (card name, HP, stage):",
+      base64: pokemon.headerCropBase64,
+      mimeType: "image/jpeg",
+    });
+  }
+  if (pokemon?.bottomLeftCropBase64) {
+    crops.push({
+      label:
+        "bottom_left_crop — bottom-left 25% width x 15% height (2023-2026 set code box, card number, rarity symbol):",
+      base64: pokemon.bottomLeftCropBase64,
+      mimeType: "image/jpeg",
+    });
+  }
+  if (pokemon?.bottomRightCropBase64) {
+    crops.push({
+      label:
+        "bottom_right_crop — bottom-right 25% width x 15% height (1999-2016 legacy set symbol, card number, rarity symbol):",
+      base64: pokemon.bottomRightCropBase64,
+      mimeType: "image/jpeg",
+    });
+  }
+  if (pokemon?.footerCropBase64) {
+    crops.push({
+      label: "footer_crop — bottom-center copyright strip (copyright year):",
+      base64: pokemon.footerCropBase64,
+      mimeType: "image/jpeg",
+    });
+  }
+  if (input.headerCropBase64) {
+    crops.push({
+      label: "Enlarged top title strip (card name, subtitle/version, DFC icon):",
+      base64: input.headerCropBase64,
+      mimeType: "image/jpeg",
+    });
+  }
+  if (input.footerCropBase64) {
+    crops.push({
+      label:
+        "Enlarged bottom identifier strip (collector number, set code, rarity symbol, copyright):",
+      base64: input.footerCropBase64,
+      mimeType: "image/jpeg",
+    });
+  }
+  if (input.midRightSymbolCropBase64) {
+    crops.push({
+      label: "Enlarged middle-right expansion symbol / set code crop:",
+      base64: input.midRightSymbolCropBase64,
+      mimeType: "image/jpeg",
+    });
+  }
+  return crops;
+}
+
 export async function extractCardWithVision(input: {
   frontImageBase64: string;
   frontMimeType: string;
@@ -481,6 +693,7 @@ export async function extractCardWithVision(input: {
   headerCropBase64?: string | null;
   footerCropBase64?: string | null;
   midRightSymbolCropBase64?: string | null;
+  pokemonCrops?: PokemonRoiCropImages | null;
   preprocessQuality?: ImageQualityMetrics | null;
   gameHint?: string | null;
   languageHint?: string | null;
@@ -541,29 +754,7 @@ export async function extractCardWithVision(input: {
       );
       const fallbackModels = nonCooled.length > 0 ? nonCooled : allModels;
       const prompt = buildVisionExtractionPrompt(input.gameHint, input.languageHint);
-
-      const extraCrops: Array<{ label: string; base64: string; mimeType: string }> = [];
-      if (input.headerCropBase64) {
-        extraCrops.push({
-          label: "Enlarged top title strip (card name, subtitle/version, DFC icon):",
-          base64: input.headerCropBase64,
-          mimeType: "image/jpeg",
-        });
-      }
-      if (input.footerCropBase64) {
-        extraCrops.push({
-          label: "Enlarged bottom identifier strip (collector number, set code, rarity symbol, copyright):",
-          base64: input.footerCropBase64,
-          mimeType: "image/jpeg",
-        });
-      }
-      if (input.midRightSymbolCropBase64) {
-        extraCrops.push({
-          label: "Enlarged middle-right expansion symbol / set code crop:",
-          base64: input.midRightSymbolCropBase64,
-          mimeType: "image/jpeg",
-        });
-      }
+      const extraCrops = buildVisionExtraCrops(input);
 
       const runWithModel = async (model: string): Promise<string> => {
         const first = await callGeminiOnce(
@@ -680,6 +871,16 @@ export async function extractCardWithVision(input: {
         },
       });
     }
+    const openAiExtraCrops = buildVisionExtraCrops(input);
+    for (const crop of openAiExtraCrops) {
+      content.push({ type: "text", text: crop.label });
+      content.push({
+        type: "image_url",
+        image_url: {
+          url: `data:${crop.mimeType};base64,${crop.base64}`,
+        },
+      });
+    }
 
     const text = await withExponentialBackoff(
       async () => {
@@ -717,7 +918,10 @@ export async function extractCardWithVision(input: {
       hasBackImage,
       input.gameHint,
       localOcr,
-      input.languageHint
+      input.languageHint,
+      input.preprocessQuality,
+      null,
+      openAiExtraCrops.length > 0
     );
   } catch (err) {
     return {

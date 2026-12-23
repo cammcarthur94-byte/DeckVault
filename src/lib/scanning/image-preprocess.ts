@@ -1,5 +1,6 @@
 import { createHash } from "crypto";
 import sharp, { type OutputInfo } from "sharp";
+import { cropPokemonRois, type PokemonRoiCrops } from "@/lib/scanning/pokemon-roi";
 
 export interface ImageQualityMetrics {
   width: number;
@@ -36,6 +37,8 @@ export interface PreprocessedCardImage {
   headerCropBase64: string | null;
   /** Enlarged right-mid strip (vintage Pokémon/MTG set symbol & Yu-Gi-Oh set code) */
   midRightSymbolCropBase64: string | null;
+  /** Pokémon-specific ROI crops (header, bottom-left, bottom-right, footer copyright) */
+  pokemonCrops: PokemonRoiCrops | null;
   /** Diagnostic dimensions, hashes, and byte metrics (PII-free) */
   diagnostics: {
     originalWidth: number;
@@ -361,6 +364,9 @@ export async function preprocessCardImageForRecognition(
       ),
     ]);
 
+  // 6. Pokémon-specific ROI crops from the same dewarped, upright card frame.
+  const pokemonCrops = await cropPokemonRois(recognition.data);
+
   return {
     normalizedBuffer: analysisBuffer,
     normalizedBase64: analysisBuffer.toString("base64"),
@@ -371,6 +377,7 @@ export async function preprocessCardImageForRecognition(
     footerCropBase64,
     headerCropBase64,
     midRightSymbolCropBase64,
+    pokemonCrops,
     diagnostics: {
       originalWidth,
       originalHeight,

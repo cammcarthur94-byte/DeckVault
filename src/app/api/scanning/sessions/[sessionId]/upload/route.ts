@@ -18,6 +18,7 @@ import {
 } from "@/lib/scanning/session-policy";
 import { SUPPORTED_GAME_SLUGS } from "@/lib/config/games";
 import type { RecognitionDecision } from "@/lib/scanning/types";
+import { attachPokemonIdentification } from "@/lib/scanning/pokemon-recognition";
 import { enforceRateLimit } from "@/lib/api/rate-limit-guard";
 import {
   consumeScanUsage,
@@ -398,7 +399,10 @@ export async function POST(
 
   if (tenant.user?.preferences.conditionMode === "manual_confirmation") {
     decision.conditionEstimate = "review_required";
+    attachPokemonIdentification(decision);
   }
+
+  const pokemon = decision.pokemonIdentification ?? null;
 
   await persistRecognitionResult(supabase, {
     businessId,
@@ -416,6 +420,23 @@ export async function POST(
       candidateCount: decision.candidates.length,
       processingTimeMs: decision.processingTimeMs ?? null,
       requestId,
+      pokemonIdentification: pokemon,
+      ...(pokemon
+        ? {
+            game: pokemon.game,
+            name: pokemon.name,
+            card_number: pokemon.card_number,
+            set: pokemon.set,
+            set_code: pokemon.set_code,
+            rarity: pokemon.rarity,
+            year: pokemon.year,
+            finish: pokemon.finish,
+            condition: pokemon.condition,
+            confidence_score: pokemon.confidence_score,
+            needs_manual_review: pokemon.needs_manual_review,
+            review_reason: pokemon.review_reason,
+          }
+        : {}),
     },
     { status: 201, headers: rate.headers }
   );

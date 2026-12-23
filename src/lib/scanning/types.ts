@@ -12,6 +12,70 @@ export type CardCondition =
 
 export type ConditionEstimate = CardCondition | "review_required";
 
+export type PokemonFinish =
+  | "Non-Holo"
+  | "Reverse Holo"
+  | "Holo"
+  | "Full Art / Textured"
+  | "Poké Ball / Master Ball Foil";
+
+export type PokemonCondition = "NM" | "LP" | "MP" | "HP" | "DMG";
+
+export interface PokemonRarityObservation {
+  /** Which ROI was inspected: "bottom_left" | "bottom_right" | "other". */
+  crop: string | null;
+  /** Symbol shape: circle | diamond | star | four-pointed star. */
+  shape: string | null;
+  count: number | null;
+  /** solid | hollow | mixed */
+  fill: string | null;
+  /** black | gold | silver | magenta | green | white | mixed */
+  color: string | null;
+  outline: string | null;
+  mappedRarity: string | null;
+}
+
+export interface PokemonFinishObservation {
+  artworkSheen: boolean | null;
+  textBoxSheen: boolean | null;
+  borderSheen: boolean | null;
+  reverseHoloPattern: boolean | null;
+  texturedLines: boolean | null;
+  fullArt: boolean | null;
+  specialPattern: string | null;
+}
+
+export interface PokemonConditionObservation {
+  cornerWhitening: string | null;
+  edgeWhitening: string | null;
+  creases: boolean | null;
+  scratches: boolean | null;
+  heavyWear: boolean | null;
+}
+
+export interface PokemonObservations {
+  setCodeBoxDetected: boolean | null;
+  rarity: PokemonRarityObservation | null;
+  finish: PokemonFinishObservation | null;
+  condition: PokemonConditionObservation | null;
+}
+
+/** Strict Pokémon TCG (English) identification output contract. */
+export interface PokemonIdentification {
+  game: "Pokémon";
+  name: string | null;
+  card_number: string | null;
+  set: string | null;
+  set_code: string | null;
+  rarity: string | null;
+  year: number | null;
+  finish: PokemonFinish;
+  condition: PokemonCondition;
+  confidence_score: number;
+  needs_manual_review: boolean;
+  review_reason: string | null;
+}
+
 export interface CatalogCardResult {
   gameSlug: string;
   externalProvider: string;
@@ -111,6 +175,7 @@ export interface VisionExtractionResult {
   isGraded: boolean;
   ocrLines: string[];
   evidence?: VisionEvidence;
+  pokemonObservations?: PokemonObservations | null;
   foilCues?: VisionRegionalFoilCues | null;
   conditionEstimate: ConditionEstimate;
   imageQuality: ImageQualityAssessment;
@@ -151,6 +216,7 @@ export interface RecognitionDecision {
   reviewReason: string | null;
   uncertainFields?: string[];
   foilDetection?: FoilDetectionResult | null;
+  pokemonIdentification?: PokemonIdentification | null;
   referencePriceRange?: {
     min: number;
     max: number;

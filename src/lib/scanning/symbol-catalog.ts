@@ -310,12 +310,20 @@ const POKEMON_SET_CATALOG: readonly SetSymbolEntry[] = [
   { apiCode: "SV8PT5", printedCodes: ["PRE", "SV8.5"], setName: "Prismatic Evolutions", symbolKeywords: ["pre", "prismatic evolutions"] },
   { apiCode: "SV9", printedCodes: ["JTG", "SV9"], setName: "Journey Together", symbolKeywords: ["jtg", "journey together"] },
   { apiCode: "SV10", printedCodes: ["DRI", "SV10"], setName: "Destined Rivals", symbolKeywords: ["dri", "destined rivals"] },
+  { apiCode: "SV10PT5B", printedCodes: ["BLK", "SV10.5B", "SV105B"], setName: "Black Bolt", symbolKeywords: ["blk", "black bolt"] },
+  { apiCode: "SV10PT5W", printedCodes: ["WHT", "SV10.5W", "SV105W"], setName: "White Flare", symbolKeywords: ["wht", "white flare"] },
   { apiCode: "SVP", printedCodes: ["SVP", "PR-SV"], setName: "Scarlet & Violet Black Star Promos", symbolKeywords: ["svp", "black star promo"] },
 
   // Mega Evolution Era (2025-2026)
   { apiCode: "ME01", printedCodes: ["MEG", "ME01", "ME1"], setName: "Mega Evolution", symbolKeywords: ["meg", "mega evolution"] },
   { apiCode: "ME02", printedCodes: ["PFL", "ME02", "ME2"], setName: "Phantasmal Flames", symbolKeywords: ["pfl", "phantasmal flames"] },
   { apiCode: "ME025", printedCodes: ["ASC", "ME025", "ME02.5", "ME2PT5"], setName: "Ascended Heroes", symbolKeywords: ["asc", "ascended heroes"] },
+  { apiCode: "ME03", printedCodes: ["POR", "ME03", "ME3"], setName: "Perfect Order", symbolKeywords: ["por", "perfect order"] },
+  { apiCode: "ME04", printedCodes: ["CRI", "ME04", "ME4"], setName: "Chaos Rising", symbolKeywords: ["cri", "chaos rising"] },
+  { apiCode: "ME05", printedCodes: ["PBL", "ME05", "ME5"], setName: "Pitch Black", symbolKeywords: ["pbl", "pitch black"] },
+  { apiCode: "ME30C", printedCodes: ["30C"], setName: "30th Celebration", aliases: ["30th Celebration: Classic Collection"], symbolKeywords: ["30c", "30th celebration"] },
+  { apiCode: "ME07", printedCodes: ["DLR", "ME07", "ME7"], setName: "Delta Reign", symbolKeywords: ["dlr", "delta reign"] },
+  { apiCode: "MEP", printedCodes: ["MEP", "PR-ME"], setName: "Mega Evolution Black Star Promos", symbolKeywords: ["mep", "mega promo"] },
 ];
 
 function cleanCode(value: string | null | undefined): string {
@@ -520,6 +528,30 @@ export function normalizeRaritySymbol(
   if (!raw) return "";
   const r = raw.toLowerCase();
   const isJa = (language ?? "").toLowerCase() === "ja";
+
+  // 0. Mega-era rarities (check before generic star rules)
+  if (
+    r.includes("mega hyper") ||
+    r.includes("four-pointed") ||
+    r.includes("four pointed") ||
+    r.includes("diamond star")
+  ) {
+    return "mega_hyper_rare";
+  }
+  if (
+    r.includes("mega attack") ||
+    (r.includes("purple") && r.includes("green")) ||
+    (r.includes("magenta") && r.includes("green"))
+  ) {
+    return "mega_attack_rare";
+  }
+  if (
+    r.includes("black white") ||
+    r.includes("black and white") ||
+    r.includes("black white rare")
+  ) {
+    return "black_white_rare";
+  }
 
   // 1. Hollow / Outlined Gold Stars & Shiny rarities (check BEFORE solid gold stars!)
   if (
