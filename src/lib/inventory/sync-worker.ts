@@ -5,6 +5,19 @@ import {
   withdrawSingleEbayListingRow,
 } from "@/lib/marketplaces/ebay-workflows";
 import { syncShopifyListingQuantity } from "@/lib/marketplaces/shopify-workflows";
+import {
+  getValidSquareAccessToken,
+  getValidWixCredentials,
+} from "@/lib/marketplaces/credentials";
+import {
+  archiveSquareCatalogItem,
+  fetchSquareInventoryCount,
+  setSquareInventoryCount,
+} from "@/lib/marketplaces/square-api";
+import {
+  unpublishWixProduct,
+  updateWixInventory,
+} from "@/lib/marketplaces/wix-api";
 import type { MarketplaceConnectionRecord } from "@/lib/marketplaces/types";
 import { calculateInventoryNumbers } from "@/lib/listings/inventory-groups";
 import {
@@ -51,8 +64,11 @@ interface ListingWithConnection {
   quantity: number | null;
   external_offer_id?: string | null;
   external_listing_id?: string | null;
+  external_product_id?: string | null;
+  external_variant_id?: string | null;
   marketplace_id?: string | null;
   metadata?: Record<string, unknown> | null;
+  applied_policies?: Record<string, unknown> | null;
   connection?:
     | (Record<string, unknown> & { id: string; provider?: string; status?: string })
     | Array<Record<string, unknown> & { id: string; provider?: string; status?: string }>
@@ -85,7 +101,9 @@ async function resolveListingConflicts(
       .eq("business_id", businessId)
       .eq("listing_id", listingId)
       .eq("status", "open")
-      .in("conflict_type", ["sync_failure", "quantity_mismatch"]);
+      // Quantity mismatches stay open for manual review. Only sync failures
+      // are cleared when the marketplace confirms the new listing state.
+      .eq("conflict_type", "sync_failure");
   } catch {
     // Non-fatal.
   }
@@ -197,7 +215,7 @@ export async function processInventorySyncQueue(
   let query = supabase
     .from("inventory_sync_queue")
     .select(
-      "*, listing:marketplace_listings(id, status, quantity, external_offer_id, external_listing_id, marketplace_id, metadata, connection:marketplace_connections(*)), inventory:inventory_items(id, quantity, reserved_quantity)"
+      "*, listing:marketplace_listings(id, status, quantity, external_offer_id, external_listing_id, external_product_id, external_variant_id, marketplace_id, metadata, applied_policies, connection:marketplace_connections(*)), inventory:inventory_items(id, quantity, reserved_quantity)"
     )
     .eq("status", "pending")
     .lte("next_attempt_at", nowIso)
@@ -287,6 +305,36 @@ export async function processInventorySyncQueue(
           connection.provider ||
           "unknown"
         ).toLowerCase();
+        const listingQuantity =
+          listing.quantity === null || listing.quantity === undefined
+            ? null
+            : Math.max(0, Number(listing.quantity) || 0);
+
+        // Oversell exposure: the marketplace advertises more than physical
+        // sellable stock. Log it for manual review before adjusting.
+        if (
+          provider !== "unknown" &&
+          resolvedAction === "set_quantity" &&
+          listingQuantity !== null &&
+          listingQuantity > available
+        ) {
+          await recordInventoryConflict(supabase, {
+            businessId: job.business_id,
+            inventoryItemId: job.inventory_item_id,
+            listingId: listing.id,
+            connectionId: job.connection_id,
+            conflictType: "oversell",
+            severity: "warning",
+            details: {
+              marketplace: provider,
+              available_quantity: available,
+              marketplace_quantity: listingQuantity,
+              target_quantity: targetQuantity,
+              message:
+                "Marketplace quantity is higher than physical available stock. Sync will reduce it.",
+            },
+          });
+        }
 
         if (provider === "ebay") {
           if (connection.status && connection.status !== "connected") {
@@ -396,6 +444,401 @@ export async function processInventorySyncQueue(
               };
             } else {
               confirmed = true;
+            }
+          }
+        } else if (provider === "wix") {
+          if (connection.status && connection.status !== "connected") {
+            failure = {
+              message: "Wix connection is not connected. Reconnect Wix in Settings.",
+              retryable: false,
+            };
+          } else {
+            const creds = await getValidWixCredentials(
+              supabase,
+              job.business_id,
+              job.connection_id,
+              (connection.settings ?? {}) as Record<string, unknown>,
+              opts?.fetchImpl
+            );
+            if (!creds.ok || !creds.apiKey) {
+              failure = {
+                message: creds.error || "Wix credentials unavailable.",
+                retryable: !creds.needsReconnect,
+              };
+            } else {
+              const policies = (listing.applied_policies ?? {}) as Record<
+                string,
+                unknown
+              >;
+              const productId =
+                (typeof listing.external_listing_id === "string" &&
+                  listing.external_listing_id) ||
+                (typeof policies.wixProductId === "string" &&
+                  policies.wixProductId) ||
+                (typeof listing.external_product_id === "string" &&
+                  listing.external_product_id) ||
+                null;
+              const variantId =
+                (typeof policies.wixVariantId === "string" &&
+                  policies.wixVariantId) ||
+                (typeof listing.external_variant_id === "string" &&
+                  listing.external_variant_id) ||
+                (typeof listing.external_offer_id === "string" &&
+                  listing.external_offer_id) ||
+                null;
+
+              if (!productId || !variantId) {
+                failure = {
+                  message:
+                    "Wix listing is missing its product or variant ID. Republish the item to restore the variant mapping.",
+                  retryable: false,
+                };
+              } else if (resolvedAction === "end_listing") {
+                const res = await unpublishWixProduct({
+                  apiKey: creds.apiKey,
+                  siteId: creds.siteId,
+                  productId,
+                  fetchImpl: opts?.fetchImpl,
+                });
+                if (!res.ok) {
+                  if (res.error?.isAuthRevoked) {
+                    const authErr =
+                      res.error?.message || "Wix authorization failed.";
+                    await supabase
+                      .from("marketplace_connections")
+                      .update({
+                        status: "error",
+                        auth_error: authErr,
+                        last_error: authErr,
+                      })
+                      .eq("id", job.connection_id)
+                      .eq("business_id", job.business_id);
+                  }
+                  failure = {
+                    message:
+                      res.error?.message ||
+                      "Wix did not confirm the product unpublish.",
+                    retryable:
+                      !res.error?.isAuthRevoked &&
+                      (res.status === 0 || res.status === 429 || res.status >= 500),
+                  };
+                } else {
+                  const confirmedIso = new Date().toISOString();
+                  const { error: patchErr } = await supabase
+                    .from("marketplace_listings")
+                    .update({
+                      status: "ended",
+                      quantity: 0,
+                      last_synced_at: confirmedIso,
+                      last_error: null,
+                      ended_at: confirmedIso,
+                    })
+                    .eq("id", listing.id)
+                    .eq("business_id", job.business_id);
+                  if (patchErr) {
+                    failure = {
+                      message: `Wix hid the product but DeckLedger could not save the result: ${patchErr.message}`,
+                      retryable: true,
+                    };
+                  } else {
+                    confirmed = true;
+                  }
+                }
+              } else {
+                const res = await updateWixInventory({
+                  apiKey: creds.apiKey,
+                  siteId: creds.siteId,
+                  productId,
+                  variantId,
+                  quantity: plannedQuantity,
+                  fetchImpl: opts?.fetchImpl,
+                });
+                if (!res.ok) {
+                  if (res.error?.isAuthRevoked) {
+                    const authErr =
+                      res.error?.message || "Wix authorization failed.";
+                    await supabase
+                      .from("marketplace_connections")
+                      .update({
+                        status: "error",
+                        auth_error: authErr,
+                        last_error: authErr,
+                      })
+                      .eq("id", job.connection_id)
+                      .eq("business_id", job.business_id);
+                  }
+                  failure = {
+                    message:
+                      res.error?.message ||
+                      "Wix did not confirm the inventory update.",
+                    retryable:
+                      !res.error?.isAuthRevoked &&
+                      (res.status === 0 || res.status === 429 || res.status >= 500),
+                  };
+                } else {
+                  const confirmedIso = new Date().toISOString();
+                  const { error: patchErr } = await supabase
+                    .from("marketplace_listings")
+                    .update({
+                      quantity: plannedQuantity,
+                      last_synced_at: confirmedIso,
+                      last_error: null,
+                    })
+                    .eq("id", listing.id)
+                    .eq("business_id", job.business_id);
+                  if (patchErr) {
+                    failure = {
+                      message: `Wix confirmed the quantity but DeckLedger could not save it: ${patchErr.message}`,
+                      retryable: true,
+                    };
+                  } else {
+                    confirmed = true;
+                  }
+                }
+              }
+            }
+          }
+        } else if (provider === "square") {
+          if (connection.status && connection.status !== "connected") {
+            failure = {
+              message: "Square connection is not connected. Reconnect Square in Settings.",
+              retryable: false,
+            };
+          } else {
+            const tokenRes = await getValidSquareAccessToken(
+              supabase,
+              job.business_id,
+              job.connection_id,
+              opts?.fetchImpl
+            );
+            if (!tokenRes.ok || !tokenRes.accessToken) {
+              failure = {
+                message: tokenRes.error || "Square OAuth token unavailable.",
+                retryable: !tokenRes.needsReconnect,
+              };
+            } else {
+              const policies = (listing.applied_policies ?? {}) as Record<
+                string,
+                unknown
+              >;
+              const connectionSettings = (connection.settings ?? {}) as Record<
+                string,
+                unknown
+              >;
+              const listingMetadata = (listing.metadata ?? {}) as Record<
+                string,
+                unknown
+              >;
+              const locationId =
+                (typeof policies.squareLocationId === "string" &&
+                  policies.squareLocationId) ||
+                (typeof listingMetadata.squareLocationId === "string" &&
+                  listingMetadata.squareLocationId) ||
+                (typeof connectionSettings.defaultLocationId === "string" &&
+                  connectionSettings.defaultLocationId) ||
+                null;
+              const variationId =
+                (typeof listing.external_offer_id === "string" &&
+                  listing.external_offer_id) ||
+                (typeof policies.squareVariationId === "string" &&
+                  policies.squareVariationId) ||
+                (typeof listing.external_variant_id === "string" &&
+                  listing.external_variant_id) ||
+                null;
+              const itemId =
+                (typeof listing.external_listing_id === "string" &&
+                  listing.external_listing_id) ||
+                (typeof policies.squareItemId === "string" &&
+                  policies.squareItemId) ||
+                (typeof listing.external_product_id === "string" &&
+                  listing.external_product_id) ||
+                null;
+
+              if (!variationId) {
+                failure = {
+                  message:
+                    "Square listing is missing its catalog variation ID. Republish the item to restore the mapping.",
+                  retryable: false,
+                };
+              } else if (resolvedAction === "end_listing") {
+                if (!itemId) {
+                  failure = {
+                    message:
+                      "Square listing is missing its catalog item ID. Republish the item to restore the mapping.",
+                    retryable: false,
+                  };
+                } else {
+                  const res = await archiveSquareCatalogItem({
+                    accessToken: tokenRes.accessToken,
+                    itemId,
+                    fetchImpl: opts?.fetchImpl,
+                  });
+                  if (!res.ok) {
+                    if (res.error?.isAuthRevoked) {
+                      const authErr =
+                        res.error?.message || "Square authorization failed.";
+                      await supabase
+                        .from("marketplace_connections")
+                        .update({
+                          status: "error",
+                          auth_error: authErr,
+                          last_error: authErr,
+                        })
+                        .eq("id", job.connection_id)
+                        .eq("business_id", job.business_id);
+                    }
+                    failure = {
+                      message:
+                        res.error?.message ||
+                        "Square did not confirm the catalog archive.",
+                      retryable:
+                        !res.error?.isAuthRevoked &&
+                        (res.status === 0 ||
+                          res.status === 429 ||
+                          res.status >= 500),
+                    };
+                  } else {
+                    const confirmedIso = new Date().toISOString();
+                    const { error: patchErr } = await supabase
+                      .from("marketplace_listings")
+                      .update({
+                        status: "ended",
+                        quantity: 0,
+                        last_synced_at: confirmedIso,
+                        last_error: null,
+                        ended_at: confirmedIso,
+                      })
+                      .eq("id", listing.id)
+                      .eq("business_id", job.business_id);
+                    if (patchErr) {
+                      failure = {
+                        message: `Square archived the item but DeckLedger could not save the result: ${patchErr.message}`,
+                        retryable: true,
+                      };
+                    } else {
+                      confirmed = true;
+                    }
+                  }
+                }
+              } else if (!locationId) {
+                failure = {
+                  message:
+                    "Square listing is missing its inventory location ID. Refresh Square locations and republish.",
+                  retryable: false,
+                };
+                await recordInventoryConflict(supabase, {
+                  businessId: job.business_id,
+                  inventoryItemId: job.inventory_item_id,
+                  listingId: listing.id,
+                  connectionId: job.connection_id,
+                  conflictType: "sync_failure",
+                  severity: "critical",
+                  details: {
+                    marketplace: "square",
+                    stage: "inventory_location_lookup",
+                    message: failure.message,
+                  },
+                });
+              } else {
+                // Conflict check: detect an external quantity change before we
+                // write. Log it for manual review and still send the safe target.
+                const remote = await fetchSquareInventoryCount({
+                  accessToken: tokenRes.accessToken,
+                  catalogObjectId: variationId,
+                  locationId,
+                  fetchImpl: opts?.fetchImpl,
+                });
+                if (
+                  remote.ok &&
+                  remote.quantity !== null &&
+                  listingQuantity !== null &&
+                  Number(remote.quantity) !== listingQuantity
+                ) {
+                  await recordInventoryConflict(supabase, {
+                    businessId: job.business_id,
+                    inventoryItemId: job.inventory_item_id,
+                    listingId: listing.id,
+                    connectionId: job.connection_id,
+                    conflictType: "quantity_mismatch",
+                    severity: "warning",
+                    details: {
+                      marketplace: "square",
+                      location_id: locationId,
+                      square_quantity: remote.quantity,
+                      last_synced_quantity: listingQuantity,
+                      target_quantity: plannedQuantity,
+                      message:
+                        "Square quantity changed outside DeckLedger. DeckLedger will reconcile it to available stock. Review this conflict if the change was intentional.",
+                    },
+                  });
+                } else if (!remote.ok) {
+                  await recordInventoryConflict(supabase, {
+                    businessId: job.business_id,
+                    inventoryItemId: job.inventory_item_id,
+                    listingId: listing.id,
+                    connectionId: job.connection_id,
+                    conflictType: "sync_failure",
+                    severity: "warning",
+                    details: {
+                      marketplace: "square",
+                      stage: "inventory_count_precheck",
+                      error: remote.error,
+                    },
+                  });
+                }
+
+                const res = await setSquareInventoryCount({
+                  accessToken: tokenRes.accessToken,
+                  catalogObjectId: variationId,
+                  locationId,
+                  quantity: plannedQuantity,
+                  // Reusing the job ID and target makes retries idempotent.
+                  idempotencyKey: `deckledger:${job.id}:${plannedQuantity}`,
+                  fetchImpl: opts?.fetchImpl,
+                });
+                if (!res.ok) {
+                  if (res.error?.isAuthRevoked) {
+                    const authErr =
+                      res.error?.message || "Square authorization failed.";
+                    await supabase
+                      .from("marketplace_connections")
+                      .update({
+                        status: "error",
+                        auth_error: authErr,
+                        last_error: authErr,
+                      })
+                      .eq("id", job.connection_id)
+                      .eq("business_id", job.business_id);
+                  }
+                  failure = {
+                    message:
+                      res.error?.message ||
+                      "Square did not confirm the inventory update.",
+                    retryable:
+                      !res.error?.isAuthRevoked &&
+                      (res.status === 0 || res.status === 429 || res.status >= 500),
+                  };
+                } else {
+                  const confirmedIso = new Date().toISOString();
+                  const { error: patchErr } = await supabase
+                    .from("marketplace_listings")
+                    .update({
+                      quantity: plannedQuantity,
+                      last_synced_at: confirmedIso,
+                      last_error: null,
+                    })
+                    .eq("id", listing.id)
+                    .eq("business_id", job.business_id);
+                  if (patchErr) {
+                    failure = {
+                      message: `Square confirmed the quantity but DeckLedger could not save it: ${patchErr.message}`,
+                      retryable: true,
+                    };
+                  } else {
+                    confirmed = true;
+                  }
+                }
+              }
             }
           }
         } else {

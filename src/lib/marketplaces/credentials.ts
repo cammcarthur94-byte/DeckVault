@@ -461,6 +461,7 @@ export async function getValidWixCredentials(
       ? settings.wixInstanceId.trim()
       : null;
 
+  let clientCredentialsError: string | null = null;
   if (wixInstanceId) {
     const fresh = await fetchWixClientCredentialsToken(wixInstanceId, fetchImpl);
     if (fresh.ok && fresh.data?.access_token) {
@@ -475,10 +476,21 @@ export async function getValidWixCredentials(
       });
       return { ok: true, apiKey: fresh.data.access_token, siteId: null };
     }
+    clientCredentialsError =
+      fresh.error?.message || "Wix client_credentials token refresh failed.";
   }
 
   if (!cred.encrypted_refresh_token) {
-    return { ok: true, apiKey: accessToken, siteId: null };
+    const authErr = `Wix OAuth token expired and could not be refreshed: ${
+      clientCredentialsError ||
+      "No Wix instance ID or refresh token is stored. Reconnect your Wix store."
+    }`;
+    await supabase
+      .from("marketplace_connections")
+      .update({ status: "error", auth_error: authErr, last_error: authErr })
+      .eq("id", connectionId)
+      .eq("business_id", businessId);
+    return { ok: false, needsReconnect: true, error: authErr };
   }
 
   let refreshToken: string;

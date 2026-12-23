@@ -35,18 +35,20 @@ export function buildStockEventKey(params: {
   refundId?: string | null;
   lineId?: string | null;
   inventoryItemId?: string | null;
+  connectionId?: string | null;
 }): string {
   const base = `${params.marketplace.toLowerCase()}:order:${params.externalOrderId}`;
-  if (params.eventType === "sale") return `${base}:sale`;
-  if (params.eventType === "cancellation") return `${base}:cancel`;
+  const scope = params.connectionId ? `:connection:${params.connectionId}` : "";
+  if (params.eventType === "sale") return `${base}:sale${scope}`;
+  if (params.eventType === "cancellation") return `${base}:cancel${scope}`;
   if (params.eventType === "refund") {
     const parts = [
       params.refundId || "refund",
       params.lineId || params.inventoryItemId || "line",
     ];
-    return `${base}:refund:${parts.join(":")}`;
+    return `${base}:refund:${parts.join(":")}${scope}`;
   }
-  return `${params.marketplace.toLowerCase()}:restock:${params.externalOrderId}`;
+  return `${params.marketplace.toLowerCase()}:restock:${params.externalOrderId}${scope}`;
 }
 
 export interface ApplyStockEventParams {

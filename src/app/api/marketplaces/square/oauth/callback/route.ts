@@ -77,7 +77,7 @@ export async function GET(request: Request) {
   }
 
   const cfg = getSquareConfig();
-  if (!cfg.isConfigured) {
+  if (!cfg.isConfigured || !cfg.redirectUriValid) {
     return NextResponse.redirect(
       `${origin}/marketplaces?error=square_not_configured`
     );

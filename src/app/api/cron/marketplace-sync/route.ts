@@ -1,7 +1,10 @@
 import { NextResponse } from "next/server";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { syncEbayOrdersToDb } from "@/lib/marketplaces/ebay-workflows";
 import { syncShopifyOrdersToDb } from "@/lib/marketplaces/shopify-workflows";
+import { syncWixOrdersToDb } from "@/lib/marketplaces/wix-workflows";
+import { syncSquareOrdersToDb } from "@/lib/marketplaces/square-workflows";
 import type { MarketplaceConnectionRecord } from "@/lib/marketplaces/types";
 import { processInventorySyncQueue } from "@/lib/inventory/sync-worker";
 import { reconcileBusinessInventory } from "@/lib/inventory/stock";
@@ -22,12 +25,15 @@ import { resolveRequestId } from "@/lib/monitoring/request-id";
  *
  * 1. Acquires a durable per-connection sync job. This blocks overlap with
  *    manual syncs and other cron invocations, and recovers stale running jobs.
- * 2. Polls eBay and Shopify order APIs (delayed notifications are caught here).
+ * 2. Polls eBay, Shopify, Wix, and Square order APIs (delayed notifications are caught here).
  * 3. Processes queued inventory updates/delists.
  * 4. Reconciles inventory, listings, and orders, repairing safe mismatches.
  * 5. Processes any repair jobs created by reconciliation.
  */
-async function runReconciliation(request: Request) {
+export async function runReconciliation(
+  request: Request,
+  deps?: { supabase?: SupabaseClient | null }
+) {
   const requestId = resolveRequestId(request);
   const cronSecret = process.env.CRON_SECRET?.trim();
   const authHeader = request.headers.get("authorization") || "";
@@ -47,7 +53,8 @@ async function runReconciliation(request: Request) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  const supabase = createSupabaseAdminClient();
+  const supabase =
+    deps && "supabase" in deps ? deps.supabase : createSupabaseAdminClient();
   if (!supabase) {
     return NextResponse.json(
       { error: "Supabase service key not configured." },
@@ -59,7 +66,7 @@ async function runReconciliation(request: Request) {
     .from("marketplace_connections")
     .select("*")
     .eq("status", "connected")
-    .in("provider", ["ebay", "shopify"])
+    .in("provider", ["ebay", "shopify", "wix", "square"])
     .limit(50);
 
   const sinceIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
@@ -127,6 +134,26 @@ async function runReconciliation(request: Request) {
         imported = res.imported;
         updated = res.updated;
         errorMessage = res.ok ? null : res.error || "Shopify order sync failed.";
+      } else if (conn.provider === "wix") {
+        const res = await syncWixOrdersToDb(supabase, {
+          businessId: conn.business_id,
+          connection: conn,
+          sinceIso,
+        });
+        ok = res.ok;
+        imported = res.imported;
+        updated = res.updated;
+        errorMessage = res.ok ? null : res.error || "Wix order sync failed.";
+      } else if (conn.provider === "square") {
+        const res = await syncSquareOrdersToDb(supabase, {
+          businessId: conn.business_id,
+          connection: conn,
+          sinceIso,
+        });
+        ok = res.ok;
+        imported = res.imported;
+        updated = res.updated;
+        errorMessage = res.ok ? null : res.error || "Square order sync failed.";
       }
       if (!ok) {
         await recordMarketplaceApiFailure(

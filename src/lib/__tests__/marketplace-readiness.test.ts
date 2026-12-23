@@ -328,7 +328,9 @@ describe("Shopify live verification workflow (mocked Shopify API)", () => {
     expect(result.scopes.missingScopes).toEqual([]);
     expect(result.registeredTopics).toEqual(["orders/updated"]);
     expect(result.updatedTopics).toEqual(["orders/create"]);
-    expect(result.webhooks.registeredTopics).toHaveLength(6);
+    expect(result.webhooks.registeredTopics).toEqual(
+      SHOPIFY_REQUIRED_WEBHOOK_TOPICS.map((topic) => topic.restTopic)
+    );
     expect(
       calls.some((call) => call.query.includes("CreateWebhookSubscription"))
     ).toBe(true);
@@ -441,7 +443,9 @@ describe("Shopify live verification workflow (mocked Shopify API)", () => {
       { registerMissing: false, fetchImpl: mockFetch }
     );
     expect(result.ok).toBe(false);
-    expect(result.webhooks.missingTopics).toHaveLength(6);
+    expect(result.webhooks.missingTopics).toHaveLength(
+      SHOPIFY_REQUIRED_WEBHOOK_TOPICS.length
+    );
     expect(result.scopes.missingScopes).toContain("write_products");
     expect(createCalls).toBe(0);
   });
@@ -460,7 +464,9 @@ describe("Diagnostics reflect verified webhook, scope, token, and sync state", (
     expect(report.healthStatus).toBe("connected");
     const webhooks = report.checks.find((check) => check.id === "webhooks");
     expect(webhooks?.status).toBe("pass");
-    expect(webhooks?.summary).toContain("All 6 required");
+    expect(webhooks?.summary).toContain(
+      `All ${SHOPIFY_REQUIRED_WEBHOOK_TOPICS.length} required`
+    );
     expect(webhooks?.detail).toContain("orders/create");
     const scopes = report.checks.find((check) => check.id === "scopes");
     expect(scopes?.status).toBe("pass");

@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -575,6 +576,7 @@ export function MarketplacesWorkspace({
   wixRedirectUri,
   businessName,
 }: MarketplacesWorkspaceProps) {
+  const router = useRouter();
   const [connections, setConnections] =
     useState<MarketplaceConnectionRecord[]>(initialConnections);
   const [diagnosticsTarget, setDiagnosticsTarget] =
@@ -1542,7 +1544,10 @@ export function MarketplacesWorkspace({
                 <AlertDescription className="text-[11px]">
                   Set <code className="font-mono">SQUARE_APP_ID</code> and{" "}
                   <code className="font-mono">SQUARE_APP_SECRET</code> in your
-                  environment variables.
+                  environment variables. Set{" "}
+                  <code className="font-mono">NEXT_PUBLIC_APP_URL</code> to your
+                  public HTTPS URL, then register the callback URL below in the
+                  Square Developer Dashboard.
                 </AlertDescription>
               </Alert>
             ) : (
@@ -1557,9 +1562,7 @@ export function MarketplacesWorkspace({
                   size="sm"
                   className="w-full"
                   onClick={() => {
-                    window.location.assign(
-                      "/api/marketplaces/square/oauth/start"
-                    );
+                    router.push("/api/marketplaces/square/oauth/start");
                   }}
                 >
                   <ExternalLink className="mr-1.5 h-3.5 w-3.5" />
@@ -1884,9 +1887,7 @@ export function MarketplacesWorkspace({
                   size="sm"
                   className="w-full"
                   onClick={() => {
-                    window.location.assign(
-                      "/api/marketplaces/wix/oauth/start"
-                    );
+                    router.push("/api/marketplaces/wix/oauth/start");
                   }}
                 >
                   <ExternalLink className="mr-1.5 h-3.5 w-3.5" />

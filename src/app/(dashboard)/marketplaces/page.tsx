@@ -55,7 +55,7 @@ async function MarketplacesContent() {
       shopifyOAuthReady={shopify.isConfigured}
       shopifyWebhookUrl={shopify.webhookUrl}
       shopifyRedirectUri={shopify.redirectUri}
-      squareOAuthReady={square.isConfigured}
+      squareOAuthReady={square.isConfigured && square.redirectUriValid}
       squareEnvironment={square.environment}
       squareRedirectUri={square.redirectUri}
       wixOAuthReady={wix.isConfigured}

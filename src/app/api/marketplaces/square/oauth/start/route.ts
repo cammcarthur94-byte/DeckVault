@@ -4,7 +4,7 @@ import { cookies } from "next/headers";
 import { getTenantContext } from "@/lib/tenant/context";
 import { canManageBusinessSettings } from "@/lib/tenant/permissions";
 import {
-  SQUARE_OAUTH_SCOPES,
+  buildSquareAuthorizationUrl,
   getSquareConfig,
 } from "@/lib/marketplaces/square";
 import { signOAuthState } from "@/lib/marketplaces/oauth-state";
@@ -29,6 +29,15 @@ export async function GET(request: Request) {
       {
         error:
           "Square OAuth credentials are not configured on this server. Set SQUARE_APP_ID, SQUARE_APP_SECRET, and SQUARE_ENV in environment variables.",
+      },
+      { status: 503 }
+    );
+  }
+  if (!cfg.redirectUriValid) {
+    return NextResponse.json(
+      {
+        error: `Square OAuth configuration error: ${cfg.redirectUriError ?? "Invalid redirect URI."} Callback URL: ${cfg.redirectUri}. Register this exact URL as the Redirect URL in the Square Developer Dashboard for the ${cfg.environment} app.`,
+        redirectUri: cfg.redirectUri,
       },
       { status: 503 }
     );
@@ -85,16 +94,5 @@ export async function GET(request: Request) {
     }
   );
 
-  const authUrl = new URL(cfg.authBaseUrl);
-  authUrl.searchParams.set("client_id", cfg.appId);
-  authUrl.searchParams.set("scope", SQUARE_OAUTH_SCOPES);
-  authUrl.searchParams.set("redirect_uri", cfg.redirectUri);
-  // In Square Sandbox, `session=false` breaks OAuth because Sandbox requires
-  // reusing the open Sandbox Test Account browser session.
-  if (cfg.environment === "production") {
-    authUrl.searchParams.set("session", "false");
-  }
-  authUrl.searchParams.set("state", state);
-
-  return NextResponse.redirect(authUrl.toString());
+  return NextResponse.redirect(buildSquareAuthorizationUrl(cfg, state));
 }

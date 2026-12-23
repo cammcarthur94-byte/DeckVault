@@ -42,17 +42,67 @@ function isMissingColumnError(error: unknown): boolean {
 
 async function resolveInventoryItemId(
   supabase: SupabaseClient,
-  params: { businessId: string; connectionId: string; sku: string | null }
+  params: {
+    businessId: string;
+    connectionId: string;
+    sku: string | null;
+    catalogItemId?: string | null;
+    catalogVariationId?: string | null;
+  }
 ): Promise<string | null> {
-  if (!params.sku) return null;
-  const { data: inv } = await supabase
-    .from("inventory_items")
-    .select("id")
-    .eq("business_id", params.businessId)
-    .eq("sku", params.sku)
-    .maybeSingle();
-  if (inv) return (inv as { id: string }).id;
+  // 1. Authoritative SKU match on DeckLedger inventory.
+  if (params.sku) {
+    const { data: inv } = await supabase
+      .from("inventory_items")
+      .select("id")
+      .eq("business_id", params.businessId)
+      .eq("sku", params.sku)
+      .maybeSingle();
+    if (inv) return (inv as { id: string }).id;
+  }
 
+  const findListingItem = async (
+    filters: Array<{ column: "external_offer_id" | "external_listing_id" | "external_product_id"; value: string }>
+  ): Promise<string | null> => {
+    for (const filter of filters) {
+      const { data: listing } = await supabase
+        .from("marketplace_listings")
+        .select("inventory_item_id")
+        .eq("business_id", params.businessId)
+        .eq("connection_id", params.connectionId)
+        .eq(filter.column, filter.value)
+        .not("inventory_item_id", "is", null)
+        .order("updated_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      const id = (listing as { inventory_item_id?: string } | null)
+        ?.inventory_item_id;
+      if (id) return id;
+    }
+    return null;
+  };
+
+  // 2. Marketplace variation mapping for this connection (Square variation ID,
+  // Wix product ID stored in external_offer_id/external_listing_id).
+  if (params.catalogVariationId) {
+    const matched = await findListingItem([
+      { column: "external_offer_id", value: params.catalogVariationId },
+      { column: "external_listing_id", value: params.catalogVariationId },
+      { column: "external_product_id", value: params.catalogVariationId },
+    ]);
+    if (matched) return matched;
+  }
+  if (params.catalogItemId && params.catalogItemId !== params.catalogVariationId) {
+    const matched = await findListingItem([
+      { column: "external_listing_id", value: params.catalogItemId },
+      { column: "external_product_id", value: params.catalogItemId },
+      { column: "external_offer_id", value: params.catalogItemId },
+    ]);
+    if (matched) return matched;
+  }
+
+  // 3. Listing SKU mapping for this connection.
+  if (!params.sku) return null;
   const { data: listing } = await supabase
     .from("marketplace_listings")
     .select("inventory_item_id")
@@ -109,6 +159,11 @@ export async function processMarketplaceOrder(
   const { businessId, connectionId, order } = params;
   const marketplace = order.marketplace;
   const externalOrderId = order.externalOrderId;
+  // Wix and Square order IDs are scoped to one connected store. Keep those
+  // stock event keys connection-scoped. eBay and Shopify keep their existing
+  // key format so previously recorded events stay idempotent.
+  const eventConnectionId =
+    marketplace === "wix" || marketplace === "square" ? connectionId : null;
   if (!externalOrderId) {
     return {
       ok: false,
@@ -126,13 +181,33 @@ export async function processMarketplaceOrder(
   let updated = false;
   let syncQueued = 0;
 
-  const { data: existingOrder } = await supabase
+  // Connection-scoped duplicate prevention. Fall back to a legacy order row
+  // that has no connection_id so existing mappings are preserved.
+  const { data: sameConnectionOrder } = await supabase
     .from("orders")
-    .select("id, order_status, fulfillment_status, stock_deducted, stock_restored")
+    .select(
+      "id, connection_id, order_status, fulfillment_status, stock_deducted, stock_restored"
+    )
     .eq("business_id", businessId)
     .eq("marketplace", marketplace)
     .eq("external_order_id", externalOrderId)
+    .eq("connection_id", connectionId)
     .maybeSingle();
+
+  let existingOrder = sameConnectionOrder;
+  if (!existingOrder) {
+    const { data: legacyOrder } = await supabase
+      .from("orders")
+      .select(
+        "id, connection_id, order_status, fulfillment_status, stock_deducted, stock_restored"
+      )
+      .eq("business_id", businessId)
+      .eq("marketplace", marketplace)
+      .eq("external_order_id", externalOrderId)
+      .is("connection_id", null)
+      .maybeSingle();
+    existingOrder = legacyOrder;
+  }
 
   let orderId: string | undefined = (existingOrder as { id?: string } | null)?.id;
   let stockDeductedFlag = Boolean(
@@ -232,7 +307,7 @@ export async function processMarketplaceOrder(
   // 1. Ensure order items exist and are linked to authoritative inventory.
   const existingItems = await loadOrderItems(supabase, orderId);
   const matchedItemIds = new Set<string>();
-  let orderItemsChanged = false;
+  const itemErrors: string[] = [];
 
   for (const line of order.lines) {
     const existingItem =
@@ -258,6 +333,8 @@ export async function processMarketplaceOrder(
           businessId,
           connectionId,
           sku: line.sku,
+          catalogItemId: line.catalogItemId,
+          catalogVariationId: line.catalogVariationId,
         });
       }
       const patch: Record<string, unknown> = {};
@@ -268,7 +345,9 @@ export async function processMarketplaceOrder(
           .update(patch)
           .eq("id", existingItem.id);
         if (error && !isMissingColumnError(error)) {
-          // Non-fatal; line stays linked.
+          itemErrors.push(
+            `Order item ${existingItem.id} could not be linked: ${error.message}`
+          );
         }
       }
       continue;
@@ -278,6 +357,8 @@ export async function processMarketplaceOrder(
       businessId,
       connectionId,
       sku: line.sku,
+      catalogItemId: line.catalogItemId,
+      catalogVariationId: line.catalogVariationId,
     });
     const baseInsert: Record<string, unknown> = {
       business_id: businessId,
@@ -297,11 +378,15 @@ export async function processMarketplaceOrder(
         quantity_restored: 0,
       });
     if (itemInsertErr && isMissingColumnError(itemInsertErr)) {
-      itemInsertErr = null;
       const retry = await supabase.from("order_items").insert(baseInsert);
       itemInsertErr = retry.error;
     }
-    if (!itemInsertErr) orderItemsChanged = true;
+    if (itemInsertErr) {
+      itemErrors.push(
+        `Order item for line ${line.lineId} could not be saved: ${itemInsertErr.message}`
+      );
+      continue;
+    }
 
     // Record idempotently if a concurrent sync inserted the same line.
     const refreshed = await loadOrderItems(supabase, orderId);
@@ -319,9 +404,32 @@ export async function processMarketplaceOrder(
     }
   }
 
-  if (orderItemsChanged) {
-    // Force a fresh read for quantities/links below.
+  if (itemErrors.length > 0) {
+    await recordInventoryConflict(supabase, {
+      businessId,
+      connectionId,
+      conflictType: "sync_failure",
+      severity: "critical",
+      details: {
+        stage: "order_item_import",
+        marketplace,
+        external_order_id: externalOrderId,
+        errors: itemErrors,
+      },
+    });
+    return {
+      ok: false,
+      orderId,
+      created,
+      updated,
+      stockDeducted: 0,
+      stockRestored: 0,
+      oversoldQuantity: 0,
+      syncQueued: 0,
+      error: itemErrors[0],
+    };
   }
+
   let items = await loadOrderItems(supabase, orderId);
 
   // 2. Sale deduction: once per order, atomic and oversell-safe.
@@ -349,6 +457,7 @@ export async function processMarketplaceOrder(
           marketplace,
           externalOrderId,
           eventType: "sale",
+          connectionId: eventConnectionId,
         }),
         items: linked.map((item) => ({
           inventory_item_id: item.inventory_item_id as string,
@@ -439,6 +548,7 @@ export async function processMarketplaceOrder(
           marketplace,
           externalOrderId,
           eventType: "cancellation",
+          connectionId: eventConnectionId,
         }),
         items: restore.map(({ item, remaining }) => ({
           inventory_item_id: item.inventory_item_id as string,
@@ -515,7 +625,11 @@ export async function processMarketplaceOrder(
       if (!item || !item.inventory_item_id) continue;
       const restoredSoFar = Math.max(0, Number(item.quantity_restored) || 0);
       const remaining = Math.max(0, item.quantity - restoredSoFar);
-      const restoreQty = Math.min(refundLine.quantity, remaining);
+      // Cumulative refund lines (for example Wix restockQuantity) report the
+      // total restocked quantity, so only the new delta is applied.
+      const restoreQty = refundLine.cumulative
+        ? Math.max(0, Math.min(refundLine.quantity, item.quantity) - restoredSoFar)
+        : Math.min(refundLine.quantity, remaining);
       if (restoreQty <= 0) continue;
 
       const result = await applyInventoryStockEvent(supabase, {
@@ -529,8 +643,11 @@ export async function processMarketplaceOrder(
           marketplace,
           externalOrderId,
           eventType: "refund",
-          refundId: refundLine.refundId,
+          refundId: refundLine.cumulative
+            ? `${refundLine.refundId}:total-${refundLine.quantity}`
+            : refundLine.refundId,
           lineId: refundLine.lineId,
+          connectionId: eventConnectionId,
         }),
         items: [
           {
@@ -555,6 +672,22 @@ export async function processMarketplaceOrder(
           reason: "order_refund",
         });
         syncQueued += queued.queued.length;
+      } else if (
+        result.ok &&
+        result.status === "duplicate" &&
+        refundLine.cumulative
+      ) {
+        // The cumulative refund event was already applied (for example after
+        // a crash before the line bookkeeping). Advance bookkeeping only.
+        item.quantity_restored = Math.max(
+          restoredSoFar,
+          Math.min(refundLine.quantity, item.quantity)
+        );
+        await updateRestoredQuantity(
+          supabase,
+          item.id,
+          Number(item.quantity_restored)
+        );
       } else if (!result.ok) {
         await recordInventoryConflict(supabase, {
           businessId,

@@ -3,7 +3,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 type Row = Record<string, unknown>;
 type Filter = {
   column: string;
-  op: "eq" | "neq" | "is" | "lt" | "lte" | "gt" | "gte" | "in";
+  op: "eq" | "neq" | "is" | "not" | "lt" | "lte" | "gt" | "gte" | "in";
   value: unknown;
 };
 type RpcHandler = (
@@ -32,6 +32,11 @@ function matches(row: Row, filters: Filter[]): boolean {
     if (op === "eq") return actual === value;
     if (op === "neq") return actual !== value;
     if (op === "is") return value === null ? actual === null || actual === undefined : actual === value;
+    if (op === "not") {
+      return value === null
+        ? actual !== null && actual !== undefined
+        : actual !== value;
+    }
     if (op === "in") return Array.isArray(value) && value.includes(actual);
     const left = typeof actual === "string" ? Date.parse(actual) : Number(actual);
     const right = typeof value === "string" ? Date.parse(value) : Number(value);
@@ -116,6 +121,15 @@ export function createFakeSupabase(options?: {
         },
         is(column: string, value: unknown) {
           filters.push({ column, op: "is", value });
+          return builder;
+        },
+        not(column: string, operator: string, value: unknown) {
+          // Supports the common `.not(column, "is", null)` pattern.
+          filters.push({
+            column,
+            op: "not",
+            value: operator === "is" ? value : `__unsupported__:${operator}`,
+          });
           return builder;
         },
         lt(column: string, value: unknown) {

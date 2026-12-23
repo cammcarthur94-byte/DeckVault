@@ -36,20 +36,31 @@ export interface WixApiResult<T> {
   status: number;
   data?: T;
   error?: WixApiError;
+  pageInfo?: { nextCursor: string | null; hasNext: boolean };
 }
 
 export interface WixOrderRecord {
   id: string;
+  _id?: string;
   number?: string;
   createdDate?: string;
+  _createdDate?: string;
+  updatedDate?: string;
+  _updatedDate?: string;
+  purchasedDate?: string;
   status?: string;
   fulfillmentStatus?: string;
   paymentStatus?: string;
   buyerInfo?: { email?: string; contactId?: string };
   priceSummary?: {
-    total?: { amount?: string; formattedAmount?: string };
+    total?: { amount?: string; formattedAmount?: string; currency?: string } | string | number;
+    totalPrice?: { amount?: string };
   };
   currency?: string;
+  originalCurrency?: string;
+  lineItems?: Array<Record<string, unknown>>;
+  refunds?: Array<Record<string, unknown>>;
+  [key: string]: unknown;
 }
 
 function parseWixErrorPayload(status: number, bodyText: string): WixApiError {
@@ -133,7 +144,7 @@ export async function wixApiRequest<T>(
           cache: "no-store",
         });
 
-        if (res.status === 429 || res.status >= 500) {
+        if (res.status === 429 || (res.status >= 500 && res.status !== 501)) {
           throw new Error(`Wix API transient HTTP ${res.status}`);
         }
 
@@ -273,35 +284,128 @@ export async function fetchWixAppInstance(
   });
 }
 
+export async function getWixCatalogVersion(
+  apiKey: string,
+  siteId?: string | null,
+  fetchImpl?: FetchLike
+): Promise<WixApiResult<{ catalogVersion: string | null }>> {
+  const res = await wixApiRequest<{ catalogVersion?: string }>(
+    "/stores/v3/provision/version",
+    {
+      method: "GET",
+      apiKey,
+      siteId,
+      fetchImpl,
+    }
+  );
+  if (!res.ok) {
+    return { ok: false, status: res.status, error: res.error };
+  }
+  return {
+    ok: true,
+    status: res.status,
+    data: { catalogVersion: res.data?.catalogVersion ?? null },
+  };
+}
+
 export async function verifyWixCredentials(
   apiKey: string,
   siteId?: string | null,
   fetchImpl?: FetchLike
 ): Promise<WixApiResult<{ totalProducts: number }>> {
-  const res = await wixApiRequest<{
-    products?: unknown[];
-    totalResults?: number;
-  }>("/stores/v1/products/query", {
-    method: "POST",
-    apiKey,
-    siteId,
-    body: {
-      query: {
-        paging: { limit: 1, offset: 0 },
-      },
-    },
-    fetchImpl,
-  });
+  // Wix sites use either Catalog V1 or Catalog V3, never both. Using the
+  // wrong catalog API fails, so check the version first.
+  const versionRes = await getWixCatalogVersion(apiKey, siteId, fetchImpl);
+  const catalogVersion = versionRes.ok ? versionRes.data?.catalogVersion : null;
 
-  if (!res.ok) {
-    return { ok: false, status: res.status, error: res.error };
+  if (catalogVersion === "STORES_NOT_INSTALLED") {
+    return {
+      ok: false,
+      status: 400,
+      error: {
+        status: 400,
+        message:
+          "Wix Stores is not installed on this site. Install Wix Stores, then reconnect.",
+      },
+    };
   }
 
-  return {
-    ok: true,
-    status: res.status,
-    data: { totalProducts: res.data?.totalResults ?? res.data?.products?.length ?? 0 },
+  const candidates: Array<"v3" | "v1"> =
+    catalogVersion === "V3_CATALOG"
+      ? ["v3"]
+      : catalogVersion === "V1_CATALOG"
+        ? ["v1"]
+        : ["v3", "v1"];
+
+  let lastFailure: WixApiResult<{ totalProducts: number }> = {
+    ok: false,
+    status: versionRes.status,
+    error: versionRes.error ?? {
+      status: versionRes.status,
+      message: "Could not determine the Wix catalog version.",
+    },
   };
+
+  for (const version of candidates) {
+    if (version === "v3") {
+      const res = await wixApiRequest<{ count?: number }>(
+        "/stores/v3/products/count",
+        {
+          method: "POST",
+          apiKey,
+          siteId,
+          body: {},
+          fetchImpl,
+        }
+      );
+      if (res.ok) {
+        return {
+          ok: true,
+          status: res.status,
+          data: { totalProducts: Number(res.data?.count ?? 0) || 0 },
+        };
+      }
+      lastFailure = { ok: false, status: res.status, error: res.error };
+    } else {
+      const res = await wixApiRequest<{
+        products?: unknown[];
+        totalResults?: number;
+      }>("/stores-reader/v1/products/query", {
+        method: "POST",
+        apiKey,
+        siteId,
+        body: {
+          query: {
+            paging: { limit: 1, offset: 0 },
+          },
+        },
+        fetchImpl,
+      });
+      if (res.ok) {
+        return {
+          ok: true,
+          status: res.status,
+          data: {
+            totalProducts:
+              res.data?.totalResults ?? res.data?.products?.length ?? 0,
+          },
+        };
+      }
+      lastFailure = { ok: false, status: res.status, error: res.error };
+    }
+
+    // Auth and permission errors will not be fixed by trying another catalog
+    // API. Only the wrong-catalog errors should fall through.
+    if (
+      lastFailure.status === 401 ||
+      lastFailure.status === 403 ||
+      lastFailure.error?.isAuthRevoked
+    ) {
+      return lastFailure;
+    }
+  }
+
+  return lastFailure;
 }
 
 export async function createOrUpdateWixProduct(params: {
@@ -315,7 +419,7 @@ export async function createOrUpdateWixProduct(params: {
   currency: string;
   quantity: number;
   fetchImpl?: FetchLike;
-}): Promise<WixApiResult<{ productId: string }>> {
+}): Promise<WixApiResult<{ productId: string; variantId: string | null }>> {
   const isUpdate = Boolean(params.existingProductId);
   const path = isUpdate
     ? `/stores/v1/products/${encodeURIComponent(params.existingProductId!)}`
@@ -340,7 +444,7 @@ export async function createOrUpdateWixProduct(params: {
   };
 
   const res = await wixApiRequest<{
-    product?: { id?: string };
+    product?: { id?: string; variants?: Array<{ id?: string }> };
     id?: string;
   }>(path, {
     method: isUpdate ? "PATCH" : "POST",
@@ -367,7 +471,12 @@ export async function createOrUpdateWixProduct(params: {
     };
   }
 
-  return { ok: true, status: res.status, data: { productId } };
+  const variantId =
+    res.data?.product?.variants?.find(
+      (variant) => typeof variant?.id === "string" && variant.id.length > 0
+    )?.id ?? null;
+
+  return { ok: true, status: res.status, data: { productId, variantId } };
 }
 
 export async function addWixProductMedia(params: {
@@ -395,10 +504,22 @@ export async function updateWixInventory(params: {
   apiKey: string;
   siteId?: string | null;
   productId: string;
+  variantId: string;
   quantity: number;
   fetchImpl?: FetchLike;
 }): Promise<WixApiResult<Record<string, unknown>>> {
   const qty = Math.max(0, Math.floor(params.quantity));
+  if (!params.variantId || !params.variantId.trim()) {
+    return {
+      ok: false,
+      status: 400,
+      error: {
+        status: 400,
+        message:
+          "Wix product variant ID is required to update inventory. Re-publish the item or refresh the product from Wix.",
+      },
+    };
+  }
   return wixApiRequest<Record<string, unknown>>(
     `/stores/v2/inventoryItems/product/${encodeURIComponent(params.productId)}`,
     {
@@ -410,7 +531,7 @@ export async function updateWixInventory(params: {
           trackQuantity: true,
           variants: [
             {
-              variantId: "00000000-0000-0000-0000-000000000000",
+              variantId: params.variantId,
               inStock: qty > 0,
               quantity: qty,
             },
@@ -422,31 +543,120 @@ export async function updateWixInventory(params: {
   );
 }
 
+/**
+ * Hides a Wix product from the storefront without deleting it or its variants.
+ * Catalog v3 requires the current product revision in the PATCH body.
+ * Docs: GET /stores/v3/products/{productId}, then PATCH with
+ * { product: { id, revision, visible: false } }.
+ */
+export async function unpublishWixProduct(params: {
+  apiKey: string;
+  siteId?: string | null;
+  productId: string;
+  fetchImpl?: FetchLike;
+}): Promise<WixApiResult<{ productId: string; revision?: string }>> {
+  const productPath = `/stores/v3/products/${encodeURIComponent(params.productId)}`;
+  const current = await wixApiRequest<{
+    product?: { id?: string; revision?: string | number; visible?: boolean };
+  }>(productPath, {
+    method: "GET",
+    apiKey: params.apiKey,
+    siteId: params.siteId,
+    fetchImpl: params.fetchImpl,
+  });
+  if (!current.ok) {
+    return { ok: false, status: current.status, error: current.error };
+  }
+  const revision = current.data?.product?.revision;
+  if (revision === undefined || revision === null || String(revision).trim() === "") {
+    return {
+      ok: false,
+      status: current.status,
+      error: {
+        status: current.status,
+        message:
+          "Wix product revision is missing. The product could not be updated or hidden safely.",
+      },
+    };
+  }
+  const productId = current.data?.product?.id || params.productId;
+  const res = await wixApiRequest<{
+    product?: { id?: string; revision?: string | number; visible?: boolean };
+  }>(productPath, {
+    method: "PATCH",
+    apiKey: params.apiKey,
+    siteId: params.siteId,
+    body: {
+      product: {
+        id: productId,
+        revision: String(revision),
+        visible: false,
+      },
+    },
+    fetchImpl: params.fetchImpl,
+  });
+  if (!res.ok) {
+    return { ok: false, status: res.status, error: res.error };
+  }
+  return {
+    ok: true,
+    status: res.status,
+    data: {
+      productId: res.data?.product?.id || productId,
+      revision:
+        res.data?.product?.revision !== undefined
+          ? String(res.data.product.revision)
+          : String(revision),
+    },
+  };
+}
+
 export async function searchWixOrders(params: {
   apiKey: string;
   siteId?: string | null;
   limit?: number;
+  cursor?: string | null;
+  sinceIso?: string | null;
   fetchImpl?: FetchLike;
 }): Promise<WixApiResult<WixOrderRecord[]>> {
-  const res = await wixApiRequest<{ orders?: WixOrderRecord[] }>(
-    "/ecom/v1/orders/search",
-    {
-      method: "POST",
-      apiKey: params.apiKey,
-      siteId: params.siteId,
-      body: {
-        search: {
-          sort: [{ fieldName: "createdDate", order: "DESC" }],
-          cursorPaging: { limit: params.limit ?? 50 },
-        },
-      },
-      fetchImpl: params.fetchImpl,
-    }
-  );
+  const search: Record<string, unknown> = {
+    sort: [{ fieldName: "createdDate", order: "DESC" }],
+    cursorPaging: {
+      limit: Math.max(1, Math.min(100, params.limit ?? 50)),
+      ...(params.cursor ? { cursor: params.cursor } : {}),
+    },
+  };
+  if (params.sinceIso) {
+    // Use updatedDate so new orders, cancellations, and refunds are picked up.
+    search.filter = { updatedDate: { $gte: params.sinceIso } };
+  }
+  const res = await wixApiRequest<{
+    orders?: WixOrderRecord[];
+    metadata?: {
+      hasNext?: boolean;
+      cursors?: { next?: string };
+    };
+    pagingMetadata?: {
+      hasNext?: boolean;
+      cursors?: { next?: string };
+    };
+  }>("/ecom/v1/orders/search", {
+    method: "POST",
+    apiKey: params.apiKey,
+    siteId: params.siteId,
+    body: { search },
+    fetchImpl: params.fetchImpl,
+  });
   if (!res.ok) return { ok: false, status: res.status, error: res.error };
+  const paging = res.data?.metadata ?? res.data?.pagingMetadata;
+  const nextCursor = paging?.cursors?.next ?? null;
   return {
     ok: true,
     status: res.status,
     data: res.data?.orders ?? [],
+    pageInfo: {
+      nextCursor,
+      hasNext: Boolean(paging?.hasNext && nextCursor),
+    },
   };
 }
