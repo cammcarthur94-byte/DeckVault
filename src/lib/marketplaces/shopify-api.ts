@@ -107,18 +107,16 @@ export interface ShopifyOrderNode {
       };
     }>;
   };
-  refunds?: {
-    nodes: Array<{
-      id: string;
-      refundLineItems?: {
-        nodes: Array<{
-          quantity: number;
-          restockType?: string | null;
-          lineItem?: { id?: string; sku?: string | null } | null;
-        }>;
-      };
-    }>;
-  } | null;
+  refunds?: Array<{
+    id: string;
+    refundLineItems?: {
+      nodes: Array<{
+        quantity: number;
+        restockType?: string | null;
+        lineItem?: { id?: string; sku?: string | null } | null;
+      }>;
+    };
+  }> | null;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -1729,14 +1727,12 @@ export async function fetchShopifyOrders(
             }
           }
           refunds(first: 20) {
-            nodes {
-              id
-              refundLineItems(first: 50) {
-                nodes {
-                  quantity
-                  restockType
-                  lineItem { id sku }
-                }
+            id
+            refundLineItems(first: 50) {
+              nodes {
+                quantity
+                restockType
+                lineItem { id sku }
               }
             }
           }
