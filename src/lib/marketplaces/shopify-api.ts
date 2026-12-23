@@ -1465,7 +1465,8 @@ export async function updateShopifyCardProduct(
       resolvedInventoryItemId,
       input.locationId,
       input.availableQuantity,
-      fetchImpl
+      fetchImpl,
+      { verifyQuantity: true }
     );
     if (!inventoryRes.ok) {
       return {
@@ -1767,6 +1768,7 @@ export async function setShopifyInventoryQuantity(
   options?: {
     idempotencyKey?: string;
     expectedQuantity?: number | null;
+    verifyQuantity?: boolean;
   }
 ): Promise<
   ShopifyApiResult<{
@@ -2036,6 +2038,31 @@ export async function setShopifyInventoryQuantity(
       },
     };
   }
+
+  if (options?.verifyQuantity) {
+    const verify = await readShopifyInventoryState(
+      shopDomain,
+      accessToken,
+      inventoryItemId,
+      locationId,
+      fetchImpl
+    );
+    const observed =
+      verify.ok && verify.data?.levelExists ? verify.data.available : null;
+    if (!verify.ok || !verify.data || !verify.data.exists || observed !== safeQty) {
+      return {
+        ok: false,
+        error: {
+          status: 502,
+          code: "SHOPIFY_INVENTORY_VERIFY_ERROR",
+          message: `Shopify did not confirm the requested quantity of ${safeQty} (remote shows ${observed ?? "unknown"}). DeckLedger did not save the local quantity.`,
+          retryable: true,
+          ...(verify.error?.details ? { details: verify.error.details } : {}),
+        },
+      };
+    }
+  }
+
   return {
     ok: true,
     data: {

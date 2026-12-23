@@ -1,16 +1,39 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 /**
- * Tables whose direct client writes are blocked by migration 0026. Server
- * routes may still mutate them through explicit server operations, which this
- * wrapper routes to the service-role client after the route has authenticated
- * the tenant and checked the user's role.
+ * Tables whose direct client writes are blocked by migrations 0026-0028.
+ * Server routes may still mutate them through explicit server operations,
+ * which this wrapper routes to the service-role client after the route has
+ * authenticated the tenant and checked the user's role.
  */
 export const RESTRICTED_WRITE_TABLES = new Set([
   "orders",
-  "pick_lists",
-  "pick_batch_events",
+  "order_items",
   "inventory_items",
+  "inventory_movements",
+  "inventory_locations",
+  "inventory_item_locations",
+  "pick_lists",
+  "pick_list_items",
+  "pick_batch_orders",
+  "pick_batch_events",
+  "marketplace_connections",
+  "marketplace_credentials",
+  "marketplace_listings",
+  "marketplace_sync_jobs",
+  "marketplace_sync_logs",
+  "marketplace_publish_claims",
+  "ebay_business_policies",
+  "ebay_selling_profiles",
+  "inventory_imports",
+  "inventory_import_rows",
+  "inventory_merges",
+  "inventory_cost_lots",
+  "repricing_rules",
+  "repricing_logs",
+  "repricing_settings",
+  "background_jobs",
+  "order_fulfillments",
 ]);
 
 const WRITE_METHODS = new Set(["insert", "update", "upsert", "delete"]);

@@ -104,6 +104,14 @@ function withOwner<T>(
   return harness.withAuth({ role: "authenticated", userId }, fn);
 }
 
+// Fulfillment RPCs are service-role only. Server callers pass the verified
+// acting user ID, which the RPC validates against tenant membership and role.
+function withService<T>(
+  fn: (client: PoolClient) => Promise<T>
+): Promise<T> {
+  return harness.withAuth({ role: "service_role" }, fn);
+}
+
 describe("Phase 2 local vs marketplace fulfillment schema", () => {
   it("marks local shipping and avoids a second stock deduction after inbound sync", async () => {
     const owner = await createUser();
@@ -207,12 +215,12 @@ describe("Phase 2 local vs marketplace fulfillment schema", () => {
     });
 
     const claim = (key: string, userId: string) =>
-      withOwner(userId, (client) =>
+      withService((client) =>
         client.query<{ result: Record<string, unknown> }>(
           `select public.claim_order_fulfillment(
-             $1::uuid, $2::uuid, $3, 'USPS', 'TRACK-1', 'https://track.example.com/1', null
+             $1::uuid, $2::uuid, $3, 'USPS', 'TRACK-1', 'https://track.example.com/1', $4::uuid
            ) as result`,
-          [businessId, orderId, key]
+          [businessId, orderId, key, userId]
         )
       );
 
@@ -249,12 +257,12 @@ describe("Phase 2 local vs marketplace fulfillment schema", () => {
       code: "in_progress",
     });
 
-    const failed = await withOwner(owner, (client) =>
+    const failed = await withService((client) =>
       client.query<{ result: Record<string, unknown> }>(
         `select public.complete_order_fulfillment(
-           $1::uuid, $2::uuid, 'fulfill-key-0001', 'failed', null, 'Marketplace timed out', null
+           $1::uuid, $2::uuid, 'fulfill-key-0001', 'failed', null, 'Marketplace timed out', $3::uuid
          ) as result`,
-        [businessId, orderId]
+        [businessId, orderId, owner]
       )
     );
     expect(failed.rows[0].result).toMatchObject({ ok: true, status: "failed" });
@@ -279,12 +287,12 @@ describe("Phase 2 local vs marketplace fulfillment schema", () => {
       (retry.rows[0].result.fulfillment as { attempts: number }).attempts
     ).toBe(2);
 
-    const confirmed = await withOwner(owner, (client) =>
+    const confirmed = await withService((client) =>
       client.query<{ result: Record<string, unknown> }>(
         `select public.complete_order_fulfillment(
-           $1::uuid, $2::uuid, 'fulfill-key-0001', 'confirmed', 'PROVIDER-FUL-1', null, null
+           $1::uuid, $2::uuid, 'fulfill-key-0001', 'confirmed', 'PROVIDER-FUL-1', null, $3::uuid
          ) as result`,
-        [businessId, orderId]
+        [businessId, orderId, owner]
       )
     );
     expect(confirmed.rows[0].result).toMatchObject({
@@ -372,12 +380,12 @@ describe("Phase 2 local vs marketplace fulfillment schema", () => {
       externalOrderId: "EBAY-STALE-1",
     });
     const claim = () =>
-      withOwner(owner, (client) =>
+      withService((client) =>
         client.query<{ result: Record<string, unknown> }>(
           `select public.claim_order_fulfillment(
-             $1::uuid, $2::uuid, 'stale-key-0001', 'USPS', 'TRACK-STALE', null, null
+             $1::uuid, $2::uuid, 'stale-key-0001', 'USPS', 'TRACK-STALE', null, $3::uuid
            ) as result`,
-          [businessId, orderId]
+          [businessId, orderId, owner]
         )
       );
 
@@ -419,23 +427,23 @@ describe("Phase 2 local vs marketplace fulfillment schema", () => {
       marketplace: "square",
     });
 
-    const claimed = await withOwner(owner, (client) =>
+    const claimed = await withService((client) =>
       client.query<{ result: Record<string, unknown> }>(
         `select public.claim_order_fulfillment(
-           $1::uuid, $2::uuid, 'square-key-0001', 'FedEx', 'TRACK-SQ', null, null
+           $1::uuid, $2::uuid, 'square-key-0001', 'FedEx', 'TRACK-SQ', null, $3::uuid
          ) as result`,
-        [businessId, orderId]
+        [businessId, orderId, owner]
       )
     );
     expect(claimed.rows[0].result.ok).toBe(true);
 
-    const completed = await withOwner(owner, (client) =>
+    const completed = await withService((client) =>
       client.query<{ result: Record<string, unknown> }>(
         `select public.complete_order_fulfillment(
            $1::uuid, $2::uuid, 'square-key-0001', 'unsupported', null,
-           'Automatic marketplace fulfillment is not supported for square.', null
+           'Automatic marketplace fulfillment is not supported for square.', $3::uuid
          ) as result`,
-        [businessId, orderId]
+        [businessId, orderId, owner]
       )
     );
     expect(completed.rows[0].result).toMatchObject({

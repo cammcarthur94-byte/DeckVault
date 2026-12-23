@@ -30,6 +30,13 @@ function orderStatusRpcErrorResponse(error: { message?: string; code?: string })
   if (invalid) {
     return NextResponse.json({ error: invalid[1] || "Invalid status update." }, { status: 400 });
   }
+  const invalidTransition = message.match(/^invalid_transition:\s*(.*)$/i);
+  if (invalidTransition) {
+    return NextResponse.json(
+      { error: invalidTransition[1] || "Invalid status transition." },
+      { status: 409 }
+    );
+  }
   return NextResponse.json({ error: message }, { status: 500 });
 }
 

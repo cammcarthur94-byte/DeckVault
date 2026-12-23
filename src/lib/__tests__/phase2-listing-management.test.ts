@@ -190,6 +190,7 @@ describe("listing management remote helpers", () => {
       expect.objectContaining({
         existingListingId: "listing-1",
         overridePrice: 12,
+        overrideQuantity: 2,
         contentOverride: { title: "Pikachu Card" },
       })
     );

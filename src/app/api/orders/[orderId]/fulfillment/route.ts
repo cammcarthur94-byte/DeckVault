@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import { getValidEbayAccessToken } from "@/lib/marketplaces/credentials";
@@ -94,6 +95,13 @@ export async function POST(
   const supabase = await createSupabaseServerClient();
   if (!supabase) {
     return NextResponse.json({ error: "Supabase not configured." }, { status: 503 });
+  }
+  const admin = createSupabaseAdminClient();
+  if (!admin) {
+    return NextResponse.json(
+      { error: "Fulfillment service credentials are not configured." },
+      { status: 503 }
+    );
   }
 
   const businessId = tenant.activeBusiness.id;
@@ -211,7 +219,7 @@ export async function POST(
   }
 
   // Claim the idempotent request and persist tracking/pending state.
-  const { data: claimData, error: claimErr } = await supabase.rpc(
+  const { data: claimData, error: claimErr } = await admin.rpc(
     "claim_order_fulfillment",
     {
       p_business_id: businessId,
@@ -281,7 +289,7 @@ export async function POST(
   if (localErr || !local || local.error) {
     const localError =
       localErr?.message || local?.error || "Could not mark the order locally fulfilled.";
-    const { data: failedData } = await supabase.rpc("complete_order_fulfillment", {
+    const { data: failedData } = await admin.rpc("complete_order_fulfillment", {
       p_business_id: businessId,
       p_order_id: orderId,
       p_request_key: requestKey,
@@ -309,7 +317,7 @@ export async function POST(
 
   if (!supported) {
     const unsupportedMessage = `Automatic marketplace fulfillment is not supported for ${provider || "this marketplace"}. Tracking was saved and the order was marked locally fulfilled, but the marketplace was not contacted.`;
-    const { data: completeData, error: completeErr } = await supabase.rpc(
+    const { data: completeData, error: completeErr } = await admin.rpc(
       "complete_order_fulfillment",
       {
         p_business_id: businessId,
@@ -386,7 +394,7 @@ export async function POST(
   }
 
   const outcome = adapterResult.ok ? "confirmed" : "failed";
-  const { data: completeData, error: completeErr } = await supabase.rpc(
+  const { data: completeData, error: completeErr } = await admin.rpc(
     "complete_order_fulfillment",
     {
       p_business_id: businessId,

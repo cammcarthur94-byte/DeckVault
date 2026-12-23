@@ -21,6 +21,11 @@ vi.mock("@/lib/supabase/server", () => ({
     from: mocks.from,
   })),
 }));
+vi.mock("@/lib/supabase/admin", () => ({
+  createSupabaseAdminClient: vi.fn(() => ({
+    rpc: mocks.rpc,
+  })),
+}));
 vi.mock("@/lib/tenant/context", () => ({
   getTenantContext: vi.fn(async () => mocks.tenant),
 }));
@@ -487,6 +492,17 @@ describe("Phase 2 fulfillment route", () => {
       params: Promise.resolve({ orderId: ORDER_ID }),
     });
     expect(res.status).toBe(403);
+    expect(mocks.rpc).not.toHaveBeenCalled();
+  });
+
+  it("returns 503 when service-role credentials are unavailable for fulfillment RPCs", async () => {
+    setupFrom();
+    const adminModule = await import("@/lib/supabase/admin");
+    vi.mocked(adminModule.createSupabaseAdminClient).mockReturnValueOnce(null);
+    const res = await POST(jsonRequest(), {
+      params: Promise.resolve({ orderId: ORDER_ID }),
+    });
+    expect(res.status).toBe(503);
     expect(mocks.rpc).not.toHaveBeenCalled();
   });
 });

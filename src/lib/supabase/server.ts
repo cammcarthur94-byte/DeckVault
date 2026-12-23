@@ -30,8 +30,8 @@ export async function createSupabaseServerClient() {
     },
   });
 
-  // Restricted tables (orders, pick_lists, pick_batch_events, inventory_items)
-  // reject direct client writes. Server routes that already authenticated and
-  // authorized the request route those writes to the service-role client.
+  // Restricted server-managed tables reject direct client writes. Server
+  // routes that already authenticated and authorized the request route those
+  // writes to the service-role client.
   return wrapClientForRestrictedWrites(userClient, createSupabaseAdminClient);
 }

@@ -123,8 +123,10 @@ function makeSyncFake() {
 describe("Shopify listing quantity sync regression", () => {
   it("pushes a new quantity with compare-and-swap and updates the listing", async () => {
     const fake = makeSyncFake();
+    let remoteQuantity = 5;
     const { fetchImpl, calls } = makeFetch((call) => {
-      if (call.query.includes("InventoryItemState")) return inventoryState(5);
+      if (call.query.includes("InventoryItemState")) return inventoryState(remoteQuantity);
+      remoteQuantity = 3;
       return inventorySetSuccess();
     });
 
@@ -424,6 +426,7 @@ describe("Shopify listing update regression", () => {
   };
 
   function updateFetch(setResponse: () => Response) {
+    let currentQuantity = 0;
     return makeFetch((call) => {
       if (call.query.includes("GetProductWithVariant")) {
         return jsonResponse({
@@ -474,8 +477,16 @@ describe("Shopify listing update regression", () => {
           },
         });
       }
-      if (call.query.includes("InventoryItemState")) return inventoryState(0);
-      return setResponse();
+      if (call.query.includes("InventoryItemState")) return inventoryState(currentQuantity);
+      const response = setResponse();
+      if (call.query.includes("SetCardInventory") && response.status === 200) {
+        const input = call.variables.input as
+          | { quantities?: Array<{ quantity?: number }> }
+          | undefined;
+        const next = input?.quantities?.[0]?.quantity;
+        if (typeof next === "number") currentQuantity = next;
+      }
+      return response;
     });
   }
 

@@ -478,8 +478,10 @@ describe("real PostgreSQL inventory integrity", () => {
       [listingA, businessA, connectionA, itemA]
     );
 
+    // Publish claims are server-managed; server operations write as service_role
+    // while tenant reads remain scoped by RLS.
     const insertClaim = (idempotencyKey: string) =>
-      harness.withAuth({ role: "authenticated", userId: ownerA }, (client) =>
+      harness.withAuth({ role: "service_role" }, (client) =>
         client.query<{ id: string }>(
           `insert into public.marketplace_publish_claims
             (business_id, connection_id, provider, marketplace_id, inventory_item_id,

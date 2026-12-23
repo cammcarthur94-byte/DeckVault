@@ -336,4 +336,69 @@ describe("Shopify inventorySetQuantities 2026-04 contract", () => {
     expect(setCalls).toHaveLength(2);
     expect(setCalls[0].variables.idempotencyKey).toBe(setCalls[1].variables.idempotencyKey);
   });
+
+  it("verifies the remote quantity after a successful mutation when requested", async () => {
+    let stateReads = 0;
+    const { fetchImpl, calls } = makeFetch((call) => {
+      if (call.query.includes("InventoryItemState")) {
+        stateReads += 1;
+        return stateResponse({ level: { quantity: stateReads === 1 ? 5 : 4 } });
+      }
+      return jsonResponse({
+        data: {
+          inventorySetQuantities: {
+            inventoryAdjustmentGroup: { createdAt: "2026-12-23T00:00:00Z", reason: "correction" },
+            userErrors: [],
+          },
+        },
+      });
+    });
+
+    const res = await setShopifyInventoryQuantity(
+      "test.myshopify.com",
+      "token",
+      "gid://shopify/InventoryItem/1",
+      "gid://shopify/Location/1",
+      4,
+      fetchImpl,
+      { verifyQuantity: true }
+    );
+
+    expect(res.ok).toBe(true);
+    expect(res.data?.quantity).toBe(4);
+    expect(calls).toHaveLength(3);
+    expect(calls[2].query).toContain("InventoryItemState");
+  });
+
+  it("fails without reporting success when Shopify does not confirm the requested quantity", async () => {
+    let stateReads = 0;
+    const { fetchImpl } = makeFetch((call) => {
+      if (call.query.includes("InventoryItemState")) {
+        stateReads += 1;
+        return stateResponse({ level: { quantity: stateReads === 1 ? 5 : 2 } });
+      }
+      return jsonResponse({
+        data: {
+          inventorySetQuantities: {
+            inventoryAdjustmentGroup: { createdAt: "2026-12-23T00:00:00Z", reason: "correction" },
+            userErrors: [],
+          },
+        },
+      });
+    });
+
+    const res = await setShopifyInventoryQuantity(
+      "test.myshopify.com",
+      "token",
+      "gid://shopify/InventoryItem/1",
+      "gid://shopify/Location/1",
+      4,
+      fetchImpl,
+      { verifyQuantity: true }
+    );
+
+    expect(res.ok).toBe(false);
+    expect(res.error?.code).toBe("SHOPIFY_INVENTORY_VERIFY_ERROR");
+    expect(res.error?.message).toContain("did not save the local quantity");
+  });
 });

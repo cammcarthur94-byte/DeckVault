@@ -1436,35 +1436,37 @@ export async function transitionPickList(
     return { ok: true, status: "packed", listStatus: "packed" };
   }
 
-  // register_print: printing and reprinting only record print metadata.
-  // They never change picking status, item state, fulfillment, or orders.
-  const nextStatus = currentStatus;
-  const printCount = Number(list.print_count ?? 0) + 1;
-  const { error: printErr } = await supabase
-    .from("pick_lists")
-    .update({ printed_at: now, print_count: printCount })
-    .eq("id", list.id)
-    .eq("business_id", params.businessId);
-  if (printErr) {
-    return { ok: false, status: 500, error: printErr.message };
+  // register_print: printing and reprinting only record print metadata through
+  // one atomic database transaction. They never change picking status, item
+  // state, fulfillment, or orders.
+  const { data: printData, error: printErr } = await supabase.rpc(
+    "register_pick_list_print_atomic",
+    {
+      p_business_id: params.businessId,
+      p_pick_list_id: list.id,
+      p_actor_id: params.userId,
+    }
+  );
+  const printResult = (printData ?? null) as {
+    ok?: boolean;
+    error?: string;
+    printCount?: number;
+  } | null;
+  if (printErr || !printResult || printResult.ok === false) {
+    return {
+      ok: false,
+      status: printErr ? 500 : 404,
+      error:
+        printErr?.message ||
+        printResult?.error ||
+        "Could not register the pick list print.",
+    };
   }
-  await writePickEvent(supabase, {
-    businessId: params.businessId,
-    pickListId: list.id,
-    userId: params.userId,
-    action: "register_print",
-    details: {
-      batchNumber: batchLabel,
-      printCount,
-      startedPicking: false,
-      status: nextStatus,
-      trigger: "print",
-    },
-  });
+  const printCount = Number(printResult.printCount ?? Number(list.print_count ?? 0) + 1);
   return {
     ok: true,
-    status: nextStatus,
-    listStatus: nextStatus,
+    status: currentStatus,
+    listStatus: currentStatus,
     printCount,
   };
 }

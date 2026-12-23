@@ -294,6 +294,7 @@ export async function publishRemoteListing(
             ? "DRAFT"
             : "ACTIVE",
         overridePrice: patch.price,
+        overrideQuantity: patch.quantity,
         existingListingId: listingId,
         preclaimedListingId: listingId,
         contentOverride: { title: patch.title },
@@ -451,6 +452,7 @@ export async function updateRemoteListing(
       {
         status: asString(listing.status) === "draft" ? "DRAFT" : "ACTIVE",
         overridePrice: patch.price,
+        overrideQuantity: patch.quantity,
         existingListingId: asString(listing.id),
         contentOverride: { title: patch.title },
       }

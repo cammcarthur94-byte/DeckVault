@@ -175,6 +175,49 @@ function setup(overrides: Record<string, Array<Record<string, unknown>>> = {}) {
         name: "idx_pick_batch_orders_one_active_order",
       },
     ],
+    rpc: (fn, args, tables) => {
+      if (fn !== "register_pick_list_print_atomic") {
+        return { data: null, error: { message: `unexpected RPC ${fn}` } };
+      }
+      const list = tables.pick_lists.find(
+        (row) =>
+          row.id === args.p_pick_list_id &&
+          row.business_id === args.p_business_id
+      );
+      if (!list) {
+        return { data: { ok: false, error: "Pick list not found." }, error: null };
+      }
+      const printCount = Number(list.print_count ?? 0) + 1;
+      const now = new Date().toISOString();
+      list.print_count = printCount;
+      list.printed_at = now;
+      tables.pick_batch_events.push({
+        id: `pick_batch_events-${tables.pick_batch_events.length + 1}`,
+        business_id: args.p_business_id,
+        pick_list_id: args.p_pick_list_id,
+        action: "register_print",
+        details: {
+          batchNumber: list.batch_number || list.name || list.id,
+          printCount,
+          startedPicking: false,
+          status: list.status,
+          trigger: "print",
+          initiatedBy: args.p_actor_id,
+          initiatedByType: "user",
+        },
+        performed_by: args.p_actor_id,
+        created_at: now,
+      });
+      return {
+        data: {
+          ok: true,
+          status: list.status,
+          listStatus: list.status,
+          printCount,
+        },
+        error: null,
+      };
+    },
   });
   return fake;
 }

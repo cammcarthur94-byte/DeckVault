@@ -712,6 +712,7 @@ export async function publishInventoryItemToShopify(
   options: {
     status?: "ACTIVE" | "DRAFT";
     overridePrice?: number | null;
+    overrideQuantity?: number | null;
     locationId?: string | null;
     existingListingId?: string | null;
     preclaimedListingId?: string | null;
@@ -759,6 +760,7 @@ async function publishInventoryItemToShopifyUnlocked(
   options: {
     status?: "ACTIVE" | "DRAFT";
     overridePrice?: number | null;
+    overrideQuantity?: number | null;
     locationId?: string | null;
     existingListingId?: string | null;
     preclaimedListingId?: string | null;
@@ -843,6 +845,16 @@ async function publishInventoryItemToShopifyUnlocked(
     ),
     options.contentOverride
   );
+
+  if (options.overrideQuantity !== undefined && options.overrideQuantity !== null) {
+    if (
+      !Number.isFinite(options.overrideQuantity) ||
+      options.overrideQuantity < 0
+    ) {
+      return { ok: false, error: "Listing quantity must be a non-negative number." };
+    }
+    payload.availableQuantity = Math.floor(options.overrideQuantity);
+  }
 
   // Deduplication check: query all rows for this exact (connection_id, inventory_item_id)
   // without .maybeSingle() so pre-existing duplicate rows never cause null fallback.
@@ -2298,7 +2310,7 @@ export async function syncShopifyListingQuantity(
     locId,
     safeQty,
     params.fetchImpl,
-    { expectedQuantity: baselineQuantity }
+    { expectedQuantity: baselineQuantity, verifyQuantity: true }
   );
   if (!res.ok) {
     if (res.error?.code === "SHOPIFY_INVENTORY_CONFLICT") {
