@@ -1,0 +1,58 @@
+name: Database backup
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: database-backup
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+      BACKUP_ENCRYPTION_KEY: ${{ secrets.BACKUP_ENCRYPTION_KEY }}
+      BACKUP_WORK_DIR: ${{ runner.temp }}/deckledger-db-backup
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Check backup secrets
+        shell: bash
+        run: |
+          if [ -z "${SUPABASE_DB_URL:-}" ]; then
+            echo "::error::Missing GitHub Actions secret SUPABASE_DB_URL."
+            exit 1
+          fi
+          if [ -z "${BACKUP_ENCRYPTION_KEY:-}" ]; then
+            echo "::error::Missing GitHub Actions secret BACKUP_ENCRYPTION_KEY."
+            exit 1
+          fi
+          if [ "${#BACKUP_ENCRYPTION_KEY}" -lt 32 ]; then
+            echo "::error::BACKUP_ENCRYPTION_KEY must be at least 32 characters."
+            exit 1
+          fi
+
+      - name: Pull PostgreSQL 17 tools
+        run: docker pull postgres:17
+
+      - name: Create and verify encrypted backup
+        shell: bash
+        run: |
+          bash scripts/database-backup.sh backup "$BACKUP_WORK_DIR"
+          bash scripts/database-backup.sh verify "$BACKUP_WORK_DIR"
+
+      - name: Upload encrypted backup
+        uses: actions/upload-artifact@v4
+        with:
+          name: deckledger-db-backup-${{ github.run_id }}
+          path: ${{ runner.temp }}/deckledger-db-backup/
+          retention-days: 90
+          if-no-files-found: error

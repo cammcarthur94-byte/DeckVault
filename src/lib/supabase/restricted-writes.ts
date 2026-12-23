@@ -39,6 +39,13 @@ export const RESTRICTED_WRITE_TABLES = new Set([
 const WRITE_METHODS = new Set(["insert", "update", "upsert", "delete"]);
 
 /**
+ * Tables that contain encrypted server-side secrets. Browser roles have no
+ * SELECT policy or table privilege, so reads in authenticated server routes
+ * must use the service-role client after the route checks tenant access.
+ */
+export const SERVER_ONLY_READ_TABLES = new Set(["marketplace_credentials"]);
+
+/**
  * Wraps a user-scoped Supabase server client so writes to restricted tables
  * use the admin client when it is available. If the admin client is blocked
  * or unavailable (for example in preview against production), the original
@@ -62,12 +69,14 @@ export function wrapClientForRestrictedWrites<T extends SupabaseClient>(
         return (table: string) => {
           const userBuilder = target.from(table as never);
           if (!RESTRICTED_WRITE_TABLES.has(table)) return userBuilder;
+          const routeReadsToAdmin = SERVER_ONLY_READ_TABLES.has(table);
 
           return new Proxy(userBuilder, {
             get(builderTarget, builderProp, builderReceiver) {
               if (
                 typeof builderProp === "string" &&
-                WRITE_METHODS.has(builderProp)
+                (WRITE_METHODS.has(builderProp) ||
+                  (routeReadsToAdmin && builderProp === "select"))
               ) {
                 return (...args: unknown[]) => {
                   const admin = resolveAdmin();

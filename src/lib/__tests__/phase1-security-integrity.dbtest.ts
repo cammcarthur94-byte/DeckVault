@@ -250,13 +250,33 @@ describe("Phase 1 second-audit security regressions", () => {
           )
         )
       ).rejects.toMatchObject({ code: "42501" });
+    }
 
+    for (const table of lockedTables.filter(
+      (name) => name !== "marketplace_credentials"
+    )) {
       await expect(
         harness.withAuth({ role: "authenticated", userId: owner }, (client) =>
           client.query(`select count(*)::integer as count from public.${table}`)
         )
       ).resolves.toBeTruthy();
     }
+
+    // Browser roles must never read encrypted marketplace credentials.
+    await expect(
+      harness.withAuth({ role: "authenticated", userId: owner }, (client) =>
+        client.query(
+          "select count(*)::integer as count from public.marketplace_credentials"
+        )
+      )
+    ).rejects.toMatchObject({ code: "42501" });
+    await expect(
+      harness.withAuth({ role: "anon", userId: null }, (client) =>
+        client.query(
+          "select count(*)::integer as count from public.marketplace_credentials"
+        )
+      )
+    ).rejects.toMatchObject({ code: "42501" });
 
     // Service-role writes remain available for server-side operations.
     const locationId = randomUUID();

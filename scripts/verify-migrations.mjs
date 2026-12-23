@@ -11,6 +11,7 @@ const requiredMigration = "0015_saas_production_infrastructure.sql";
 const correctiveMigration = "0016_critical_security_and_quota_fixes.sql";
 const cronMigration = "0018_supabase_cron_scheduler.sql";
 const cronSecurityMigration = "0019_cron_security_hardening.sql";
+const credentialAccessMigration = "0029_restrict_marketplace_credential_reads.sql";
 const seenVersions = new Map();
 
 if (entries.length === 0) {
@@ -147,6 +148,23 @@ if (!entries.includes(cronSecurityMigration)) {
   }
   if (/Bearer\s+[A-Za-z0-9._-]{12,}/i.test(sql)) {
     errors.push(`${cronSecurityMigration} appears to contain a hardcoded bearer credential.`);
+  }
+}
+
+if (!entries.includes(credentialAccessMigration)) {
+  errors.push(`Missing required credential access migration: ${credentialAccessMigration}`);
+} else {
+  const sql = await fs.readFile(path.join(migrationsDir, credentialAccessMigration), "utf8");
+  const requiredSnippets = [
+    "alter table public.marketplace_credentials enable row level security",
+    "drop policy if exists %I on public.marketplace_credentials",
+    "revoke all on table public.marketplace_credentials from public, anon, authenticated",
+    "grant all on table public.marketplace_credentials to service_role",
+  ];
+  for (const snippet of requiredSnippets) {
+    if (!sql.toLowerCase().includes(snippet.toLowerCase())) {
+      errors.push(`${credentialAccessMigration} is missing required statement: ${snippet}`);
+    }
   }
 }
 

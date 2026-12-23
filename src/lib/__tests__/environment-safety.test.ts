@@ -125,6 +125,53 @@ describe("restricted table server write routing", () => {
     expect(userFake.tables.customers.map((r) => r.id)).toContain("customer-1");
   });
 
+  it("routes credential reads to admin while keeping credentials hidden from the user client", async () => {
+    const userFake = createFakeSupabase({
+      tables: {
+        marketplace_credentials: [
+          { id: "user-credential", business_id: "biz-1" },
+        ],
+      },
+    });
+    const adminFake = createFakeSupabase({
+      tables: {
+        marketplace_credentials: [
+          { id: "admin-credential", business_id: "biz-1" },
+        ],
+      },
+    });
+
+    const wrapped = wrapClientForRestrictedWrites(
+      userFake.client,
+      () => adminFake.client
+    );
+
+    const read = await wrapped
+      .from("marketplace_credentials")
+      .select("id")
+      .eq("business_id", "biz-1")
+      .maybeSingle();
+    expect((read.data as { id: string } | null)?.id).toBe("admin-credential");
+
+    const directUserRead = await userFake.client
+      .from("marketplace_credentials")
+      .select("id");
+    expect((directUserRead.data as Array<{ id: string }>).map((r) => r.id)).toEqual([
+      "user-credential",
+    ]);
+  });
+
+  it("fails closed for credential reads when no admin client is available", async () => {
+    const userFake = createFakeSupabase({
+      tables: { marketplace_credentials: [] },
+    });
+    const wrapped = wrapClientForRestrictedWrites(userFake.client, () => null);
+    const read = await wrapped
+      .from("marketplace_credentials")
+      .select("id");
+    expect(read.data).toEqual([]);
+  });
+
   it("falls back to the user client when no admin client is available", async () => {
     const userFake = createFakeSupabase({ tables: { pick_lists: [] } });
     const wrapped = wrapClientForRestrictedWrites(userFake.client, () => null);

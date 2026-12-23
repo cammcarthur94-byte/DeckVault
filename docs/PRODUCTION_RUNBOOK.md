@@ -45,32 +45,67 @@ curl -i "https://<app-url>/api/health?mode=live"
 
 `/api/health` must return HTTP 200, `ready: true`, `supabase.schemaReady: true`, and empty `missingTables`.
 
+Migration history rule: `supabase_migrations.schema_migrations` must use the exact filename version prefixes from `supabase/migrations/` (for example `0020`, not a timestamp). Production history was reconciled through `0029` without rerunning migrations; the pre-reconcile metadata snapshot is in `supabase_migrations.schema_migrations_pre_phase1_reconcile`. Before any future migration, confirm `npx supabase migration list` shows no pending local versions that already exist in the database.
+
 ## 3. Backups
 
-Supabase hosted projects: enable Point-in-Time Recovery (PITR) on the production project and confirm the backup retention window in the Supabase dashboard (Database > Backups).
+Paid Supabase backups and Point-in-Time Recovery (PITR) are not active on the current plan (`pitr_enabled: false`; the backup schedule endpoint returns HTTP 402). Do not rely on Supabase-managed backups until paid PITR is enabled.
 
-Before applying migrations or a risky release, take a manual logical backup:
+The independent backup path is `.github/workflows/database-backup.yml`. It runs daily at 03:17 UTC and can be started manually with `workflow_dispatch`. The workflow:
+
+1. Dumps the production database with PostgreSQL 17 `pg_dump --format=custom --no-owner --no-privileges`.
+2. Records key table and migration-history row counts (counts only; no customer data).
+3. Encrypts the dump with OpenSSL AES-256-CBC and PBKDF2, then deletes the plaintext dump.
+4. Writes a SHA-256 checksum.
+5. Decrypts into a temporary PostgreSQL 17 container, restores the `public` and `supabase_migrations` schemas, and compares every recorded row count.
+6. Uploads only the encrypted archive, checksum, and count file as a GitHub Actions artifact. Artifacts are stored by GitHub, separate from Supabase, and expire after 90 days.
+
+Required GitHub Actions repository secrets:
+
+- `SUPABASE_DB_URL` — production PostgreSQL connection string from Supabase Dashboard > Connect. Use the direct connection or session pooler, not the transaction pooler. Include `sslmode=require`.
+- `BACKUP_ENCRYPTION_KEY` — at least 32 random characters. Keep an offline copy in a password manager; without it the backup cannot be restored.
+
+Set the secrets with GitHub CLI (never paste values into source files or chat):
 
 ```bash
-pg_dump "$SUPABASE_DB_URL" --format=custom --no-owner --no-privileges \
-  --file="deckledger-backup-$(date -u +%Y%m%dT%H%M%SZ).dump"
+gh secret set SUPABASE_DB_URL --repo cammcarthur94-byte/DeckVault
+gh secret set BACKUP_ENCRYPTION_KEY --repo cammcarthur94-byte/DeckVault
 ```
 
-Store the dump in encrypted storage outside the app repository. Never commit dumps or credentials. For storage buckets (`card-scans`, `avatars`), confirm Supabase Storage backup or replicate required objects separately; `pg_dump` does not back up object bytes.
+Run and verify a backup before the next production change:
+
+```bash
+gh workflow run database-backup.yml --repo cammcarthur94-byte/DeckVault
+gh run watch --repo cammcarthur94-byte/DeckVault
+```
+
+The workflow must finish green before calling backups operational. Download the artifact and copy it to offline encrypted storage for retention past 90 days. Never commit dumps, keys, or connection strings.
+
+For storage buckets (`card-scans`, `avatars`), replicate objects separately; `pg_dump` does not back up object bytes. A full Supabase restore drill into a separate Supabase project is still required before accepting real customer data if object storage or Auth settings must also be recovered.
 
 ## 4. Restore
 
 1. Stop writes by putting the app in maintenance mode or pausing the deployment.
-2. Restore the database to a new Supabase project or a clean database first when possible:
+2. Download the latest `deckledger-db-backup-<run-id>` artifact from GitHub Actions. Verify the checksum and decrypt it offline in a private temporary directory:
+
+   ```bash
+   sha256sum -c deckledger-backup.dump.enc.sha256
+   openssl enc -d -aes-256-cbc -pbkdf2 -md sha256 \
+     -pass env:BACKUP_ENCRYPTION_KEY \
+     -in deckledger-backup.dump.enc \
+     -out deckledger-backup.dump
+   ```
+
+3. Restore the database to a new Supabase project or a clean database first when possible:
 
    ```bash
    pg_restore --no-owner --no-privileges --dbname="$SUPABASE_DB_URL" \
-     deckledger-backup-<timestamp>.dump
+     deckledger-backup.dump
    ```
 
-3. Confirm tables, RLS policies, functions, and storage buckets exist. Apply any missing migrations with `npx supabase db push`.
-4. Validate with `npm run verify:migrations`, then check `/api/health` for `ready: true`.
-5. Run a controlled smoke test: sign in, open Dashboard, confirm scan quota display in Settings, and verify cron endpoints with `CRON_SECRET` in a staging environment before enabling traffic.
+4. Confirm tables, RLS policies, functions, storage buckets, and row counts match `expected-counts.txt`. Replicate storage objects separately when needed. Apply any missing migrations with `npx supabase db push`.
+5. Validate with `npm run verify:migrations`, then check `/api/health` for `ready: true`.
+6. Run a controlled smoke test: sign in, open Dashboard, confirm scan quota display in Settings, and verify cron endpoints with `CRON_SECRET` in a staging environment before enabling traffic.
 
 For hosted PITR, use Supabase Dashboard > Database > Backups to restore to a point in time, then repoint environment variables if a new project is created.
 
@@ -173,12 +208,12 @@ limit 100;
 
 ## 8. Production-readiness checklist
 
-- [ ] Migrations 0001–0019 applied; migration history is aligned in `supabase_migrations.schema_migrations`; `npm run verify:migrations` passes; `/api/health` is 200 with `ready: true`.
+- [ ] Migrations 0001–0029 applied; migration history is aligned in `supabase_migrations.schema_migrations`; `npm run verify:migrations` passes; `/api/health` is 200 with `ready: true`.
 - [ ] Production env vars set, including `DEFAULT_MONTHLY_SCAN_QUOTA` and `CRON_SECRET`; secrets not committed.
 - [ ] Supabase Vault contains `deckledger_app_url` and `deckledger_cron_secret`; neither value is in source or SQL.
 - [ ] Supabase Cron shows both jobs scheduled; `cron.job_run_details` has successful runs; `cron_execution_log` shows HTTP 200 for scan jobs and marketplace sync.
 - [ ] Vercel Cron schedules are absent and no second scheduler is active.
-- [ ] Backup/PITR confirmed and a pre-launch restore drill recorded.
+- [ ] `database-backup.yml` secrets set, at least one scheduled or manual run is green, encrypted artifact copied to offline storage, and restore drill recorded.
 - [ ] CI passes: migration verification, TypeScript, ESLint, tests, production build.
 - [ ] Scan quota and rate-limit behavior verified in staging, including retry idempotency.
 - [ ] Settings shows real plan/quota usage and no misleading billing claims.
@@ -189,8 +224,8 @@ limit 100;
 
 ## 9. Known launch blockers / prerequisites
 
-- Hosted Supabase project must have migrations through 0019 applied and recorded in `supabase_migrations.schema_migrations`. Use `npx supabase db push` for future migrations.
-- Production backups/PITR and storage backup policy must be enabled in Supabase/Vercel before real customer data is accepted.
+- Hosted Supabase project must have migrations through 0029 applied and recorded in `supabase_migrations.schema_migrations` using the repository filename versions. Use `npx supabase db push` for future migrations.
+- Production backups: paid Supabase PITR is unavailable on the current plan. The encrypted GitHub Actions backup workflow must run green and artifacts must be copied offline before real customer data is accepted. Supabase Storage object backup policy still needs a separate verified copy.
 - A real billing provider integration is out of scope and not configured; paid plans remain inactive until entitlements and webhook billing are implemented.
 - Multi-instance rate limits require migrations 0015/0016 and a configured server-side `SUPABASE_SECRET_KEY` (or `SUPABASE_SERVICE_ROLE_KEY`); memory fallback is single-instance only.
 - Supabase Cron is not operational until both Vault secrets exist, migrations 0018 and 0019 are applied, both scheduled runs return HTTP 200 in `cron_execution_log`, and `vercel.json` has no cron schedules.
