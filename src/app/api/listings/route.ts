@@ -202,6 +202,11 @@ export async function POST(request: Request) {
 
   const createdIds: string[] = [];
   const skipped: string[] = [];
+  const failedDrafts: Array<{
+    inventoryItemId: string;
+    sku: string;
+    error: string;
+  }> = [];
 
   // Reuse an existing row for this inventory item + connection instead of
   // creating another draft/placeholder. One canonical listing per item/account.
@@ -265,7 +270,7 @@ export async function POST(request: Request) {
 
     let listingId: string | null = null;
     if (existing) {
-      const { data: updated } = await supabase
+      const { data: updated, error: updateErr } = await supabase
         .from("marketplace_listings")
         .update({
           sku: item.sku,
@@ -279,7 +284,15 @@ export async function POST(request: Request) {
         .eq("business_id", tenant.activeBusiness.id)
         .select("id")
         .single();
-      listingId = updated?.id ?? null;
+      if (updateErr || !updated) {
+        failedDrafts.push({
+          inventoryItemId: item.id,
+          sku: item.sku,
+          error: updateErr?.message || "Draft listing could not be updated.",
+        });
+        continue;
+      }
+      listingId = updated.id;
     } else {
       const { data: listing, error: insErr } = await supabase
         .from("marketplace_listings")
@@ -296,7 +309,15 @@ export async function POST(request: Request) {
         })
         .select("id")
         .single();
-      if (!insErr && listing) listingId = listing.id;
+      if (insErr || !listing) {
+        failedDrafts.push({
+          inventoryItemId: item.id,
+          sku: item.sku,
+          error: insErr?.message || "Draft listing could not be created.",
+        });
+        continue;
+      }
+      listingId = listing.id;
     }
 
     if (listingId) {
@@ -305,16 +326,24 @@ export async function POST(request: Request) {
         await supabase
           .from("inventory_items")
           .update({ listing_status: "draft" })
-          .eq("id", item.id);
+          .eq("id", item.id)
+          .eq("business_id", tenant.activeBusiness.id);
       }
     }
   }
 
+  const status =
+    failedDrafts.length === 0 ? 201 : createdIds.length > 0 ? 207 : 500;
   return NextResponse.json(
     {
       createdCount: createdIds.length,
+      draftListingIds: createdIds,
       skipped,
+      failedDrafts,
+      ...(failedDrafts.length > 0 && createdIds.length === 0
+        ? { error: failedDrafts[0]?.error || "Draft listings could not be created." }
+        : {}),
     },
-    { status: 201 }
+    { status }
   );
 }

@@ -686,7 +686,8 @@ describe("Shopify order processing inventory safety", () => {
       connectionId: "conn-shop",
       order,
     });
-    expect(failed.ok).toBe(true);
+    expect(failed.ok).toBe(false);
+    expect(failed.error).toContain("simulated stock failure");
     expect(failed.stockRestored).toBe(0);
     expect(fake.tables.inventory_items[0].quantity).toBe(3);
     expect(fake.tables.orders[0].stock_restored).toBe(false);

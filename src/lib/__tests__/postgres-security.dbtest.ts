@@ -94,25 +94,23 @@ describe("real PostgreSQL permission security", () => {
       );
     await expect(anonInsert()).rejects.toMatchObject({ code: "42501" });
 
-    const updateResult = await harness.withAuth(
-      { role: "anon", userId: null },
-      (client) =>
+    await expect(
+      harness.withAuth({ role: "anon", userId: null }, (client) =>
         client.query(
           "update public.inventory_items set quantity = 999 where id = $1::uuid",
           [itemId]
         )
-    );
-    expect(updateResult.rowCount).toBe(0);
+      )
+    ).rejects.toMatchObject({ code: "42501" });
 
-    const deleteResult = await harness.withAuth(
-      { role: "anon", userId: null },
-      (client) =>
+    await expect(
+      harness.withAuth({ role: "anon", userId: null }, (client) =>
         client.query(
           "delete from public.inventory_items where id = $1::uuid",
           [itemId]
         )
-    );
-    expect(deleteResult.rowCount).toBe(0);
+      )
+    ).rejects.toMatchObject({ code: "42501" });
 
     const anonSelect = await harness.withAuth(
       { role: "anon", userId: null },
@@ -307,24 +305,22 @@ describe("real PostgreSQL permission security", () => {
     );
     expect(visible).toEqual({ inventory: 0, entitlements: 0, usage: 0 });
 
-    const updateResult = await harness.withAuth(
-      { role: "authenticated", userId: ownerB },
-      (client) =>
+    await expect(
+      harness.withAuth({ role: "authenticated", userId: ownerB }, (client) =>
         client.query(
           "update public.inventory_items set quantity = 99 where id = $1::uuid",
           [itemA]
         )
-    );
-    expect(updateResult.rowCount).toBe(0);
+      )
+    ).rejects.toMatchObject({ code: "42501" });
 
-    const deleteResult = await harness.withAuth(
-      { role: "authenticated", userId: ownerB },
-      (client) =>
+    await expect(
+      harness.withAuth({ role: "authenticated", userId: ownerB }, (client) =>
         client.query("delete from public.inventory_items where id = $1::uuid", [
           itemA,
         ])
-    );
-    expect(deleteResult.rowCount).toBe(0);
+      )
+    ).rejects.toMatchObject({ code: "42501" });
 
     await expect(
       harness.withAuth({ role: "authenticated", userId: ownerB }, (client) =>

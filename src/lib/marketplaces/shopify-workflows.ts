@@ -2426,10 +2426,48 @@ export async function processShopifyOrderPayload(
   };
 }
 
+const ORDER_SYNC_OVERLAP_MS = 5 * 60 * 1000;
+const DEFAULT_ORDER_LOOKBACK_MS = 30 * 24 * 60 * 60 * 1000;
+
+function parseSyncTime(value: unknown): number | null {
+  if (typeof value !== "string" || !value.trim()) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
 /**
- * Polls Shopify orders and processes each through the central inventory engine.
- * Deduplicates by order event + external order ID, and restores stock for
- * cancellations/refunds according to their actual restock effect.
+ * Uses the stored order cursor when present, falls back to the last successful
+ * sync (with a conservative first-run lookback), and overlaps by 5 minutes so
+ * late updates and refunds are recovered without skipping missed orders.
+ */
+function resolveShopifyOrderSyncSince(
+  connection: Record<string, unknown>
+): { sinceIso: string; source: string } {
+  const settings = (connection.settings ?? {}) as Record<string, unknown>;
+  const nowMs = Date.now();
+  const cursorMs = parseSyncTime(settings.ordersSyncSince);
+  if (cursorMs !== null) {
+    return {
+      sinceIso: new Date(cursorMs - ORDER_SYNC_OVERLAP_MS).toISOString(),
+      source: "ordersSyncSince",
+    };
+  }
+  const legacyMs =
+    parseSyncTime(connection.last_successful_sync_at) ??
+    parseSyncTime(connection.last_synced_at);
+  const initialMs = nowMs - DEFAULT_ORDER_LOOKBACK_MS;
+  const chosenMs = legacyMs !== null ? Math.min(legacyMs, initialMs) : initialMs;
+  return {
+    sinceIso: new Date(chosenMs - ORDER_SYNC_OVERLAP_MS).toISOString(),
+    source: legacyMs !== null ? "last_sync_overlap" : "initial_lookback",
+  };
+}
+
+/**
+ * Polls every page of Shopify orders and processes each through the central
+ * inventory engine. Deduplicates by order event + external order ID, and
+ * restores stock for cancellations/refunds according to their restock effect.
+ * The stored cursor only advances when every fetched order succeeds.
  */
 export async function syncShopifyOrdersToDb(
   supabase: SupabaseClient,
@@ -2440,45 +2478,91 @@ export async function syncShopifyOrdersToDb(
   ok: boolean;
   imported: number;
   updated: number;
+  failed: number;
+  partial: boolean;
   stockDeducted: number;
   stockRestored: number;
+  pages: number;
+  sinceIso?: string;
   error?: string;
 }> {
+  const empty = {
+    imported: 0,
+    updated: 0,
+    failed: 0,
+    partial: false,
+    stockDeducted: 0,
+    stockRestored: 0,
+    pages: 0,
+  };
   const ctx = await getValidShopifyConnection(supabase, businessId, connectionId);
   if (!ctx.ok || !ctx.shopDomain || !ctx.accessToken) {
-    return {
-      ok: false,
-      imported: 0,
-      updated: 0,
-      stockDeducted: 0,
-      stockRestored: 0,
-      error: ctx.error,
-    };
+    return { ok: false, ...empty, error: ctx.error };
   }
+
+  const connection = (ctx.connection ?? {}) as Record<string, unknown>;
+  const settings = { ...((connection.settings as Record<string, unknown> | null) ?? {}) };
+  const { sinceIso, source } = resolveShopifyOrderSyncSince(connection);
+  const queryFilter = `updated_at:>=${sinceIso}`;
+  const nowIso = new Date().toISOString();
+
+  const logResult = async (
+    status: "completed" | "partial" | "failed",
+    errorMessage: string | null,
+    details: Record<string, unknown>
+  ) => {
+    await supabase.from("marketplace_sync_logs").insert({
+      business_id: businessId,
+      connection_id: connectionId,
+      provider: "shopify",
+      sync_type: "orders",
+      status,
+      items_processed: Number(details.imported ?? 0) + Number(details.updated ?? 0),
+      items_failed: Number(details.failed ?? 0),
+      error_message: errorMessage,
+      details,
+      completed_at: nowIso,
+    });
+  };
 
   const ordersRes = await fetchShopifyOrders(
     ctx.shopDomain,
     ctx.accessToken,
-    30,
-    undefined,
-    fetchImpl
+    100,
+    queryFilter,
+    fetchImpl,
+    { maxPages: 50 }
   );
 
   if (!ordersRes.ok || !ordersRes.data) {
+    const errorMessage =
+      ordersRes.error?.message || "Failed to fetch Shopify orders.";
+    await supabase
+      .from("marketplace_connections")
+      .update({ last_error: errorMessage, last_sync_attempt_at: nowIso })
+      .eq("id", connectionId)
+      .eq("business_id", businessId);
+    await logResult("failed", errorMessage, {
+      ...empty,
+      pages: ordersRes.pages ?? 0,
+      sinceIso,
+      cursorSource: source,
+    });
     return {
       ok: false,
-      imported: 0,
-      updated: 0,
-      stockDeducted: 0,
-      stockRestored: 0,
-      error: ordersRes.error?.message || "Failed to fetch Shopify orders.",
+      ...empty,
+      pages: ordersRes.pages ?? 0,
+      sinceIso,
+      error: errorMessage,
     };
   }
 
   let imported = 0;
   let updated = 0;
+  let failed = 0;
   let stockDeducted = 0;
   let stockRestored = 0;
+  const errors: string[] = [];
 
   for (const order of ordersRes.data) {
     const res = await processShopifyOrderPayload(supabase, {
@@ -2490,13 +2574,94 @@ export async function syncShopifyOrdersToDb(
     updated += res.updated;
     stockDeducted += res.stockDeducted;
     stockRestored += res.stockRestored;
+    if (!res.ok) {
+      failed += 1;
+      errors.push(
+        `${order.name || order.id}: ${res.error || "Shopify order processing failed."}`
+      );
+    }
   }
 
-  await supabase
+  const pages = ordersRes.pages ?? 0;
+  if (failed > 0) {
+    const errorMessage = `${failed} Shopify order(s) failed: ${errors[0]}`;
+    await supabase
+      .from("marketplace_connections")
+      .update({ last_error: errorMessage, last_sync_attempt_at: nowIso })
+      .eq("id", connectionId)
+      .eq("business_id", businessId);
+    await logResult("partial", errorMessage, {
+      imported,
+      updated,
+      failed,
+      stockDeducted,
+      stockRestored,
+      pages,
+      sinceIso,
+      cursorSource: source,
+      errors: errors.slice(0, 5),
+    });
+    return {
+      ok: false,
+      imported,
+      updated,
+      failed,
+      partial: true,
+      stockDeducted,
+      stockRestored,
+      pages,
+      sinceIso,
+      error: errorMessage,
+    };
+  }
+
+  const cursorResult = await supabase
     .from("marketplace_connections")
-    .update({ last_synced_at: new Date().toISOString() })
+    .update({
+      settings: { ...settings, ordersSyncSince: nowIso },
+      last_synced_at: nowIso,
+      last_successful_sync_at: nowIso,
+      last_sync_attempt_at: nowIso,
+      last_error: null,
+    })
     .eq("id", connectionId)
     .eq("business_id", businessId);
+  if (cursorResult.error) {
+    const errorMessage = `Shopify orders synced but the order cursor could not be saved: ${cursorResult.error.message}`;
+    return {
+      ok: false,
+      imported,
+      updated,
+      failed,
+      partial: true,
+      stockDeducted,
+      stockRestored,
+      pages,
+      sinceIso,
+      error: errorMessage,
+    };
+  }
 
-  return { ok: true, imported, updated, stockDeducted, stockRestored };
+  await logResult("completed", null, {
+    imported,
+    updated,
+    failed: 0,
+    stockDeducted,
+    stockRestored,
+    pages,
+    sinceIso,
+    cursorSource: source,
+  });
+
+  return {
+    ok: true,
+    imported,
+    updated,
+    failed: 0,
+    partial: false,
+    stockDeducted,
+    stockRestored,
+    pages,
+    sinceIso,
+  };
 }

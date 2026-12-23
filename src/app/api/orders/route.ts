@@ -3,7 +3,6 @@ import { z } from "zod";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
-import { checkAvailableStockForOrder } from "@/lib/orders/helpers";
 import {
   DEFAULT_ORDER_SORT,
   filterAndSortOrders,
@@ -12,6 +11,26 @@ import {
   type OrderTab,
 } from "@/lib/orders/workspace";
 import { buildPaginationMeta, parsePagination } from "@/lib/api/pagination";
+
+function orderRpcErrorResponse(error: { message?: string; code?: string }) {
+  const message = error.message || "Failed to create order.";
+  if (error.code === "42501" || /forbidden/i.test(message)) {
+    return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+  }
+  const notFound = message.match(/^(?:inventory_not_found|order_not_found):\s*(.*)$/i);
+  if (notFound) {
+    return NextResponse.json({ error: notFound[1] || "Not found." }, { status: 404 });
+  }
+  const conflict = message.match(/^(?:insufficient_stock|archived_inventory):\s*(.*)$/i);
+  if (conflict) {
+    return NextResponse.json({ error: conflict[1] || message }, { status: 409 });
+  }
+  const invalid = message.match(/^invalid_(?:items|status):\s*(.*)$/i);
+  if (invalid) {
+    return NextResponse.json({ error: invalid[1] || message }, { status: 400 });
+  }
+  return NextResponse.json({ error: message }, { status: 500 });
+}
 
 const createOrderSchema = z.object({
   marketplace: z.string().trim().min(2).max(40).default("ebay"),
@@ -23,10 +42,11 @@ const createOrderSchema = z.object({
       z.object({
         inventory_item_id: z.string().uuid(),
         quantity: z.number().int().min(1).max(1000),
-        unit_price: z.number().min(0),
+        unit_price: z.number().min(0).max(9999999999.99),
       })
     )
-    .min(1, "Add at least one line item"),
+    .min(1, "Add at least one line item")
+    .max(200, "An order can contain at most 200 line items"),
 });
 
 export async function GET(request: Request) {
@@ -130,128 +150,48 @@ export async function POST(request: Request) {
 
   const marketplace = parsed.data.marketplace.toLowerCase();
 
-  // Idempotency check: prevent duplicate marketplace order from reserving stock twice
-  const { data: existingOrder } = await supabase
-    .from("orders")
-    .select("id, external_order_id, order_status")
-    .eq("business_id", tenant.activeBusiness.id)
-    .eq("marketplace", marketplace)
-    .eq("external_order_id", parsed.data.external_order_id)
-    .maybeSingle();
-
-  if (existingOrder) {
-    return NextResponse.json({
-      duplicate: true,
-      order: existingOrder,
-      message: "Order already imported; duplicate stock deduction prevented.",
-    });
-  }
-
-  // Load and validate stock for all line items first
-  const itemIds = parsed.data.items.map((i) => i.inventory_item_id);
-  const { data: invRows, error: invErr } = await supabase
-    .from("inventory_items")
-    .select(
-      "id, sku, card_name, card_number, quantity, reserved_quantity, location_id, location:inventory_locations(path, code)"
-    )
-    .eq("business_id", tenant.activeBusiness.id)
-    .in("id", itemIds);
-
-  if (invErr || !invRows) {
-    return NextResponse.json(
-      { error: invErr?.message || "Failed to validate inventory." },
-      { status: 500 }
-    );
-  }
-
-  const invMap = new Map(invRows.map((r) => [r.id, r]));
-  for (const line of parsed.data.items) {
-    const inv = invMap.get(line.inventory_item_id);
-    if (!inv) {
-      return NextResponse.json(
-        { error: `Inventory item ${line.inventory_item_id} not found.` },
-        { status: 404 }
-      );
+  // One transaction creates the order, order lines, reservations, and audit
+  // movements. Duplicate retries return the existing order without reserving
+  // stock again; failures roll back completely inside PostgreSQL.
+  const { data: rpcData, error: rpcError } = await supabase.rpc(
+    "create_manual_order_atomic",
+    {
+      p_business_id: tenant.activeBusiness.id,
+      p_marketplace: marketplace,
+      p_external_order_id: parsed.data.external_order_id,
+      p_customer_reference: parsed.data.customer_reference ?? null,
+      p_currency: parsed.data.currency.toUpperCase(),
+      p_items: parsed.data.items,
+      p_actor_id: tenant.user.id,
     }
-    const check = checkAvailableStockForOrder({
-      quantity: inv.quantity,
-      reservedQuantity: inv.reserved_quantity,
-      requestedQuantity: line.quantity,
-    });
-    if (!check.allowed) {
-      return NextResponse.json(
-        { error: `${inv.sku} (${inv.card_name}): ${check.reason}` },
-        { status: 409 }
-      );
-    }
-  }
-
-  const totalValue = parsed.data.items.reduce(
-    (sum, line) => sum + line.quantity * line.unit_price,
-    0
   );
 
-  const { data: order, error: orderErr } = await supabase
-    .from("orders")
-    .insert({
-      business_id: tenant.activeBusiness.id,
-      marketplace,
-      external_order_id: parsed.data.external_order_id,
-      order_date: new Date().toISOString(),
-      customer_reference: parsed.data.customer_reference ?? null,
-      total_value: Number(totalValue.toFixed(2)),
-      currency: parsed.data.currency.toUpperCase(),
-      order_status: "awaiting_fulfillment",
-      fulfillment_status: "unfulfilled",
-    })
-    .select("*")
-    .single();
-
-  if (orderErr || !order) {
-    return NextResponse.json(
-      { error: orderErr?.message || "Failed to create order." },
-      { status: 500 }
-    );
+  if (rpcError) {
+    return orderRpcErrorResponse(rpcError);
   }
 
-  for (const line of parsed.data.items) {
-    const inv = invMap.get(line.inventory_item_id)!;
-    const loc = Array.isArray(inv.location) ? inv.location[0] : inv.location;
-    const locationSnapshot = loc ? `${loc.path} (${loc.code})` : null;
+  const result = (rpcData ?? null) as {
+    duplicate?: boolean;
+    order?: unknown;
+    message?: string;
+    error?: string;
+  } | null;
 
-    await supabase.from("order_items").insert({
-      business_id: tenant.activeBusiness.id,
-      order_id: order.id,
-      inventory_item_id: inv.id,
-      sku: inv.sku,
-      card_name: inv.card_name,
-      card_number: inv.card_number,
-      quantity: line.quantity,
-      unit_price: line.unit_price,
-      location_snapshot: locationSnapshot,
-    });
-
-    // Reserve stock atomically
-    await supabase
-      .from("inventory_items")
-      .update({
-        reserved_quantity: inv.reserved_quantity + line.quantity,
-      })
-      .eq("id", inv.id);
-
-    await supabase.from("inventory_movements").insert({
-      business_id: tenant.activeBusiness.id,
-      inventory_item_id: inv.id,
-      from_location_id: inv.location_id,
-      to_location_id: inv.location_id,
-      quantity_delta: 0,
-      movement_type: "order_reserve",
-      reference_type: "order",
-      reference_id: order.id,
-      notes: `Reserved ${line.quantity} unit(s) for ${marketplace.toUpperCase()} order ${order.external_order_id}`,
-      performed_by: tenant.user.id,
+  if (!result) {
+    return NextResponse.json({ error: "Failed to create order." }, { status: 500 });
+  }
+  if (result.error) {
+    return orderRpcErrorResponse({ message: result.error });
+  }
+  if (result.duplicate) {
+    return NextResponse.json({
+      duplicate: true,
+      order: result.order,
+      message:
+        result.message ||
+        "Order already imported; duplicate stock deduction prevented.",
     });
   }
 
-  return NextResponse.json({ order }, { status: 201 });
+  return NextResponse.json({ order: result.order }, { status: 201 });
 }

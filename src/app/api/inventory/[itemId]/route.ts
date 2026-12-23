@@ -267,12 +267,12 @@ export async function DELETE(
 ) {
   const { itemId } = await context.params;
   const tenant = await getTenantContext();
-  if (tenant.status !== "ready" || !tenant.activeBusiness) {
+  if (tenant.status !== "ready" || !tenant.activeBusiness || !tenant.user) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
   if (!canManageBusinessSettings(tenant.activeRole)) {
     return NextResponse.json(
-      { error: "Admin or Owner role required to delete inventory records." },
+      { error: "Admin or Owner role required to archive inventory records." },
       { status: 403 }
     );
   }
@@ -282,59 +282,61 @@ export async function DELETE(
     return NextResponse.json({ error: "Supabase not configured." }, { status: 503 });
   }
 
-  const { data: existing } = await supabase
-    .from("inventory_items")
-    .select("*")
-    .eq("id", itemId)
-    .eq("business_id", tenant.activeBusiness.id)
-    .maybeSingle();
+  // DELETE now soft-archives the item through a guarded RPC. Stock, active
+  // listings, movements, merges, orders, and pick-list references are kept.
+  const { data: rpcData, error: rpcError } = await supabase.rpc(
+    "archive_inventory_item",
+    {
+      p_business_id: tenant.activeBusiness.id,
+      p_item_id: itemId,
+      p_actor_id: tenant.user.id,
+    }
+  );
 
-  if (!existing) {
-    return NextResponse.json({ error: "Inventory item not found." }, { status: 404 });
-  }
-  if (
-    (existing as { archived_at?: string | null }).archived_at ||
-    (existing as { merged_into_item_id?: string | null }).merged_into_item_id
-  ) {
+  if (rpcError) {
+    if (rpcError.code === "42501" || /forbidden/i.test(rpcError.message || "")) {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    }
     return NextResponse.json(
-      {
-        error:
-          "Archived or combined inventory records cannot be deleted because they preserve merge and inventory history.",
-      },
-      { status: 409 }
-    );
-  }
-  const { data: mergeHistory, error: mergeHistoryError } = await supabase
-    .from("inventory_merges")
-    .select("id")
-    .eq("business_id", tenant.activeBusiness.id)
-    .eq("canonical_inventory_item_id", itemId)
-    .limit(1);
-  if (!mergeHistoryError && mergeHistory && mergeHistory.length > 0) {
-    return NextResponse.json(
-      {
-        error:
-          "This inventory record is the combined record for a past card combine. It cannot be deleted because the merge history must be kept.",
-      },
-      { status: 409 }
-    );
-  }
-  if (existing.reserved_quantity > 0) {
-    return NextResponse.json(
-      { error: "Cannot delete an inventory record with reserved stock." },
-      { status: 409 }
+      { error: rpcError.message || "Could not archive inventory item." },
+      { status: 500 }
     );
   }
 
-  const { error } = await supabase
-    .from("inventory_items")
-    .delete()
-    .eq("id", itemId)
-    .eq("business_id", tenant.activeBusiness.id);
+  const result = (rpcData ?? null) as {
+    ok?: boolean;
+    status?: string;
+    item?: unknown;
+    code?: string;
+    error?: string;
+  } | null;
 
-  if (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  if (!result) {
+    return NextResponse.json(
+      { error: "Could not archive inventory item." },
+      { status: 500 }
+    );
   }
 
-  return NextResponse.json({ deleted: true });
+  if (!result.ok) {
+    const status =
+      result.code === "not_found"
+        ? 404
+        : result.code === "active_listings" ||
+            result.code === "available_stock" ||
+            result.code === "reserved_stock"
+          ? 409
+          : 400;
+    return NextResponse.json(
+      { error: result.error || "Could not archive inventory item." },
+      { status }
+    );
+  }
+
+  return NextResponse.json({
+    deleted: false,
+    archived: true,
+    status: result.status ?? "archived",
+    item: result.item,
+  });
 }

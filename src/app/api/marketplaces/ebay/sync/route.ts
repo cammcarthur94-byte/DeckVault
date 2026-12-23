@@ -24,7 +24,7 @@ const syncSchema = z.object({
   connectionId: z.string().uuid(),
   syncType: z.enum(["policies", "orders", "locations"]),
   marketplaceIds: z.array(z.string().min(2)).optional(),
-  sinceDays: z.number().int().min(1).max(90).default(14),
+  sinceDays: z.number().int().min(1).max(90).optional(),
 });
 
 export async function POST(request: Request) {
@@ -224,15 +224,19 @@ export async function POST(request: Request) {
     });
   }
 
-  // Orders synchronization
-  const sinceIso = new Date(
-    Date.now() - parsed.data.sinceDays * 24 * 60 * 60 * 1000
-  ).toISOString();
+  // Orders synchronization: use the stored order cursor by default. An
+  // explicit sinceDays request is an additional recovery window and never
+  // narrows an older stored cursor inside syncEbayOrdersToDb.
+  const sinceIso = parsed.data.sinceDays
+    ? new Date(
+        Date.now() - parsed.data.sinceDays * 24 * 60 * 60 * 1000
+      ).toISOString()
+    : undefined;
 
   const orderRes = await syncEbayOrdersToDb(supabase, {
     businessId: tenant.activeBusiness.id,
     connection: conn as MarketplaceConnectionRecord,
-    sinceIso,
+    ...(sinceIso ? { sinceIso } : {}),
   });
 
   if (!orderRes.ok) {

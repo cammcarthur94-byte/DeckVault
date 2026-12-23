@@ -259,8 +259,10 @@ describe("real PostgreSQL inventory integrity", () => {
       locationId,
     });
 
+    // Direct client writes are blocked by migration 0026; server operations
+    // use the service-role client after authorization.
     const increment = () =>
-      harness.withAuth({ role: "authenticated", userId: owner }, (client) =>
+      harness.withAuth({ role: "service_role" }, (client) =>
         client.query(
           `update public.inventory_items
            set quantity = quantity + 1

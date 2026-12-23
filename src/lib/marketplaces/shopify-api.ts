@@ -2047,58 +2047,115 @@ export async function setShopifyInventoryQuantity(
   };
 }
 
+export interface ShopifyOrderPageInfo {
+  hasNextPage: boolean;
+  endCursor: string | null;
+}
+
 export async function fetchShopifyOrders(
   shopDomain: string,
   accessToken: string,
   first = 30,
   queryFilter?: string,
-  fetchImpl?: FetchLike
-): Promise<ShopifyApiResult<ShopifyOrderNode[]>> {
-  const res = await shopifyGraphql<{ orders: { nodes: ShopifyOrderNode[] } }>(
-    shopDomain,
-    accessToken,
-    `query RecentOrders($first: Int!, $query: String) {
-      orders(first: $first, query: $query, sortKey: CREATED_AT, reverse: true) {
-        nodes {
-          id
-          name
-          createdAt
-          displayFinancialStatus
-          displayFulfillmentStatus
-          cancelledAt
-          totalPriceSet {
-            shopMoney { amount currencyCode }
-          }
-          lineItems(first: 50) {
-            nodes {
-              id
-              sku
-              title
-              quantity
-              variant { id }
-              originalUnitPriceSet {
-                shopMoney { amount currencyCode }
-              }
-            }
-          }
-          refunds(first: 20) {
+  fetchImpl?: FetchLike,
+  options?: { after?: string | null; maxPages?: number }
+): Promise<
+  ShopifyApiResult<ShopifyOrderNode[]> & {
+    pageInfo?: ShopifyOrderPageInfo;
+    pages?: number;
+  }
+> {
+  const pageSize = Math.min(250, Math.max(1, Math.floor(first)));
+  const maxPages = Math.max(1, Math.min(50, Math.floor(options?.maxPages ?? 25)));
+  const orders: ShopifyOrderNode[] = [];
+  const seen = new Set<string>();
+  let cursor: string | null = options?.after ?? null;
+  let lastPageInfo: ShopifyOrderPageInfo = { hasNextPage: false, endCursor: null };
+  let pages = 0;
+
+  while (pages < maxPages) {
+    const res = await shopifyGraphql<{
+      orders: {
+        nodes: ShopifyOrderNode[];
+        pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
+      };
+    }>(
+      shopDomain,
+      accessToken,
+      `query RecentOrders($first: Int!, $after: String, $query: String) {
+        orders(first: $first, after: $after, query: $query, sortKey: UPDATED_AT, reverse: true) {
+          nodes {
             id
-            refundLineItems(first: 50) {
+            name
+            createdAt
+            displayFinancialStatus
+            displayFulfillmentStatus
+            cancelledAt
+            totalPriceSet {
+              shopMoney { amount currencyCode }
+            }
+            lineItems(first: 50) {
               nodes {
+                id
+                sku
+                title
                 quantity
-                restockType
-                lineItem { id sku }
+                variant { id }
+                originalUnitPriceSet {
+                  shopMoney { amount currencyCode }
+                }
               }
             }
+            refunds(first: 20) {
+              id
+              refundLineItems(first: 50) {
+                nodes {
+                  quantity
+                  restockType
+                  lineItem { id sku }
+                }
+              }
+            }
+          }
+          pageInfo {
+            hasNextPage
+            endCursor
           }
         }
-      }
-    }`,
-    { first, query: queryFilter || null },
-    fetchImpl
-  );
-  if (!res.ok || !res.data?.orders) {
-    return { ok: false, error: res.error };
+      }`,
+      { first: pageSize, after: cursor, query: queryFilter || null },
+      fetchImpl
+    );
+    if (!res.ok || !res.data?.orders) {
+      return { ok: false, error: res.error };
+    }
+
+    pages += 1;
+    for (const node of res.data.orders.nodes ?? []) {
+      const key = node.id || `page-${pages}-${orders.length}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      orders.push(node);
+    }
+
+    const rawPageInfo = res.data.orders.pageInfo;
+    lastPageInfo = {
+      hasNextPage: Boolean(rawPageInfo?.hasNextPage),
+      endCursor: rawPageInfo?.endCursor ?? null,
+    };
+    if (!lastPageInfo.hasNextPage || !lastPageInfo.endCursor) {
+      return { ok: true, data: orders, pageInfo: lastPageInfo, pages };
+    }
+    cursor = lastPageInfo.endCursor;
   }
-  return { ok: true, data: res.data.orders.nodes };
+
+  return {
+    ok: false,
+    error: {
+      status: 0,
+      code: "SHOPIFY_ORDER_PAGE_LIMIT",
+      message: `Shopify order pagination exceeded the ${maxPages}-page safety limit. Narrow the sync window or retry before more orders accumulate.`,
+      retryable: true,
+    },
+  };
 }

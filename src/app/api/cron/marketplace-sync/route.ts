@@ -69,7 +69,6 @@ export async function runReconciliation(
     .in("provider", ["ebay", "shopify", "wix", "square"])
     .limit(50);
 
-  const sinceIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
   const summary: Array<{
     connectionId: string;
     businessId: string;
@@ -118,7 +117,6 @@ export async function runReconciliation(
         const res = await syncEbayOrdersToDb(supabase, {
           businessId: conn.business_id,
           connection: conn,
-          sinceIso,
         });
         ok = res.ok;
         imported = res.imported;
@@ -138,7 +136,6 @@ export async function runReconciliation(
         const res = await syncWixOrdersToDb(supabase, {
           businessId: conn.business_id,
           connection: conn,
-          sinceIso,
         });
         ok = res.ok;
         imported = res.imported;
@@ -148,7 +145,6 @@ export async function runReconciliation(
         const res = await syncSquareOrdersToDb(supabase, {
           businessId: conn.business_id,
           connection: conn,
-          sinceIso,
         });
         ok = res.ok;
         imported = res.imported;

@@ -318,8 +318,8 @@ export const HELP_TOPICS: readonly HelpTopic[] = [
     steps: [
       "Open Order Management to review marketplace orders, payment status, fulfillment status, and picking status.",
       "Use the Ready to Pick tab to select eligible orders and create a pick batch. Active batches block duplicate assignments.",
-      "Print the pick list, start picking, enter picked quantities (including partial picks and shortages), then mark picked and packed.",
-      "Picking status is internal and does not change marketplace payment or fulfillment status. Use the compact order actions menu to update marketplace status when needed.",
+      "Print the pick list, then click Start Picking as a separate action, enter picked quantities (including partial picks and shortages), then mark picked and packed. Printing never starts picking.",
+      "Picking status is internal and does not change marketplace payment or fulfillment status. Use Update local order status for DeckLedger only. Use Marketplace fulfillment & tracking to save carrier/tracking and confirm fulfillment with eBay or Shopify; other marketplaces save local fulfillment only.",
     ],
     links: [
       { label: "Open Order Management", href: "/orders" },

@@ -338,7 +338,8 @@ export async function syncWooCommerceOrdersToDb(
           fulfillment_status: fulfillmentStatus,
           raw_payload: wo,
         })
-        .eq("id", existing.id);
+        .eq("id", existing.id)
+        .eq("business_id", params.businessId);
       updated += 1;
     }
   }

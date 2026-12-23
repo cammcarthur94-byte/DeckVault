@@ -1948,6 +1948,55 @@ export async function updateEbayListingQuantity(
   return { ok: true };
 }
 
+const EBAY_ORDER_SYNC_OVERLAP_MS = 5 * 60 * 1000;
+const EBAY_DEFAULT_ORDER_LOOKBACK_MS = 30 * 24 * 60 * 60 * 1000;
+const EBAY_MAX_ORDER_LOOKBACK_MS = 90 * 24 * 60 * 60 * 1000;
+
+function parseEbaySyncTime(value: unknown): number | null {
+  if (typeof value !== "string" || !value.trim()) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Uses an explicit recovery window when given, but never narrows an older
+ * stored cursor (so missed orders are recovered). Falls back to the last sync
+ * with a 30-day first-run lookback and a 5-minute overlap. eBay's
+ * lastmodifieddate filter only supports the most recent 90 days.
+ */
+function resolveEbayOrderSyncSince(
+  connection: MarketplaceConnectionRecord,
+  explicitSinceIso?: string
+): { sinceIso: string; source: string } {
+  const settings = (connection.settings ?? {}) as Record<string, unknown>;
+  const nowMs = Date.now();
+  const cursorMs = parseEbaySyncTime(settings.ordersSyncSince);
+  const explicitMs = parseEbaySyncTime(explicitSinceIso);
+  let chosenMs: number;
+  let source: string;
+
+  if (explicitMs !== null) {
+    const candidates = [explicitMs];
+    if (cursorMs !== null) candidates.push(cursorMs);
+    chosenMs = Math.min(...candidates);
+    source = cursorMs !== null && cursorMs < explicitMs ? "ordersSyncSince" : "explicit_window";
+  } else if (cursorMs !== null) {
+    chosenMs = cursorMs;
+    source = "ordersSyncSince";
+  } else {
+    const legacyMs =
+      parseEbaySyncTime(connection.last_successful_sync_at) ??
+      parseEbaySyncTime(connection.last_synced_at);
+    const initialMs = nowMs - EBAY_DEFAULT_ORDER_LOOKBACK_MS;
+    chosenMs = legacyMs !== null ? Math.min(legacyMs, initialMs) : initialMs;
+    source = legacyMs !== null ? "last_sync_overlap" : "initial_lookback";
+  }
+
+  const earliestAllowedMs = nowMs - EBAY_MAX_ORDER_LOOKBACK_MS;
+  const sinceMs = Math.max(chosenMs - EBAY_ORDER_SYNC_OVERLAP_MS, earliestAllowedMs);
+  return { sinceIso: new Date(sinceMs).toISOString(), source };
+}
+
 export async function syncEbayOrdersToDb(
   supabase: SupabaseClient,
   params: {
@@ -1960,10 +2009,23 @@ export async function syncEbayOrdersToDb(
   ok: boolean;
   imported: number;
   updated: number;
+  failed: number;
+  partial: boolean;
   stockDeducted: number;
   stockRestored: number;
+  pages: number;
+  sinceIso?: string;
   error?: string;
 }> {
+  const empty = {
+    imported: 0,
+    updated: 0,
+    failed: 0,
+    partial: false,
+    stockDeducted: 0,
+    stockRestored: 0,
+    pages: 0,
+  };
   const tokenRes = await getValidEbayAccessToken(
     supabase,
     params.businessId,
@@ -1973,39 +2035,82 @@ export async function syncEbayOrdersToDb(
   if (!tokenRes.ok || !tokenRes.accessToken) {
     return {
       ok: false,
-      imported: 0,
-      updated: 0,
-      stockDeducted: 0,
-      stockRestored: 0,
+      ...empty,
       error: tokenRes.error || "Invalid eBay OAuth token.",
     };
   }
 
+  const settings = { ...(params.connection.settings ?? {}) };
+  const { sinceIso, source } = resolveEbayOrderSyncSince(
+    params.connection,
+    params.sinceIso
+  );
+  const nowIso = new Date().toISOString();
+
+  const logResult = async (
+    status: "completed" | "partial" | "failed",
+    errorMessage: string | null,
+    details: Record<string, unknown>
+  ) => {
+    await supabase.from("marketplace_sync_logs").insert({
+      business_id: params.businessId,
+      connection_id: params.connection.id,
+      provider: "ebay",
+      sync_type: "orders",
+      status,
+      items_processed: Number(details.imported ?? 0) + Number(details.updated ?? 0),
+      items_failed: Number(details.failed ?? 0),
+      error_message: errorMessage,
+      details,
+      completed_at: nowIso,
+    });
+  };
+
   const ordersRes = await fetchEbayOrders({
     accessToken: tokenRes.accessToken,
-    sinceIso: params.sinceIso,
+    sinceIso,
+    limit: 100,
+    maxPages: 50,
     fetchImpl: params.fetchImpl,
   });
 
   if (!ordersRes.ok || !ordersRes.data) {
+    const errorMessage =
+      ordersRes.error?.message || "Could not retrieve eBay orders.";
+    await supabase
+      .from("marketplace_connections")
+      .update({ last_error: errorMessage, last_sync_attempt_at: nowIso })
+      .eq("id", params.connection.id)
+      .eq("business_id", params.businessId);
+    await logResult("failed", errorMessage, {
+      ...empty,
+      pages: ordersRes.pageInfo?.pages ?? 0,
+      sinceIso,
+      cursorSource: source,
+    });
     return {
       ok: false,
-      imported: 0,
-      updated: 0,
-      stockDeducted: 0,
-      stockRestored: 0,
-      error: ordersRes.error?.message || "Could not retrieve eBay orders.",
+      ...empty,
+      pages: ordersRes.pageInfo?.pages ?? 0,
+      sinceIso,
+      error: errorMessage,
     };
   }
 
   let imported = 0;
   let updated = 0;
+  let failed = 0;
   let stockDeducted = 0;
   let stockRestored = 0;
-  const nowIso = new Date().toISOString();
+  const errors: string[] = [];
 
   for (const eo of ordersRes.data.orders) {
     const normalized = normalizeEbayOrder(eo);
+    if (!normalized.externalOrderId) {
+      failed += 1;
+      errors.push("eBay order is missing an order ID.");
+      continue;
+    }
     const result = await processMarketplaceOrder(supabase, {
       businessId: params.businessId,
       connectionId: params.connection.id,
@@ -2015,31 +2120,94 @@ export async function syncEbayOrdersToDb(
     if (result.updated) updated += 1;
     stockDeducted += result.stockDeducted;
     stockRestored += result.stockRestored;
+    if (!result.ok) {
+      failed += 1;
+      errors.push(
+        `${normalized.externalOrderId}: ${result.error || "eBay order processing failed."}`
+      );
+    }
   }
 
-  await supabase
+  const pages = ordersRes.pageInfo?.pages ?? 0;
+  if (failed > 0) {
+    const errorMessage = `${failed} eBay order(s) failed: ${errors[0]}`;
+    await supabase
+      .from("marketplace_connections")
+      .update({ last_error: errorMessage, last_sync_attempt_at: nowIso })
+      .eq("id", params.connection.id)
+      .eq("business_id", params.businessId);
+    await logResult("partial", errorMessage, {
+      imported,
+      updated,
+      failed,
+      stockDeducted,
+      stockRestored,
+      pages,
+      sinceIso,
+      cursorSource: source,
+      errors: errors.slice(0, 5),
+    });
+    return {
+      ok: false,
+      imported,
+      updated,
+      failed,
+      partial: true,
+      stockDeducted,
+      stockRestored,
+      pages,
+      sinceIso,
+      error: errorMessage,
+    };
+  }
+
+  const cursorResult = await supabase
     .from("marketplace_connections")
-    .update({ last_synced_at: nowIso, last_error: null })
+    .update({
+      settings: { ...settings, ordersSyncSince: nowIso },
+      last_synced_at: nowIso,
+      last_successful_sync_at: nowIso,
+      last_sync_attempt_at: nowIso,
+      last_error: null,
+    })
     .eq("id", params.connection.id)
     .eq("business_id", params.businessId);
+  if (cursorResult.error) {
+    const errorMessage = `eBay orders synced but the order cursor could not be saved: ${cursorResult.error.message}`;
+    return {
+      ok: false,
+      imported,
+      updated,
+      failed,
+      partial: true,
+      stockDeducted,
+      stockRestored,
+      pages,
+      sinceIso,
+      error: errorMessage,
+    };
+  }
 
-  await supabase.from("marketplace_sync_logs").insert({
-    business_id: params.businessId,
-    connection_id: params.connection.id,
-    provider: "ebay",
-    sync_type: "orders",
-    status: "completed",
-    items_processed: imported + updated,
-    items_failed: 0,
-    details: { imported, updated, stockDeducted, stockRestored },
-    completed_at: nowIso,
+  await logResult("completed", null, {
+    imported,
+    updated,
+    failed: 0,
+    stockDeducted,
+    stockRestored,
+    pages,
+    sinceIso,
+    cursorSource: source,
   });
 
   return {
     ok: true,
     imported,
     updated,
+    failed: 0,
+    partial: false,
     stockDeducted,
     stockRestored,
+    pages,
+    sinceIso,
   };
 }

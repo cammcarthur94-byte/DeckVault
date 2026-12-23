@@ -40,6 +40,16 @@ function isMissingColumnError(error: unknown): boolean {
   );
 }
 
+function isUniqueViolationError(error: unknown): boolean {
+  const err = error as { code?: string; message?: string; details?: string } | null;
+  const msg = `${err?.message ?? ""} ${err?.details ?? ""}`.toLowerCase();
+  return (
+    err?.code === "23505" ||
+    msg.includes("duplicate key") ||
+    msg.includes("unique constraint")
+  );
+}
+
 async function resolveInventoryItemId(
   supabase: SupabaseClient,
   params: {
@@ -136,16 +146,15 @@ async function updateRestoredQuantity(
   supabase: SupabaseClient,
   itemId: string,
   restored: number
-): Promise<void> {
+): Promise<string | null> {
   const { error } = await supabase
     .from("order_items")
     .update({ quantity_restored: restored })
     .eq("id", itemId);
   // If migration 0005 is not applied yet, the event dedupe table still guards
   // against double restoration; ignore the missing column here.
-  if (error && !isMissingColumnError(error)) {
-    // Best effort.
-  }
+  if (!error || isMissingColumnError(error)) return null;
+  return error.message || "Could not save restored order item quantity.";
 }
 
 export async function processMarketplaceOrder(
@@ -250,7 +259,54 @@ export async function processMarketplaceOrder(
     }
     const inserted = insertResult.data;
     const insertErr = insertResult.error;
-    if (insertErr || !inserted) {
+    if (insertErr && isUniqueViolationError(insertErr)) {
+      // Another sync inserted the same order first. Reuse that row and let
+      // the idempotent stock-event guard prevent a second deduction.
+      const { data: raced } = await supabase
+        .from("orders")
+        .select(
+          "id, connection_id, order_status, fulfillment_status, stock_deducted, stock_restored"
+        )
+        .eq("business_id", businessId)
+        .eq("marketplace", marketplace)
+        .eq("external_order_id", externalOrderId)
+        .eq("connection_id", connectionId)
+        .maybeSingle();
+      let racedOrder = raced;
+      if (!racedOrder) {
+        const { data: racedLegacy } = await supabase
+          .from("orders")
+          .select(
+            "id, connection_id, order_status, fulfillment_status, stock_deducted, stock_restored"
+          )
+          .eq("business_id", businessId)
+          .eq("marketplace", marketplace)
+          .eq("external_order_id", externalOrderId)
+          .is("connection_id", null)
+          .maybeSingle();
+        racedOrder = racedLegacy;
+      }
+      if (!racedOrder) {
+        return {
+          ok: false,
+          created: false,
+          updated: false,
+          stockDeducted: 0,
+          stockRestored: 0,
+          oversoldQuantity: 0,
+          syncQueued: 0,
+          error: insertErr.message || "Could not record order.",
+        };
+      }
+      orderId = (racedOrder as { id: string }).id;
+      created = false;
+      stockDeductedFlag = Boolean(
+        (racedOrder as { stock_deducted?: boolean }).stock_deducted
+      );
+      stockRestoredFlag = Boolean(
+        (racedOrder as { stock_restored?: boolean }).stock_restored
+      );
+    } else if (insertErr || !inserted) {
       return {
         ok: false,
         created: false,
@@ -261,11 +317,12 @@ export async function processMarketplaceOrder(
         syncQueued: 0,
         error: insertErr?.message || "Could not record order.",
       };
+    } else {
+      orderId = (inserted as { id: string }).id;
+      created = true;
+      stockDeductedFlag = false;
+      stockRestoredFlag = false;
     }
-    orderId = (inserted as { id: string }).id;
-    created = true;
-    stockDeductedFlag = false;
-    stockRestoredFlag = false;
   } else {
     const existing = existingOrder as {
       id: string;
@@ -286,14 +343,16 @@ export async function processMarketplaceOrder(
     let updateResult = await supabase
       .from("orders")
       .update(updateValues)
-      .eq("id", existing.id);
+      .eq("id", existing.id)
+      .eq("business_id", businessId);
     if (updateResult.error && isMissingColumnError(updateResult.error)) {
       const fallbackUpdate = { ...updateValues };
       delete fallbackUpdate.payment_status;
-      updateResult = await supabase
-        .from("orders")
-        .update(fallbackUpdate)
-        .eq("id", existing.id);
+              updateResult = await supabase
+          .from("orders")
+          .update(fallbackUpdate)
+          .eq("id", existing.id)
+          .eq("business_id", businessId);
     }
     const updateErr = updateResult.error;
     if (updateErr) {
@@ -459,6 +518,7 @@ export async function processMarketplaceOrder(
   let stockDeductedQty = 0;
   let stockRestoredQty = 0;
   let oversoldQuantity = 0;
+  let processingError: string | null = null;
 
   if (
     !order.isCanceled &&
@@ -489,13 +549,22 @@ export async function processMarketplaceOrder(
         })),
       });
       if (result.ok && result.status !== "failed") {
+        const duplicateEvent = result.status === "duplicate";
         stockDeductedFlag = true;
-        stockDeductedQty = linked.reduce((sum, item) => sum + item.quantity, 0);
-        oversoldQuantity = result.oversoldQuantity;
-        await supabase
+        if (!duplicateEvent) {
+          stockDeductedQty = linked.reduce((sum, item) => sum + item.quantity, 0);
+          oversoldQuantity = result.oversoldQuantity;
+        }
+        const { error: flagError } = await supabase
           .from("orders")
           .update({ stock_deducted: true })
-          .eq("id", orderId);
+          .eq("id", orderId)
+          .eq("business_id", businessId);
+        if (flagError) {
+          processingError =
+            processingError ||
+            `Stock deduction was recorded but the order flag could not be saved: ${flagError.message}`;
+        }
 
         for (const inventoryItemId of new Set(
           linked.map((item) => item.inventory_item_id as string)
@@ -509,6 +578,9 @@ export async function processMarketplaceOrder(
           syncQueued += queued.queued.length;
         }
       } else {
+        const errorMessage =
+          result.error || "Order sale stock deduction failed.";
+        processingError = processingError || errorMessage;
         await recordInventoryConflict(supabase, {
           businessId,
           connectionId,
@@ -580,20 +652,34 @@ export async function processMarketplaceOrder(
         })),
       });
       if (result.ok && result.status !== "failed") {
+        const duplicateEvent = result.status === "duplicate";
         for (const { item, remaining } of restore) {
           item.quantity_restored = (Number(item.quantity_restored) || 0) + remaining;
-          await updateRestoredQuantity(
+          const bookError = await updateRestoredQuantity(
             supabase,
             item.id,
             Number(item.quantity_restored)
           );
+          if (bookError) {
+            processingError =
+              processingError ||
+              `Stock was restored but the order item bookkeeping could not be saved: ${bookError}`;
+          }
         }
-        stockRestoredQty = restore.reduce((sum, entry) => sum + entry.remaining, 0);
+        if (!duplicateEvent) {
+          stockRestoredQty = restore.reduce((sum, entry) => sum + entry.remaining, 0);
+        }
         stockRestoredFlag = true;
-        await supabase
+        const { error: flagError } = await supabase
           .from("orders")
           .update({ stock_restored: true })
-          .eq("id", orderId);
+          .eq("id", orderId)
+          .eq("business_id", businessId);
+        if (flagError) {
+          processingError =
+            processingError ||
+            `Stock restoration was recorded but the order flag could not be saved: ${flagError.message}`;
+        }
         for (const inventoryItemId of new Set(
           restore.map(({ item }) => item.inventory_item_id as string)
         )) {
@@ -606,6 +692,10 @@ export async function processMarketplaceOrder(
           syncQueued += queued.queued.length;
         }
       } else {
+        processingError =
+          processingError ||
+          result.error ||
+          "Order cancellation stock restore failed.";
         await recordInventoryConflict(supabase, {
           businessId,
           connectionId,
@@ -621,10 +711,16 @@ export async function processMarketplaceOrder(
       }
     } else {
       stockRestoredFlag = true;
-      await supabase
+      const { error: flagError } = await supabase
         .from("orders")
         .update({ stock_restored: true })
-        .eq("id", orderId);
+        .eq("id", orderId)
+        .eq("business_id", businessId);
+      if (flagError) {
+        processingError =
+          processingError ||
+          `Order flag could not be saved: ${flagError.message}`;
+      }
     }
   }
 
@@ -682,11 +778,16 @@ export async function processMarketplaceOrder(
       });
       if (result.ok && result.status === "processed") {
         item.quantity_restored = restoredSoFar + restoreQty;
-        await updateRestoredQuantity(
+        const bookError = await updateRestoredQuantity(
           supabase,
           item.id,
           Number(item.quantity_restored)
         );
+        if (bookError) {
+          processingError =
+            processingError ||
+            `Refund stock was restored but the order item bookkeeping could not be saved: ${bookError}`;
+        }
         stockRestoredQty += restoreQty;
         const queued = await queueInventorySyncForItem(supabase, {
           businessId,
@@ -706,12 +807,21 @@ export async function processMarketplaceOrder(
           restoredSoFar,
           Math.min(refundLine.quantity, item.quantity)
         );
-        await updateRestoredQuantity(
+        const bookError = await updateRestoredQuantity(
           supabase,
           item.id,
           Number(item.quantity_restored)
         );
-      } else if (!result.ok) {
+        if (bookError) {
+          processingError =
+            processingError ||
+            `Refund bookkeeping could not be saved: ${bookError}`;
+        }
+      } else if (!result.ok || result.status === "failed") {
+        processingError =
+          processingError ||
+          result.error ||
+          "Order refund stock restore failed.";
         await recordInventoryConflict(supabase, {
           businessId,
           connectionId,
@@ -730,7 +840,7 @@ export async function processMarketplaceOrder(
   }
 
   return {
-    ok: true,
+    ok: processingError === null,
     orderId,
     created,
     updated,
@@ -738,5 +848,6 @@ export async function processMarketplaceOrder(
     stockRestored: stockRestoredQty,
     oversoldQuantity,
     syncQueued,
+    ...(processingError ? { error: processingError } : {}),
   };
 }

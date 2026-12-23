@@ -668,7 +668,7 @@ describe("picking workflow and inventory safety", () => {
     }
   });
 
-  it("printing alone never changes picking status and optional start-on-print is honored", async () => {
+  it("printing and reprinting never change picking status, even with a legacy startPicking flag", async () => {
     const fake = setup();
     const printOnly = await createPickList(fake.client as never, {
       businessId: BIZ,
@@ -682,43 +682,145 @@ describe("picking workflow and inventory safety", () => {
       businessId: BIZ,
       userId: USER,
       pickListId: printOnly.pickList.id,
-      input: { action: "register_print", startPicking: false },
+      input: { action: "register_print" },
     });
     expect(printed.ok).toBe(true);
     if (printed.ok) {
       expect(printed.listStatus).toBe("ready");
       expect(printed.printCount).toBe(1);
     }
-    expect(
-      fake.tables.pick_lists.find((row) => row.id === printOnly.pickList.id)?.status
-    ).toBe("ready");
-    expect(fake.tables.orders.find((row) => row.id === "order-wix")?.picking_status).toBe("ready");
 
     const reprinted = await transitionPickList(fake.client as never, {
       businessId: BIZ,
       userId: USER,
       pickListId: printOnly.pickList.id,
-      input: { action: "register_print", startPicking: false },
+      input: { action: "register_print" },
     });
     expect(reprinted.ok && reprinted.printCount).toBe(2);
-    expect(
-      fake.tables.pick_lists.find((row) => row.id === printOnly.pickList.id)?.status
-    ).toBe("ready");
 
-    const startOnPrint = await transitionPickList(fake.client as never, {
+    // Old clients can still send this field. It must be ignored.
+    const legacyStart = await transitionPickList(fake.client as never, {
       businessId: BIZ,
       userId: USER,
       pickListId: printOnly.pickList.id,
-      input: { action: "register_print", startPicking: true },
+      input: { action: "register_print", startPicking: true } as never,
     });
-    expect(startOnPrint.ok).toBe(true);
-    if (startOnPrint.ok) {
-      expect(startOnPrint.listStatus).toBe("picking");
-      expect(startOnPrint.printCount).toBe(3);
+    expect(legacyStart.ok).toBe(true);
+    if (legacyStart.ok) {
+      expect(legacyStart.listStatus).toBe("ready");
+      expect(legacyStart.printCount).toBe(3);
     }
+
+    const list = fake.tables.pick_lists.find((row) => row.id === printOnly.pickList.id);
+    expect(list?.status).toBe("ready");
+    expect(list?.started_at ?? null).toBeNull();
+    const order = fake.tables.orders.find((row) => row.id === "order-wix");
+    expect(order?.picking_status).toBe("ready");
+    expect(order?.order_status).toBe("awaiting_fulfillment");
+    expect(order?.fulfillment_status).toBe("unfulfilled");
+    const item = fake.tables.pick_list_items.find(
+      (row) => row.pick_list_id === printOnly.pickList.id
+    );
+    expect(item?.quantity_picked).toBe(0);
+    expect(item?.is_picked).toBe(false);
+    expect(fake.tables.pick_batch_events.some((row) => row.action === "start_picking")).toBe(false);
+    const printEvents = fake.tables.pick_batch_events.filter(
+      (row) => row.action === "register_print"
+    );
+    expect(printEvents).toHaveLength(3);
+    expect(printEvents.every((row) => row.performed_by === USER)).toBe(true);
+    expect(
+      printEvents.every(
+        (row) =>
+          (row.details as Record<string, unknown>).startedPicking === false &&
+          (row.details as Record<string, unknown>).initiatedBy === USER &&
+          (row.details as Record<string, unknown>).initiatedByType === "user"
+      )
+    ).toBe(true);
+  });
+
+  it("opening and refreshing the Orders page only reads pick batches and never starts picking", async () => {
+    const fake = setup();
+    const created = await createPickList(fake.client as never, {
+      businessId: BIZ,
+      userId: USER,
+      orderIds: ["order-wix"],
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+
+    const firstLoad = await loadPickLists(fake.client as never, BIZ);
+    expect(firstLoad.error).toBeNull();
+    expect(firstLoad.pickLists).toHaveLength(1);
+    expect(firstLoad.pickLists[0].id).toBe(created.pickList.id);
+    expect(firstLoad.pickLists[0].status).toBe("ready");
+
+    // Refresh the page and view the batch again.
+    const secondLoad = await loadPickLists(fake.client as never, BIZ);
+    expect(secondLoad.error).toBeNull();
+    expect(secondLoad.pickLists[0].status).toBe("ready");
+
+    const list = fake.tables.pick_lists.find((row) => row.id === created.pickList.id);
+    expect(list?.status).toBe("ready");
+    expect(list?.started_at ?? null).toBeNull();
+    expect(fake.tables.orders.find((row) => row.id === "order-wix")?.picking_status).toBe("ready");
+    expect(fake.tables.pick_batch_events.some((row) => row.action === "start_picking")).toBe(false);
+  });
+
+  it("starting picking requires an explicit action, records the initiating user, and ignores repeated requests", async () => {
+    const fake = setup();
+    const created = await createPickList(fake.client as never, {
+      businessId: BIZ,
+      userId: USER,
+      orderIds: ["order-wix"],
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+
+    const [first, second] = await Promise.all([
+      transitionPickList(fake.client as never, {
+        businessId: BIZ,
+        userId: USER,
+        pickListId: created.pickList.id,
+        input: { action: "start_picking" },
+      }),
+      transitionPickList(fake.client as never, {
+        businessId: BIZ,
+        userId: USER,
+        pickListId: created.pickList.id,
+        input: { action: "start_picking" },
+      }),
+    ]);
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+
+    const repeated = await transitionPickList(fake.client as never, {
+      businessId: BIZ,
+      userId: USER,
+      pickListId: created.pickList.id,
+      input: { action: "start_picking" },
+    });
+    expect(repeated.ok).toBe(true);
+    if (repeated.ok) expect(repeated.listStatus).toBe("picking");
+
+    const list = fake.tables.pick_lists.find((row) => row.id === created.pickList.id);
+    expect(list?.status).toBe("picking");
+    expect(list?.started_at).toBeTruthy();
+    const startEvents = fake.tables.pick_batch_events.filter(
+      (row) => row.action === "start_picking"
+    );
+    expect(startEvents).toHaveLength(1);
+    expect(startEvents[0].performed_by).toBe(USER);
+    const details = startEvents[0].details as Record<string, unknown>;
+    expect(details.initiatedBy).toBe(USER);
+    expect(details.initiatedByType).toBe("user");
+    expect(details.trigger).toBe("explicit_action");
     expect(fake.tables.orders.find((row) => row.id === "order-wix")?.picking_status).toBe("picking");
     expect(fake.tables.orders.find((row) => row.id === "order-wix")?.order_status).toBe(
       "awaiting_fulfillment"
+    );
+    expect(fake.tables.orders.find((row) => row.id === "order-wix")?.fulfillment_status).toBe(
+      "unfulfilled"
     );
   });
 

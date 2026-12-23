@@ -21,16 +21,8 @@ const actionSchema = z.discriminatedUnion("action", [
   }),
   z.object({ action: z.literal("mark_picked") }),
   z.object({ action: z.literal("mark_packed") }),
-  z.object({
-    action: z.literal("register_print"),
-    startPicking: z.boolean().optional(),
-  }),
+  z.object({ action: z.literal("register_print") }),
 ]);
-
-const legacyToggleSchema = z.object({
-  pickListItemId: z.string().min(1),
-  isPicked: z.boolean(),
-});
 
 export async function PATCH(
   request: Request,
@@ -74,65 +66,7 @@ export async function PATCH(
     });
   }
 
-  const legacyParsed = legacyToggleSchema.safeParse(body);
-  if (!legacyParsed.success) {
-    return NextResponse.json({ error: "Invalid pick update." }, { status: 400 });
-  }
-
-  const { data: item } = await supabase
-    .from("pick_list_items")
-    .select("id, order_id, quantity_required")
-    .eq("id", legacyParsed.data.pickListItemId)
-    .eq("pick_list_id", pickListId)
-    .eq("business_id", businessId)
-    .maybeSingle();
-
-  if (!item) {
-    return NextResponse.json({ error: "Pick list item not found." }, { status: 404 });
-  }
-
-  await supabase
-    .from("pick_list_items")
-    .update({
-      is_picked: legacyParsed.data.isPicked,
-      quantity_picked: legacyParsed.data.isPicked ? item.quantity_required : 0,
-      picked_by: legacyParsed.data.isPicked ? tenant.user.id : null,
-      picked_at: legacyParsed.data.isPicked ? new Date().toISOString() : null,
-    })
-    .eq("id", item.id);
-
-  const { data: siblings } = await supabase
-    .from("pick_list_items")
-    .select("is_picked, order_id")
-    .eq("pick_list_id", pickListId);
-  const list = siblings ?? [];
-  const pickedCount = list.filter((s) => s.is_picked).length;
-  const nextStatus =
-    list.length > 0 && pickedCount === list.length
-      ? "picked"
-      : pickedCount > 0
-        ? "picking"
-        : "ready";
-
-  await supabase
-    .from("pick_lists")
-    .update({
-      status: nextStatus,
-      completed_at: null,
-    })
-    .eq("id", pickListId)
-    .eq("business_id", businessId);
-
-  const orderIds = Array.from(
-    new Set(list.map((row) => row.order_id).filter(Boolean))
-  );
-  if (orderIds.length > 0 && nextStatus !== "ready") {
-    await supabase
-      .from("orders")
-      .update({ picking_status: nextStatus })
-      .eq("business_id", businessId)
-      .in("id", orderIds);
-  }
-
-  return NextResponse.json({ status: nextStatus, pickedCount, total: list.length });
+  // Legacy payloads ({ pickListItemId, isPicked }) are rejected. Picking
+  // changes must use an explicit, audited action from actionSchema.
+  return NextResponse.json({ error: "Invalid pick update." }, { status: 400 });
 }

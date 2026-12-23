@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
@@ -80,7 +80,6 @@ import {
 import { Alert, AlertDescription } from "@/components/ui/alert";
 
 const SAVED_VIEWS_KEY = "deckledger.orders.saved-views.v1";
-const START_ON_PRINT_KEY = "deckledger.orders.startPickingOnPrint";
 
 interface OrderItemRow {
   id: string;
@@ -107,6 +106,14 @@ interface OrderRow {
   payment_status?: string | null;
   picking_status?: string | null;
   raw_payload?: unknown;
+  local_fulfilled_at?: string | null;
+  marketplace_fulfillment_status?: string | null;
+  marketplace_fulfilled_at?: string | null;
+  tracking_carrier?: string | null;
+  tracking_number?: string | null;
+  tracking_url?: string | null;
+  marketplace_fulfillment_id?: string | null;
+  fulfillment_error?: string | null;
   items: OrderItemRow[];
 }
 
@@ -240,8 +247,8 @@ export function OrdersWorkspace({
   const [selectedOrderIds, setSelectedOrderIds] = useState<Set<string>>(new Set());
   const [savedViews, setSavedViews] = useState<SavedOrderView[]>([]);
   const [savedViewName, setSavedViewName] = useState("");
-  const [startOnPrint, setStartOnPrint] = useState(false);
   const [idempotencyKey, setIdempotencyKey] = useState<string | null>(null);
+  const actionLockRef = useRef<string | null>(null);
   const [expandedBatchId, setExpandedBatchId] = useState<string | null>(null);
   const [createdBatchId, setCreatedBatchId] = useState<string | null>(null);
 
@@ -252,6 +259,11 @@ export function OrdersWorkspace({
   const [info, setInfo] = useState<string | null>(null);
   const [statusDialogOrder, setStatusDialogOrder] = useState<OrderRow | null>(null);
   const [statusDraft, setStatusDraft] = useState<OrderStatus>("awaiting_fulfillment");
+  const [fulfillmentDialogOrder, setFulfillmentDialogOrder] = useState<OrderRow | null>(null);
+  const [fulfillmentCarrier, setFulfillmentCarrier] = useState("");
+  const [fulfillmentTrackingNumber, setFulfillmentTrackingNumber] = useState("");
+  const [fulfillmentTrackingUrl, setFulfillmentTrackingUrl] = useState("");
+  const [fulfillmentRequestKey, setFulfillmentRequestKey] = useState("");
 
   // Record/Import Order form
   const [marketplace, setMarketplace] = useState("ebay");
@@ -263,12 +275,6 @@ export function OrdersWorkspace({
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      try {
-        const raw = window.localStorage.getItem(START_ON_PRINT_KEY);
-        if (raw === "true") setStartOnPrint(true);
-      } catch {
-        // Ignore local storage access errors.
-      }
       try {
         const rawViews = window.localStorage.getItem(SAVED_VIEWS_KEY);
         if (!rawViews) return;
@@ -295,15 +301,6 @@ export function OrdersWorkspace({
     }, 0);
     return () => window.clearTimeout(timer);
   }, []);
-
-  function updateStartOnPrint(next: boolean) {
-    setStartOnPrint(next);
-    try {
-      window.localStorage.setItem(START_ON_PRINT_KEY, next ? "true" : "false");
-    } catch {
-      // Ignore local storage access errors.
-    }
-  }
 
   function persistSavedViews(next: SavedOrderView[]) {
     setSavedViews(next);
@@ -432,8 +429,64 @@ export function OrdersWorkspace({
         setError(json.error || "Could not update order status.");
         return;
       }
-      setInfo(`Order updated to ${ORDER_STATUS_LABELS[nextStatus]}.`);
+      setInfo(
+        `Local order updated to ${ORDER_STATUS_LABELS[nextStatus]} (not sent to the marketplace).`
+      );
       await refreshData();
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  function openFulfillmentDialog(order: OrderRow) {
+    setError(null);
+    setInfo(null);
+    setFulfillmentDialogOrder(order);
+    setFulfillmentCarrier(order.tracking_carrier ?? "");
+    setFulfillmentTrackingNumber(order.tracking_number ?? "");
+    setFulfillmentTrackingUrl(order.tracking_url ?? "");
+    setFulfillmentRequestKey(newIdempotencyKey());
+  }
+
+  async function handleMarketplaceFulfillment(orderId: string) {
+    setBusyAction(`fulfillment-${orderId}`);
+    setError(null);
+    setInfo(null);
+    try {
+      const res = await fetch(`/api/orders/${orderId}/fulfillment`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          request_key: fulfillmentRequestKey,
+          carrier: fulfillmentCarrier.trim(),
+          tracking_number: fulfillmentTrackingNumber.trim(),
+          tracking_url: fulfillmentTrackingUrl.trim() || null,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (json.order && typeof json.order === "object") {
+        setFulfillmentDialogOrder((prev) =>
+          prev && prev.id === orderId
+            ? ({ ...prev, ...(json.order as Partial<OrderRow>) } as OrderRow)
+            : prev
+        );
+      }
+      await refreshData();
+      if (!res.ok) {
+        const state =
+          json.localStatus || json.marketplaceStatus
+            ? ` Local status: ${formatMarketplace(json.localStatus)}. Marketplace: ${formatMarketplace(json.marketplaceStatus)}.`
+            : "";
+        setError(`${json.error || "Marketplace fulfillment failed."}${state}`);
+        return;
+      }
+      setInfo(
+        json.message ||
+          `Local status: ${formatMarketplace(json.localStatus)}. Marketplace: ${formatMarketplace(json.marketplaceStatus)}.`
+      );
+      if (json.marketplaceStatus === "confirmed" || json.marketplaceStatus === "unsupported") {
+        setFulfillmentDialogOrder(null);
+      }
     } finally {
       setBusyAction(null);
     }
@@ -498,6 +551,9 @@ export function OrdersWorkspace({
   }
 
   async function handleBatchAction(pl: PickListRecord, input: PickListAction) {
+    // Ignore repeated clicks before React disables the button.
+    if (actionLockRef.current) return;
+    actionLockRef.current = pl.id;
     setBusyAction(pl.id);
     setError(null);
     setInfo(null);
@@ -526,14 +582,13 @@ export function OrdersWorkspace({
       }
       await refreshData();
     } finally {
+      actionLockRef.current = null;
       setBusyAction(null);
     }
   }
 
   function handlePrint(pl: PickListRecord) {
     const batchNumber = pl.batch_number || "pick batch";
-    const firstPrint = Number(pl.print_count ?? 0) === 0;
-    const shouldStart = startOnPrint && firstPrint;
     const url = `/pick-lists/${pl.id}/print`;
     const popup = window.open(url, "_blank");
     if (!popup) router.push(url);
@@ -544,18 +599,14 @@ export function OrdersWorkspace({
         const res = await fetch(`/api/pick-lists/${pl.id}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "register_print", startPicking: shouldStart }),
+          body: JSON.stringify({ action: "register_print" }),
         });
         const json = await res.json().catch(() => ({}));
         if (!res.ok) {
           setError(json.error || "Could not record pick list print.");
           return;
         }
-        setInfo(
-          shouldStart
-            ? `Opened print view for ${batchNumber} and started picking.`
-            : `Opened print view for ${batchNumber}. Picking status did not change.`
-        );
+        setInfo(`Opened print view for ${batchNumber}. Picking status did not change.`);
         await refreshData();
       } catch {
         setError("Could not record pick list print.");
@@ -771,18 +822,6 @@ export function OrdersWorkspace({
             );
           })}
         </div>
-        <label className="flex cursor-pointer items-center gap-2 text-[11px] text-muted-foreground">
-          <input
-            type="checkbox"
-            checked={startOnPrint}
-            onChange={(event) => updateStartOnPrint(event.target.checked)}
-            className="h-3.5 w-3.5"
-          />
-          Start picking when first printing a pick list
-          <span className="rounded bg-muted px-1 py-0.5 text-[10px]">
-            {startOnPrint ? "ON" : "OFF"}
-          </span>
-        </label>
       </div>
 
       {createdBatch ? (
@@ -1243,6 +1282,36 @@ export function OrdersWorkspace({
                           <Badge variant="outline" className="text-[10px] capitalize">
                             {formatMarketplace(order.fulfillment_status)}
                           </Badge>
+                          {order.marketplace_fulfillment_status === "confirmed" ? (
+                            <p className="mt-0.5 text-[10px] text-emerald-700">
+                              Marketplace confirmed
+                            </p>
+                          ) : order.marketplace_fulfillment_status === "failed" ? (
+                            <p className="mt-0.5 text-[10px] text-destructive">
+                              Marketplace failed
+                            </p>
+                          ) : order.marketplace_fulfillment_status === "pending" ? (
+                            <p className="mt-0.5 text-[10px] text-muted-foreground">
+                              Marketplace pending
+                            </p>
+                          ) : order.marketplace_fulfillment_status === "unsupported" ? (
+                            <p className="mt-0.5 text-[10px] text-muted-foreground">
+                              Local only (marketplace unsupported)
+                            </p>
+                          ) : order.local_fulfilled_at ? (
+                            <p className="mt-0.5 text-[10px] text-muted-foreground">
+                              Local fulfilled
+                            </p>
+                          ) : null}
+                          {order.tracking_number ? (
+                            <p
+                              className="mt-0.5 max-w-[150px] truncate text-[10px] text-muted-foreground"
+                              title={`${order.tracking_carrier ?? ""} ${order.tracking_number}`.trim()}
+                            >
+                              {order.tracking_carrier ? `${order.tracking_carrier} · ` : ""}
+                              {order.tracking_number}
+                            </p>
+                          ) : null}
                         </td>
                         <td className="px-2 py-2 align-middle">
                           <Badge
@@ -1306,13 +1375,19 @@ export function OrdersWorkspace({
                               )}
                               <DropdownMenuSeparator />
                               <DropdownMenuItem
+                                onClick={() => openFulfillmentDialog(order)}
+                                className="text-xs"
+                              >
+                                Marketplace fulfillment &amp; tracking…
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
                                 onClick={() => {
                                   setStatusDialogOrder(order);
                                   setStatusDraft(order.order_status);
                                 }}
                                 className="text-xs"
                               >
-                                Update order status…
+                                Update local order status…
                               </DropdownMenuItem>
                             </DropdownMenuContent>
                           </DropdownMenu>
@@ -1515,7 +1590,7 @@ export function OrdersWorkspace({
         </DialogContent>
       </Dialog>
 
-      {/* Manual marketplace order status dialog */}
+      {/* Local order status dialog (does not contact the marketplace) */}
       <Dialog
         open={statusDialogOrder !== null}
         onOpenChange={(open) => {
@@ -1524,18 +1599,20 @@ export function OrdersWorkspace({
       >
         <DialogContent className="sm:max-w-sm">
           <DialogHeader>
-            <DialogTitle>Update order status</DialogTitle>
+            <DialogTitle>Update local order status</DialogTitle>
             <DialogDescription>
-              Marketplace status for{" "}
+              Local DeckLedger status for{" "}
               {statusDialogOrder?.order_number_label ??
                 statusDialogOrder?.external_order_id ??
                 "order"}
-              . Moving to shipped
-              deducts reserved inventory once; picking status is unchanged.
+              . This does not send anything to the marketplace. Moving to shipped
+              deducts reserved inventory once; picking status is unchanged. Use
+              Marketplace fulfillment &amp; tracking to send tracking and confirm
+              remote fulfillment.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-2">
-            <Label className="text-xs">Order status</Label>
+            <Label className="text-xs">Local order status</Label>
             <Select
               items={ORDER_STATUS_LABELS}
               value={statusDraft}
@@ -1570,8 +1647,150 @@ export function OrdersWorkspace({
               {statusDialogOrder && busyAction === `status-${statusDialogOrder.id}` && (
                 <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
               )}
-              Save Status
+              Save Local Status
             </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Marketplace fulfillment and tracking dialog */}
+      <Dialog
+        open={fulfillmentDialogOrder !== null}
+        onOpenChange={(open) => {
+          if (!open && !busy) setFulfillmentDialogOrder(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Marketplace fulfillment &amp; tracking</DialogTitle>
+            <DialogDescription>
+              Saves tracking locally, marks the order locally fulfilled, and sends
+              fulfillment to the marketplace when supported. Repeat requests reuse
+              the same request key.
+            </DialogDescription>
+          </DialogHeader>
+          {fulfillmentDialogOrder ? (
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <div className="rounded-md border p-2">
+                  <p className="text-[10px] uppercase tracking-wide text-muted-foreground">
+                    Local status
+                  </p>
+                  <p className="font-medium">
+                    {formatMarketplace(fulfillmentDialogOrder.order_status)}
+                    {fulfillmentDialogOrder.local_fulfilled_at ? " · locally fulfilled" : ""}
+                  </p>
+                </div>
+                <div className="rounded-md border p-2">
+                  <p className="text-[10px] uppercase tracking-wide text-muted-foreground">
+                    Marketplace
+                  </p>
+                  <p className="font-medium">
+                    {formatMarketplace(
+                      fulfillmentDialogOrder.marketplace_fulfillment_status || "not_submitted"
+                    )}
+                  </p>
+                  {fulfillmentDialogOrder.marketplace_fulfilled_at ? (
+                    <p className="text-[10px] text-muted-foreground">
+                      Confirmed {new Date(fulfillmentDialogOrder.marketplace_fulfilled_at).toLocaleString()}
+                    </p>
+                  ) : null}
+                </div>
+              </div>
+              {fulfillmentDialogOrder.marketplace_fulfillment_id ? (
+                <p className="break-all text-[11px] text-muted-foreground">
+                  Provider fulfillment ID: {fulfillmentDialogOrder.marketplace_fulfillment_id}
+                </p>
+              ) : null}
+              {fulfillmentDialogOrder.fulfillment_error ? (
+                <Alert variant="destructive">
+                  <AlertDescription className="text-xs">
+                    {fulfillmentDialogOrder.fulfillment_error}
+                  </AlertDescription>
+                </Alert>
+              ) : null}
+              {fulfillmentDialogOrder.marketplace_fulfillment_status === "confirmed" ? (
+                <p className="text-xs text-muted-foreground">
+                  This order is confirmed fulfilled on the marketplace. Tracking:{" "}
+                  {fulfillmentDialogOrder.tracking_carrier || "Carrier"}{" "}
+                  {fulfillmentDialogOrder.tracking_number || "—"}
+                </p>
+              ) : (
+                <>
+                  <div className="space-y-1">
+                    <Label className="text-xs" htmlFor="fulfillment-carrier">
+                      Carrier
+                    </Label>
+                    <Input
+                      id="fulfillment-carrier"
+                      className="h-8 text-xs"
+                      placeholder="e.g. USPS"
+                      value={fulfillmentCarrier}
+                      onChange={(event) => setFulfillmentCarrier(event.target.value)}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-xs" htmlFor="fulfillment-tracking">
+                      Tracking number
+                    </Label>
+                    <Input
+                      id="fulfillment-tracking"
+                      className="h-8 font-mono text-xs"
+                      placeholder="Tracking number"
+                      value={fulfillmentTrackingNumber}
+                      onChange={(event) => setFulfillmentTrackingNumber(event.target.value)}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-xs" htmlFor="fulfillment-tracking-url">
+                      Tracking URL (optional)
+                    </Label>
+                    <Input
+                      id="fulfillment-tracking-url"
+                      className="h-8 text-xs"
+                      placeholder="https://…"
+                      value={fulfillmentTrackingUrl}
+                      onChange={(event) => setFulfillmentTrackingUrl(event.target.value)}
+                    />
+                  </div>
+                  <p className="text-[11px] text-muted-foreground">
+                    eBay and Shopify support automatic marketplace fulfillment. Other
+                    marketplaces save local fulfillment and tracking only.
+                  </p>
+                </>
+              )}
+            </div>
+          ) : null}
+          <DialogFooter>
+            <Button
+              variant="outline"
+              disabled={busy}
+              onClick={() => setFulfillmentDialogOrder(null)}
+            >
+              Close
+            </Button>
+            {fulfillmentDialogOrder?.marketplace_fulfillment_status !== "confirmed" ? (
+              <Button
+                disabled={
+                  busy ||
+                  !fulfillmentDialogOrder ||
+                  !fulfillmentCarrier.trim() ||
+                  !fulfillmentTrackingNumber.trim()
+                }
+                onClick={async () => {
+                  if (!fulfillmentDialogOrder) return;
+                  await handleMarketplaceFulfillment(fulfillmentDialogOrder.id);
+                }}
+              >
+                {fulfillmentDialogOrder &&
+                  busyAction === `fulfillment-${fulfillmentDialogOrder.id}` && (
+                    <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
+                  )}
+                {fulfillmentDialogOrder?.marketplace_fulfillment_status === "failed"
+                  ? "Retry fulfillment"
+                  : "Fulfill & save tracking"}
+              </Button>
+            ) : null}
           </DialogFooter>
         </DialogContent>
       </Dialog>

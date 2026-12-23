@@ -545,11 +545,24 @@ async function findExistingActiveBatchForOrders(
 
 async function cleanupNewBatch(
   supabase: SupabaseClient,
+  businessId: string,
   pickListId: string
 ): Promise<void> {
-  await supabase.from("pick_list_items").delete().eq("pick_list_id", pickListId);
-  await supabase.from("pick_batch_orders").delete().eq("pick_list_id", pickListId);
-  await supabase.from("pick_lists").delete().eq("id", pickListId);
+  await supabase
+    .from("pick_list_items")
+    .delete()
+    .eq("pick_list_id", pickListId)
+    .eq("business_id", businessId);
+  await supabase
+    .from("pick_batch_orders")
+    .delete()
+    .eq("pick_list_id", pickListId)
+    .eq("business_id", businessId);
+  await supabase
+    .from("pick_lists")
+    .delete()
+    .eq("id", pickListId)
+    .eq("business_id", businessId);
 }
 
 /**
@@ -695,7 +708,7 @@ export async function createPickList(
     .insert(batchOrderRows);
   if (assignmentErr) {
     if (isUniqueViolation(assignmentErr)) {
-      await cleanupNewBatch(supabase, pickList.id);
+      await cleanupNewBatch(supabase, params.businessId, pickList.id);
       const existingBatch = await findExistingActiveBatchForOrders(
         supabase,
         params.businessId,
@@ -712,7 +725,7 @@ export async function createPickList(
       };
     }
     if (!isMissingRelationError(assignmentErr)) {
-      await cleanupNewBatch(supabase, pickList.id);
+      await cleanupNewBatch(supabase, params.businessId, pickList.id);
       return {
         ok: false,
         status: 500,
@@ -742,7 +755,7 @@ export async function createPickList(
   }
 
   if (pickItemRows.length === 0) {
-    await cleanupNewBatch(supabase, pickList.id);
+    await cleanupNewBatch(supabase, params.businessId, pickList.id);
     return {
       ok: false,
       status: 409,
@@ -756,7 +769,7 @@ export async function createPickList(
     .insert(pickItemRows);
   if (itemInsertErr) {
     // Safe retry: remove the partial batch header, associations, and rows.
-    await cleanupNewBatch(supabase, pickList.id);
+    await cleanupNewBatch(supabase, params.businessId, pickList.id);
     return {
       ok: false,
       status: 500,
@@ -985,7 +998,7 @@ export type PickListAction =
   | { action: "confirm_quantities"; items: Array<{ itemId: string; quantityPicked: number }> }
   | { action: "mark_picked" }
   | { action: "mark_packed" }
-  | { action: "register_print"; startPicking?: boolean };
+  | { action: "register_print" };
 
 export type TransitionPickListResult =
   | {
@@ -1075,7 +1088,11 @@ async function writePickEvent(
     business_id: params.businessId,
     pick_list_id: params.pickListId,
     action: params.action,
-    details: params.details ?? {},
+    details: {
+      ...(params.details ?? {}),
+      initiatedBy: params.userId,
+      initiatedByType: "user",
+    },
     performed_by: params.userId,
     created_at: new Date().toISOString(),
   });
@@ -1139,21 +1156,45 @@ export async function transitionPickList(
     if (currentStatus === "picking") {
       return { ok: true, status: "picking", listStatus: "picking" };
     }
-    await supabase
+    const startedAt = list.started_at || now;
+    const { data: updatedRows, error: startErr } = await supabase
       .from("pick_lists")
       .update({
         status: "picking",
-        started_at: list.started_at || now,
+        started_at: startedAt,
       })
       .eq("id", list.id)
-      .eq("business_id", params.businessId);
+      .eq("business_id", params.businessId)
+      .in("status", ["ready", "open", "in_progress"])
+      .select("id");
+    if (startErr) {
+      return { ok: false, status: 500, error: startErr.message };
+    }
+    if (!Array.isArray(updatedRows) || updatedRows.length === 0) {
+      // Another request changed the status first. Do not write a second audit event.
+      const { data: latest } = await supabase
+        .from("pick_lists")
+        .select("status")
+        .eq("id", list.id)
+        .eq("business_id", params.businessId)
+        .maybeSingle();
+      const latestStatus = normalizePickListStatus(
+        (latest as { status?: string } | null)?.status
+      );
+      return { ok: true, status: latestStatus, listStatus: latestStatus };
+    }
     await setOrdersPickingStatus(supabase, params.businessId, orderIds, "picking");
     await writePickEvent(supabase, {
       businessId: params.businessId,
       pickListId: list.id,
       userId: params.userId,
       action: "start_picking",
-      details: { batchNumber: batchLabel, orderIds, startedAt: list.started_at || now },
+      details: {
+        batchNumber: batchLabel,
+        orderIds,
+        startedAt,
+        trigger: "explicit_action",
+      },
     });
     return { ok: true, status: "picking", listStatus: "picking" };
   }
@@ -1395,38 +1436,9 @@ export async function transitionPickList(
     return { ok: true, status: "packed", listStatus: "packed" };
   }
 
-  // register_print: printing by itself never changes picking status unless the
-  // optional startPicking setting is explicitly enabled.
-  let nextStatus = currentStatus;
-  let startedByPrint = false;
-  if (
-    params.input.startPicking &&
-    list.status !== "picking" &&
-    list.status !== "picked" &&
-    list.status !== "packed" &&
-    list.status !== "canceled"
-  ) {
-    await supabase
-      .from("pick_lists")
-      .update({ status: "picking", started_at: list.started_at || now })
-      .eq("id", list.id)
-      .eq("business_id", params.businessId);
-    await setOrdersPickingStatus(supabase, params.businessId, orderIds, "picking");
-    nextStatus = "picking";
-    startedByPrint = true;
-    await writePickEvent(supabase, {
-      businessId: params.businessId,
-      pickListId: list.id,
-      userId: params.userId,
-      action: "start_picking",
-      details: {
-        batchNumber: batchLabel,
-        orderIds,
-        startedAt: list.started_at || now,
-        trigger: "first_print",
-      },
-    });
-  }
+  // register_print: printing and reprinting only record print metadata.
+  // They never change picking status, item state, fulfillment, or orders.
+  const nextStatus = currentStatus;
   const printCount = Number(list.print_count ?? 0) + 1;
   const { error: printErr } = await supabase
     .from("pick_lists")
@@ -1444,8 +1456,9 @@ export async function transitionPickList(
     details: {
       batchNumber: batchLabel,
       printCount,
-      startedPicking: startedByPrint,
+      startedPicking: false,
       status: nextStatus,
+      trigger: "print",
     },
   });
   return {

@@ -1194,35 +1194,94 @@ export interface EbayOrderRecord {
   }>;
 }
 
+export interface EbayOrderPageInfo {
+  offset: number;
+  total: number;
+  pages: number;
+  hasMore: boolean;
+}
+
 export async function fetchEbayOrders(params: {
   accessToken: string;
   sinceIso?: string;
   limit?: number;
+  maxPages?: number;
   fetchImpl?: FetchLike;
-}): Promise<EbayApiResult<{ orders: EbayOrderRecord[]; total: number }>> {
-  const qs = new URLSearchParams({
-    limit: String(Math.min(200, Math.max(1, params.limit ?? 50))),
-  });
-  if (params.sinceIso) {
-    qs.set("filter", `lastmodifieddate:[${params.sinceIso}..]`);
+}): Promise<
+  EbayApiResult<{ orders: EbayOrderRecord[]; total: number }> & {
+    pageInfo?: EbayOrderPageInfo;
+  }
+> {
+  const limit = Math.min(200, Math.max(1, Math.floor(params.limit ?? 100)));
+  const maxPages = Math.max(1, Math.min(100, Math.floor(params.maxPages ?? 50)));
+  const orders: EbayOrderRecord[] = [];
+  const seen = new Set<string>();
+  let offset = 0;
+  let total: number | null = null;
+  let pages = 0;
+  let lastStatus = 200;
+
+  while (pages < maxPages) {
+    const qs = new URLSearchParams({
+      limit: String(limit),
+      offset: String(offset),
+    });
+    if (params.sinceIso) {
+      qs.set("filter", `lastmodifieddate:[${params.sinceIso}..]`);
+    }
+
+    const res = await ebayApiRequest<{
+      orders?: EbayOrderRecord[];
+      total?: number | string;
+    }>(`/sell/fulfillment/v1/order?${qs.toString()}`, {
+      accessToken: params.accessToken,
+      fetchImpl: params.fetchImpl,
+    });
+
+    if (!res.ok) return { ok: false, status: res.status, error: res.error };
+    lastStatus = res.status;
+    pages += 1;
+
+    const pageOrders = res.data?.orders ?? [];
+    for (const order of pageOrders) {
+      const key = order.orderId || `page-${pages}-${orders.length}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      orders.push(order);
+    }
+
+    const parsedTotal = Number(res.data?.total);
+    if (Number.isFinite(parsedTotal) && parsedTotal >= 0) {
+      total = Math.max(total ?? 0, parsedTotal);
+    }
+    if (pageOrders.length === 0) break;
+    if (pageOrders.length < limit) break;
+    if (total !== null && orders.length >= total) break;
+    offset += pageOrders.length;
+
+    if (pages >= maxPages && (total === null || orders.length < total)) {
+      return {
+        ok: false,
+        status: lastStatus,
+        error: {
+          status: lastStatus,
+          code: "EBAY_ORDER_PAGE_LIMIT",
+          message: `eBay order pagination exceeded the ${maxPages}-page safety limit (${orders.length} of ${total ?? "unknown"} orders fetched).`,
+        },
+      };
+    }
   }
 
-  const res = await ebayApiRequest<{
-    orders?: EbayOrderRecord[];
-    total?: number;
-  }>(`/sell/fulfillment/v1/order?${qs.toString()}`, {
-    accessToken: params.accessToken,
-    fetchImpl: params.fetchImpl,
-  });
-
-  if (!res.ok) return { ok: false, status: res.status, error: res.error };
-
+  const resolvedTotal = total ?? orders.length;
   return {
     ok: true,
-    status: res.status,
-    data: {
-      orders: res.data?.orders ?? [],
-      total: res.data?.total ?? (res.data?.orders?.length ?? 0),
+    status: lastStatus,
+    data: { orders, total: resolvedTotal },
+    pageInfo: {
+      offset,
+      total: resolvedTotal,
+      pages,
+      hasMore: orders.length < resolvedTotal,
     },
   };
 }
