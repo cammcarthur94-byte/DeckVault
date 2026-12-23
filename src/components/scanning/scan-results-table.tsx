@@ -2416,7 +2416,7 @@ export function ScanResultsTable({
 
       {/* Add All / Add Selected Confirmation Dialog */}
       <AddToInventoryDialog
-        key={addDialogMode ?? "closed"}
+        key={`add-inventory:${addDialogMode ?? "closed"}`}
         open={addDialogMode !== null}
         onOpenChange={(open) => {
           if (!open) setAddDialogMode(null);
@@ -2433,7 +2433,7 @@ export function ScanResultsTable({
 
       {/* Bulk Edit / Assign Location Dialog */}
       <BulkEditDialog
-        key={bulkDialogMode ?? "closed"}
+        key={`bulk-edit:${bulkDialogMode ?? "closed"}`}
         open={bulkDialogMode !== null}
         onOpenChange={(open) => {
           if (!open) setBulkDialogMode(null);
@@ -2448,7 +2448,7 @@ export function ScanResultsTable({
 
       {/* Single-Card Inline Attribute Editor */}
       <InlineEditDialog
-        key={editingItem?.id ?? "none"}
+        key={`inline-edit:${editingItem?.id ?? "closed"}`}
         item={editingItem}
         open={editingItem !== null}
         onOpenChange={(open) => {
