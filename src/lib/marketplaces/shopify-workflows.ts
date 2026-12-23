@@ -714,6 +714,7 @@ export async function publishInventoryItemToShopify(
     overridePrice?: number | null;
     locationId?: string | null;
     existingListingId?: string | null;
+    preclaimedListingId?: string | null;
     allowAdditionalListing?: boolean;
     contentOverride?: {
       title?: string;
@@ -760,6 +761,7 @@ async function publishInventoryItemToShopifyUnlocked(
     overridePrice?: number | null;
     locationId?: string | null;
     existingListingId?: string | null;
+    preclaimedListingId?: string | null;
     allowAdditionalListing?: boolean;
     contentOverride?: {
       title?: string;
@@ -973,7 +975,15 @@ async function publishInventoryItemToShopifyUnlocked(
   // Concurrency guard: only one publish may create/update the external product
   // for an unlinked placeholder row at a time. A second request reuses a
   // verified product if one already landed, otherwise asks the user to retry.
-  if (
+  // The listing management route claims the row as "publishing" before calling
+  // this workflow, so accept that same row as our own claim.
+  const preclaimedByCaller =
+    Boolean(options.preclaimedListingId) &&
+    existingListing?.id === options.preclaimedListingId &&
+    (existingListing?.status || "").toLowerCase() === "publishing";
+  if (preclaimedByCaller) {
+    claimedByUs = true;
+  } else if (
     !claimedByUs &&
     existingListing &&
     !existingListing.external_product_id &&

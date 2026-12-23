@@ -295,6 +295,7 @@ export async function publishRemoteListing(
             : "ACTIVE",
         overridePrice: patch.price,
         existingListingId: listingId,
+        preclaimedListingId: listingId,
         contentOverride: { title: patch.title },
       }
     );

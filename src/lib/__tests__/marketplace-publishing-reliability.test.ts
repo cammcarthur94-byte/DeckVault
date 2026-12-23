@@ -653,6 +653,48 @@ describe("Shopify publishing duplicate protection", () => {
     });
   });
 
+  it("accepts a listing preclaimed as publishing by the listing route", async () => {
+    const tables = shopifyTables();
+    tables.marketplace_listings.push({
+      id: "shop-row-preclaimed",
+      business_id: BIZ,
+      connection_id: SHOP_CONN,
+      inventory_item_id: ITEM,
+      marketplace_id: "SHOPIFY",
+      sku: "SHOP-SKU-PRE",
+      title: "Old product",
+      listing_price: 6,
+      currency: "CAD",
+      quantity: 4,
+      status: "publishing",
+      external_listing_id: null,
+      external_product_id: null,
+      external_variant_id: null,
+      metadata: {},
+      updated_at: new Date().toISOString(),
+    });
+    const fake = createFakeSupabase({ tables });
+
+    const result = await publishInventoryItemToShopify(
+      fake.client,
+      BIZ,
+      SHOP_CONN,
+      ITEM,
+      {
+        existingListingId: "shop-row-preclaimed",
+        preclaimedListingId: "shop-row-preclaimed",
+      }
+    );
+    expect(result.ok).toBe(true);
+    expect(result.action).toBe("created");
+    expect(mockCreateShopify).toHaveBeenCalledTimes(1);
+    expect(fake.tables.marketplace_listings).toHaveLength(1);
+    expect(fake.tables.marketplace_listings[0]).toMatchObject({
+      external_product_id: "gid://shopify/Product/77",
+      status: "active",
+    });
+  });
+
   it("concurrent publishing creates one product and preserves shared inventory quantities", async () => {
     const fake = createFakeSupabase({ tables: shopifyTables() });
     const [a, b] = await Promise.all([
