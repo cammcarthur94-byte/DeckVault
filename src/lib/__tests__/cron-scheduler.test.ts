@@ -59,6 +59,21 @@ describe("Supabase Cron scheduler migration", () => {
     ) as { crons?: unknown[] };
     expect(vercelConfig.crons ?? []).toEqual([]);
   });
+
+  it("centralizes Vault config reads and validates the app URL origin", async () => {
+    const root = process.cwd();
+    const migration = await fs.readFile(
+      path.join(root, "supabase", "migrations", "0019_cron_security_hardening.sql"),
+      "utf8"
+    );
+
+    expect(migration).toContain("public.deckledger_cron_config");
+    expect(migration).toContain("no path, query, or credentials");
+    expect(migration).toContain(
+      "revoke all on function public.deckledger_cron_config() from public, anon, authenticated"
+    );
+    expect(migration).not.toMatch(/Bearer\s+[A-Za-z0-9._-]{12,}/i);
+  });
 });
 
 describe("Cron endpoint authentication", () => {

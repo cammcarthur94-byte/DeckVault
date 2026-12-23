@@ -133,7 +133,7 @@ Safe inserted items are removed with their import movement; safe merged incremen
 - `src/lib/inventory/import/correction.ts` — single-row correction from import history with audit trail and re-matching.
 - `src/app/api/inventory/import/[importId]/rows/[rowId]/route.ts` — `PATCH` endpoint for single-row correction.
 - `src/app/api/inventory/import/[importId]/route.ts` — import detail, retry, rollback.
-- `supabase/migrations/0003_inventory_imports.sql` — additive columns, import tables, RLS, apply/rollback RPCs.
+- `supabase/migrations/00030_inventory_imports.sql` — additive columns, import tables, RLS, apply/rollback RPCs.
 - `src/lib/__tests__/inventory-import-formats.test.ts`
 - `src/lib/__tests__/inventory-import-matching-duplicates.test.ts`
 - `src/lib/__tests__/inventory-import-preview-processor.test.ts`
@@ -171,7 +171,7 @@ New tests cover:
 
 ### Live verification (2026-12-20)
 
-- Migration `0003_inventory_imports.sql` was applied to the Supabase project used by `.env.local`; the new columns and RPCs were confirmed in the live schema.
+- Migration `00030_inventory_imports.sql` was applied to the Supabase project used by `.env.local`; the new columns and RPCs were confirmed in the live schema.
 - The apply and rollback RPCs were exercised through the authenticated REST API with RLS enabled: insert, blocked double-apply, merge increment, rollback of a merge, rollback of an insert, and final `rolled_back` status.
 - The SQL migration was also validated in an in-process Postgres (PGlite) for apply, double-apply refusal, merge, rollback, bad-location rejection, later-movement rollback blocking, and the `correction_history` column.
 - The 7-step wizard was run in an authenticated browser against a production build with a 3-row test CSV: auto column mapping, live catalog preview (2 matched, 1 unmatched with conflict details), location creation mapping, background commit, and results.
@@ -180,7 +180,7 @@ New tests cover:
 
 ## Remaining limitations
 
-- **Migration per environment**: migration `0003_inventory_imports.sql` is applied to the Supabase project verified above. Apply it to any other target database before deploying the importer.
+- **Migration per environment**: migration `00030_inventory_imports.sql` is applied to the Supabase project verified above. Apply it to any other target database before deploying the importer.
 - **Unverified platforms**: SortSwift and TCG Automate exports with proprietary headers are not auto-identified and must be mapped manually; compatibility is not claimed.
 - **Provider ID resolution**: only Scryfall ID resolves directly to a catalog card for free. TCGplayer product/SKU IDs, BinderPOS IDs, and ManaBox IDs are preserved for audit/duplicate detection and do not bypass catalog verification.
 - **Matching accuracy** is not benchmarked against live catalog data; verify `NEEDS REVIEW` rows.

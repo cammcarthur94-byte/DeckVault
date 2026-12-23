@@ -10,14 +10,24 @@ const errors = [];
 const requiredMigration = "0015_saas_production_infrastructure.sql";
 const correctiveMigration = "0016_critical_security_and_quota_fixes.sql";
 const cronMigration = "0018_supabase_cron_scheduler.sql";
+const cronSecurityMigration = "0019_cron_security_hardening.sql";
+const seenVersions = new Map();
 
 if (entries.length === 0) {
   errors.push("No migration files found.");
 }
 
 for (const name of entries) {
-  if (!/^\d{4}_[a-z0-9_]+\.sql$/.test(name)) {
+  if (!/^\d{4,}_[a-z0-9_]+\.sql$/.test(name)) {
     errors.push(`Invalid migration filename: ${name}`);
+  }
+  const version = /^(\d+)_/.exec(name)?.[1];
+  if (version) {
+    if (seenVersions.has(version)) {
+      errors.push(`Duplicate migration version prefix ${version}: ${seenVersions.get(version)} and ${name}`);
+    } else {
+      seenVersions.set(version, name);
+    }
   }
   const sql = await fs.readFile(path.join(migrationsDir, name), "utf8");
   if (!sql.trim()) {
@@ -116,6 +126,27 @@ if (!entries.includes(cronMigration)) {
   }
   if (/Bearer\s+[A-Za-z0-9._-]{12,}/i.test(sql)) {
     errors.push(`${cronMigration} appears to contain a hardcoded bearer credential.`);
+  }
+}
+
+if (!entries.includes(cronSecurityMigration)) {
+  errors.push(`Missing required Supabase Cron security migration: ${cronSecurityMigration}`);
+} else {
+  const sql = await fs.readFile(path.join(migrationsDir, cronSecurityMigration), "utf8");
+  const requiredSnippets = [
+    "public.deckledger_cron_config",
+    "no path, query, or credentials",
+    "revoke all on function public.deckledger_cron_config() from public, anon, authenticated",
+    "create or replace function public.queue_deckledger_cron_request",
+    "create or replace function public.configure_deckledger_cron_jobs",
+  ];
+  for (const snippet of requiredSnippets) {
+    if (!sql.toLowerCase().includes(snippet.toLowerCase())) {
+      errors.push(`${cronSecurityMigration} is missing required statement: ${snippet}`);
+    }
+  }
+  if (/Bearer\s+[A-Za-z0-9._-]{12,}/i.test(sql)) {
+    errors.push(`${cronSecurityMigration} appears to contain a hardcoded bearer credential.`);
   }
 }
 

@@ -93,7 +93,7 @@ Database rollback:
 
 Supabase Cron is the primary scheduler. It uses `pg_cron` for timekeeping and `pg_net` for HTTPS requests. The Vercel Cron schedules are removed from `vercel.json` because the Hobby plan rejects non-daily schedules and the live project had no active Vercel Crons.
 
-Migration `0018_supabase_cron_scheduler.sql` creates these named jobs when both Vault secrets exist:
+Migration `0018_supabase_cron_scheduler.sql` creates these named jobs when both Vault secrets exist. Migration `0019_cron_security_hardening.sql` centralizes the Vault reads and validates `deckledger_app_url` as a strict HTTPS origin with no path, query, or credentials:
 
 | Job name | Schedule | Action |
 |---|---|---|
@@ -173,7 +173,7 @@ limit 100;
 
 ## 8. Production-readiness checklist
 
-- [ ] Migrations 0001–0018 applied; `npm run verify:migrations` passes; `/api/health` is 200 with `ready: true`.
+- [ ] Migrations 0001–0019 applied; migration history is aligned in `supabase_migrations.schema_migrations`; `npm run verify:migrations` passes; `/api/health` is 200 with `ready: true`.
 - [ ] Production env vars set, including `DEFAULT_MONTHLY_SCAN_QUOTA` and `CRON_SECRET`; secrets not committed.
 - [ ] Supabase Vault contains `deckledger_app_url` and `deckledger_cron_secret`; neither value is in source or SQL.
 - [ ] Supabase Cron shows both jobs scheduled; `cron.job_run_details` has successful runs; `cron_execution_log` shows HTTP 200 for scan jobs and marketplace sync.
@@ -189,9 +189,9 @@ limit 100;
 
 ## 9. Known launch blockers / prerequisites
 
-- Hosted Supabase project must have migrations through 0018 applied. Migration history must be aligned so future migrations are tracked.
+- Hosted Supabase project must have migrations through 0019 applied and recorded in `supabase_migrations.schema_migrations`. Use `npx supabase db push` for future migrations.
 - Production backups/PITR and storage backup policy must be enabled in Supabase/Vercel before real customer data is accepted.
 - A real billing provider integration is out of scope and not configured; paid plans remain inactive until entitlements and webhook billing are implemented.
 - Multi-instance rate limits require migrations 0015/0016 and a configured server-side `SUPABASE_SECRET_KEY` (or `SUPABASE_SERVICE_ROLE_KEY`); memory fallback is single-instance only.
-- Supabase Cron is not operational until both Vault secrets exist, migration 0018 is applied, both scheduled runs return HTTP 200 in `cron_execution_log`, and `vercel.json` has no cron schedules.
+- Supabase Cron is not operational until both Vault secrets exist, migrations 0018 and 0019 are applied, both scheduled runs return HTTP 200 in `cron_execution_log`, and `vercel.json` has no cron schedules.
 - Live marketplace API credentials and webhook verification must be validated per provider in staging before enabling production sync/publish.

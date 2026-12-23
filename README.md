@@ -60,12 +60,12 @@ Add `<your-app-url>/auth/callback` to Supabase Authentication > URL Configuratio
 
 ## Supabase migrations
 
-The SQL files in `supabase/migrations/` apply in filename order:
+The SQL files in `supabase/migrations/` apply in migration version order (the Supabase CLI sorts by the numeric version prefix):
 
 1. `0001_initial_schema.sql`
 2. `0002_storage_and_scanning.sql`
-3. `0003_inventory_imports.sql`
-4. `0003_marketplace_integrations.sql`
+3. `0003_marketplace_integrations.sql`
+4. `00030_inventory_imports.sql` — uses a distinct version prefix so it does not collide with `0003`
 5. `0004_add_marketplace_providers.sql`
 6. `0005_inventory_sync_and_reconciliation.sql`
 7. `0006_inventory_combine_duplicates.sql`
@@ -81,6 +81,7 @@ The SQL files in `supabase/migrations/` apply in filename order:
 17. `0016_critical_security_and_quota_fixes.sql` — removes client entitlement/usage writes, adds explicit unlimited quota flag, hardens quota and rate-limit RPCs
 18. `0017_marketplace_readiness.sql` — webhook and sync readiness columns for marketplace connections
 19. `0018_supabase_cron_scheduler.sql` — enables pg_cron + pg_net, stores cron execution logs, and schedules the Vault-backed Supabase Cron jobs
+20. `0019_cron_security_hardening.sql` — centralizes Vault cron configuration reads and restricts the app URL to a strict HTTPS origin
 
 Run the static migration check before deploying:
 
