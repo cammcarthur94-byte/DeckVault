@@ -19,7 +19,6 @@ jobs:
     env:
       SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
       BACKUP_ENCRYPTION_KEY: ${{ secrets.BACKUP_ENCRYPTION_KEY }}
-      BACKUP_WORK_DIR: ${{ runner.temp }}/deckledger-db-backup
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -46,8 +45,8 @@ jobs:
       - name: Create and verify encrypted backup
         shell: bash
         run: |
-          bash scripts/database-backup.sh backup "$BACKUP_WORK_DIR"
-          bash scripts/database-backup.sh verify "$BACKUP_WORK_DIR"
+          bash scripts/database-backup.sh backup "$RUNNER_TEMP/deckledger-db-backup"
+          bash scripts/database-backup.sh verify "$RUNNER_TEMP/deckledger-db-backup"
 
       - name: Upload encrypted backup
         uses: actions/upload-artifact@v4
