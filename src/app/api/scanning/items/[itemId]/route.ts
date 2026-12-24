@@ -10,6 +10,7 @@ import {
 } from "@/lib/scanning/persist";
 import { runHybridRecognitionPipeline } from "@/lib/scanning/pipeline";
 import type { CatalogCardResult } from "@/lib/scanning/types";
+import { GAME_CONFIG_LIST } from "@/config/games";
 
 const catalogCardSchema = z.object({
   gameSlug: z.string().min(1),
@@ -45,6 +46,64 @@ const manualOverridesSchema = z
     acquisitionCost: z.number().min(0).max(999999).nullable().optional(),
   })
   .nullable();
+
+const IDENTITY_OVERRIDE_KEYS = [
+  "cardName",
+  "gameSlug",
+  "setName",
+  "cardNumber",
+  "rarity",
+] as const;
+
+/** Keeps quantity/cost overrides, but lets the selected catalog card win identity fields. */
+function clearIdentityOverrides(
+  vision: Record<string, unknown>
+): Record<string, unknown> {
+  const existing = vision.manualOverrides;
+  if (!existing || typeof existing !== "object") return vision;
+  const next = { ...(existing as Record<string, unknown>) };
+  for (const key of IDENTITY_OVERRIDE_KEYS) delete next[key];
+  const result = { ...vision };
+  if (Object.keys(next).length > 0) result.manualOverrides = next;
+  else delete result.manualOverrides;
+  return result;
+}
+
+function gameDisplayName(slug: string | null | undefined): string | undefined {
+  if (!slug) return undefined;
+  return GAME_CONFIG_LIST.find((game) => game.slug === slug)?.displayName ?? slug;
+}
+
+function mergeConfirmedIdentification(
+  vision: Record<string, unknown>,
+  fields: {
+    game?: string | null;
+    name?: string | null;
+    set?: string | null;
+    cardNumber?: string | null;
+    setCode?: string | null;
+    rarity?: string | null;
+    finish?: string | null;
+  }
+): Record<string, unknown> {
+  const current = vision.cardIdentification;
+  if (!current || typeof current !== "object") return vision;
+  return {
+    ...vision,
+    cardIdentification: {
+      ...(current as Record<string, unknown>),
+      ...(fields.game !== undefined ? { game: fields.game } : {}),
+      ...(fields.name !== undefined ? { name: fields.name } : {}),
+      ...(fields.set !== undefined ? { set: fields.set } : {}),
+      ...(fields.cardNumber !== undefined ? { card_number: fields.cardNumber } : {}),
+      ...(fields.setCode !== undefined ? { set_code: fields.setCode } : {}),
+      ...(fields.rarity !== undefined ? { rarity: fields.rarity } : {}),
+      ...(fields.finish !== undefined ? { finish: fields.finish } : {}),
+      needs_manual_review: false,
+      review_reason: null,
+    },
+  };
+}
 
 const patchItemSchema = z.object({
   action: z.enum(["update", "retry"]).default("update"),
@@ -150,7 +209,11 @@ export async function PATCH(
       decision,
     });
 
-    return NextResponse.json({ retried: true, status: decision.status });
+    return NextResponse.json({
+      retried: true,
+      status: decision.status,
+      diagnosticReason: decision.diagnosticReason ?? null,
+    });
   }
 
   const updates: Record<string, unknown> = {};
@@ -290,12 +353,15 @@ export async function PATCH(
     }
     updates.matched_catalog_id = catalogId;
     updates.status = "matched";
+    updates.finish_override = null;
     // Keep the original AI confidence separate from user confirmation.
     updates.review_reason = null;
     updates.market_price_snapshot = card.marketValue;
     updates.currency = card.currency;
     updates.price_source = card.priceSource;
-    updates.price_retrieved_at = card.priceRetrievedAt;
+    updates.price_retrieved_at =
+      card.priceRetrievedAt ??
+      (card.marketValue !== null ? new Date().toISOString() : null);
 
     // Phase 9: Record structured user correction with field-level diff & recognition evidence
     // (stored for validated benchmark creation only — never auto-retrains models).
@@ -364,8 +430,20 @@ export async function PATCH(
       incorrectFields.push("finish");
     }
 
+    const confirmedVision = mergeConfirmedIdentification(
+      clearIdentityOverrides(existingVision),
+      {
+        game: gameDisplayName(card.gameSlug),
+        name: card.cardName,
+        set: card.setName,
+        cardNumber: card.cardNumber,
+        setCode: card.setCode,
+        rarity: card.rarity,
+        finish: card.finish,
+      }
+    );
     updates.vision_raw = {
-      ...existingVision,
+      ...confirmedVision,
       userConfirmed: {
         catalogId,
         confirmedAt,
@@ -401,6 +479,7 @@ export async function PATCH(
   } else if (parsed.data.matchedCatalogId) {
     updates.matched_catalog_id = parsed.data.matchedCatalogId;
     updates.status = "matched";
+    updates.finish_override = null;
     // Do not overwrite AI confidence with 100% after manual confirmation.
     updates.review_reason = null;
 
@@ -455,8 +534,20 @@ export async function PATCH(
         incorrectFields.push("rarity");
       }
     }
+    const confirmedVision = mergeConfirmedIdentification(
+      clearIdentityOverrides(existingVision),
+      {
+        game: gameDisplayName(correctedCard?.game_slug),
+        name: correctedCard?.card_name,
+        set: correctedCard?.set_name,
+        cardNumber: correctedCard?.card_number,
+        setCode: correctedCard?.set_code,
+        rarity: correctedCard?.rarity,
+        finish: correctedCard?.finish,
+      }
+    );
     updates.vision_raw = {
-      ...existingVision,
+      ...confirmedVision,
       userConfirmed: {
         catalogId: parsed.data.matchedCatalogId,
         confirmedAt,
@@ -499,12 +590,10 @@ export async function PATCH(
       .limit(1)
       .maybeSingle();
 
-    if (latestPrice) {
-      updates.market_price_snapshot = latestPrice.market_value;
-      updates.currency = latestPrice.currency;
-      updates.price_source = latestPrice.price_source;
-      updates.price_retrieved_at = latestPrice.retrieved_at;
-    }
+    updates.market_price_snapshot = latestPrice?.market_value ?? null;
+    updates.currency = latestPrice?.currency ?? null;
+    updates.price_source = latestPrice?.price_source ?? null;
+    updates.price_retrieved_at = latestPrice?.retrieved_at ?? null;
   }
 
   const { data: updated, error: updateErr } = await supabase

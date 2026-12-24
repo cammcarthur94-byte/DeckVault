@@ -110,15 +110,31 @@ export async function GET(
     }
   }
 
-  const enrichedItems = rawItems.map((item) => ({
-    ...item,
-    front_signed_url: item.front_image_path
-      ? signedUrlMap.get(item.front_image_path) ?? null
-      : null,
-    back_signed_url: item.back_image_path
-      ? signedUrlMap.get(item.back_image_path) ?? null
-      : null,
-  }));
+  const enrichedItems = rawItems.map((item) => {
+    const visionRaw =
+      item.vision_raw && typeof item.vision_raw === "object"
+        ? (item.vision_raw as Record<string, unknown>)
+        : null;
+    const diagnosticReason =
+      (typeof item.diagnostic_reason === "string" &&
+      item.diagnostic_reason.trim()
+        ? item.diagnostic_reason
+        : null) ??
+      (typeof visionRaw?.diagnosticReason === "string" &&
+      visionRaw.diagnosticReason.trim()
+        ? visionRaw.diagnosticReason
+        : null);
+    return {
+      ...item,
+      diagnosticReason,
+      front_signed_url: item.front_image_path
+        ? signedUrlMap.get(item.front_image_path) ?? null
+        : null,
+      back_signed_url: item.back_image_path
+        ? signedUrlMap.get(item.back_image_path) ?? null
+        : null,
+    };
+  });
 
   const qr = await buildMobileScanQr(session);
 

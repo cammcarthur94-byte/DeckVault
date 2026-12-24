@@ -397,6 +397,11 @@ function resolveGameFields(
     if (!rarity) {
       reviewReasons.push("Sports variant/rarity did not map to the strict enum");
     }
+    if (card && card.metadata?.exactCatalogId === false) {
+      reviewReasons.push(
+        "No exact sports catalog ID found — choose the correct card from the top candidates"
+      );
+    }
   }
 
   if (
@@ -450,6 +455,9 @@ function toCandidateSummary(
     finish: card.finish ?? null,
     confidence_score:
       typeof confidenceScore === "number" ? clampConfidence(confidenceScore) : null,
+    market_value: card.marketValue,
+    currency: card.currency,
+    price_source: card.priceSource,
     external_provider: card.externalProvider,
     external_id: card.externalId,
     image_url: card.imageUrl,

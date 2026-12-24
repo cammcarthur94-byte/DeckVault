@@ -67,7 +67,9 @@ export async function processQueuedScanJobs(
   }
 ): Promise<{ processed: number; failed: number; remaining: number }> {
   const limit = Math.min(20, Math.max(1, params.limit ?? 8));
-  const concurrency = Math.min(4, Math.max(1, params.concurrency ?? 3));
+  // Gemini Vision allows at most 3 in-flight requests. The vision client also
+  // enforces this cap globally across overlapping queue passes.
+  const concurrency = Math.min(3, Math.max(1, params.concurrency ?? 3));
 
   // Recover jobs abandoned in "running" after a process interruption.
   const staleBefore = new Date(Date.now() - 2 * 60 * 1000).toISOString();
@@ -115,6 +117,7 @@ export async function processQueuedScanJobs(
             status: "failed",
             error_message: staleError,
             review_reason: staleError,
+            diagnostic_reason: staleError,
           })
           .eq("id", payload.scanItemId)
           .eq("business_id", params.businessId);
@@ -252,6 +255,7 @@ export async function processQueuedScanJobs(
               status: "failed",
               error_message: msg,
               review_reason: msg,
+              diagnostic_reason: msg,
             })
             .eq("id", payload.scanItemId)
             .eq("business_id", params.businessId);

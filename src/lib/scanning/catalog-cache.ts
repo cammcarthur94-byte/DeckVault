@@ -1,7 +1,9 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { CatalogCardResult } from "@/lib/scanning/types";
 
-const DEFAULT_CACHE_TTL_HOURS = 24;
+/** Shared catalog metadata stays fresh for 7 days; prices expire after 24 hours. */
+export const CATALOG_METADATA_TTL_HOURS = 7 * 24;
+export const CATALOG_PRICING_TTL_HOURS = 24;
 
 interface CatalogRow {
   id: string;
@@ -38,7 +40,6 @@ export async function lookupLocalCatalogCache(
     setCode?: string | null;
     language?: string | null;
     limit?: number;
-    ttlHours?: number;
   }
 ): Promise<CatalogCardResult[]> {
   const name = (params.cardName ?? "").trim();
@@ -47,9 +48,11 @@ export async function lookupLocalCatalogCache(
   const setCode = (params.setCode ?? "").trim();
   if (!name && !bareNum) return [];
 
-  const ttlHours = params.ttlHours ?? DEFAULT_CACHE_TTL_HOURS;
   const cutoffIso = new Date(
-    Date.now() - ttlHours * 60 * 60 * 1000
+    Date.now() - CATALOG_METADATA_TTL_HOURS * 60 * 60 * 1000
+  ).toISOString();
+  const priceCutoffIso = new Date(
+    Date.now() - CATALOG_PRICING_TTL_HOURS * 60 * 60 * 1000
   ).toISOString();
   const limit = params.limit ?? 10;
   const language = params.language?.trim().toLowerCase();
@@ -127,7 +130,7 @@ export async function lookupLocalCatalogCache(
     .from("market_prices")
     .select("card_catalog_id, market_value, currency, price_source, retrieved_at")
     .in("card_catalog_id", ids)
-    .gte("retrieved_at", cutoffIso)
+    .gte("retrieved_at", priceCutoffIso)
     .order("retrieved_at", { ascending: false });
 
   const latestPriceMap = new Map<

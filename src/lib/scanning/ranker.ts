@@ -6,6 +6,11 @@ import type {
   VisionExtractionResult,
 } from "@/lib/scanning/types";
 import {
+  CATALOG_MISS_REASON,
+  getVisionDiagnosticReason,
+  lowConfidenceReason,
+} from "@/lib/scanning/diagnostic-reason";
+import {
   detectLanguageFromText,
   extractDeterministicOcrSignals,
 } from "@/lib/scanning/ocr-signals";
@@ -813,6 +818,8 @@ export function evaluateRecognitionDecision(
         extraction.error ||
         "No AI Vision provider configured. Use manual catalog search to identify this card.",
       uncertainFields: extraction.evidence?.uncertainFields ?? ["cardName", "set", "rarity"],
+      diagnosticReason:
+        extraction.diagnosticReason ?? "Vision provider not configured",
       extraction,
       catalogProvider,
     };
@@ -831,23 +838,43 @@ export function evaluateRecognitionDecision(
       uncertainFields: ["cardName", "cardNumber", "set", "rarity"],
       extraction,
       catalogProvider,
+      diagnosticReason:
+        extraction.diagnosticReason ??
+        getVisionDiagnosticReason(new Error(extraction.error)),
     };
   }
 
   if (catalogCards.length === 0) {
+    if (!extraction.cardName?.trim()) {
+      return {
+        status: "needs_review",
+        verificationTier: "unidentified",
+        confidenceScore: null,
+        bestMatch: null,
+        candidates: [],
+        conditionEstimate,
+        imageQualityNotes: qualityNotes,
+        reviewReason:
+          "Card name and game could not be read. Search the catalog manually.",
+        uncertainFields: extraction.evidence?.uncertainFields ?? ["cardName", "set", "rarity"],
+        extraction,
+        catalogProvider,
+        diagnosticReason: "Unreadable card name and game",
+      };
+    }
     return {
       status: "needs_review",
-      verificationTier: "unidentified",
-      confidenceScore: 0,
+      verificationTier: "possible_match",
+      confidenceScore: null,
       bestMatch: null,
       candidates: [],
       conditionEstimate,
       imageQualityNotes: qualityNotes,
-      reviewReason:
-        "No matching card found in trusted catalog databases. Please search manually.",
+      reviewReason: CATALOG_MISS_REASON,
       uncertainFields: extraction.evidence?.uncertainFields ?? ["cardName", "set", "rarity"],
       extraction,
       catalogProvider,
+      diagnosticReason: CATALOG_MISS_REASON,
     };
   }
 
@@ -905,6 +932,9 @@ export function evaluateRecognitionDecision(
         ? `No candidate survived confirmed-identifier checks. Leading conflict: ${top.conflicts.join(", ") || "insufficient evidence"}`
         : "No matching card found in trusted catalog databases. Please search manually.",
       uncertainFields: extraction.evidence?.uncertainFields ?? ["set", "cardNumber", "rarity"],
+      diagnosticReason: top
+        ? lowConfidenceReason(top.confidenceScore)
+        : CATALOG_MISS_REASON,
       extraction,
       catalogProvider,
     };
@@ -1068,6 +1098,7 @@ export function evaluateRecognitionDecision(
     imageQualityNotes: qualityNotes,
     reviewReason: reasons.join(". "),
     uncertainFields,
+    diagnosticReason: lowConfidenceReason(top1.confidenceScore),
     extraction,
     catalogProvider,
   };

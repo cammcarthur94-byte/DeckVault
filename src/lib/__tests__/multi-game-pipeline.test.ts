@@ -527,6 +527,39 @@ describe("unified identification across games", () => {
     });
     expect(frontOnly?.needs_manual_review).toBe(true);
     expect(frontOnly?.review_reason).toContain("Front photo only");
+
+    const nonExact = makeCard({
+      gameSlug: "sports",
+      externalProvider: "ebay_browse",
+      externalId: "ebay-1",
+      cardName: "Victor Wembanyama",
+      setName: "Prizm",
+      cardNumber: "136",
+      releaseYear: 2023,
+      marketValue: 250,
+      currency: "USD",
+      priceSource: "eBay Browse (comps)",
+      metadata: { exactCatalogId: false },
+    });
+    const nonExactResult = buildCardIdentification({
+      extraction: makeExtraction({
+        gameSlug: "sports",
+        cardName: "Victor Wembanyama",
+        raritySymbol: null,
+        sportsMetadata: metadata,
+      }),
+      matchedCard: nonExact,
+      candidates: [{ card: nonExact, confidenceScore: 0.8 }],
+      decisionConfidence: 0.8,
+    });
+    expect(nonExactResult?.needs_manual_review).toBe(true);
+    expect(nonExactResult?.review_reason).toContain("No exact sports catalog ID");
+    expect(nonExactResult?.top_candidates[0]).toMatchObject({
+      name: "Victor Wembanyama",
+      market_value: 250,
+      currency: "USD",
+      price_source: "eBay Browse (comps)",
+    });
   });
 
   it("wraps the existing Pokémon output in the unified schema", () => {

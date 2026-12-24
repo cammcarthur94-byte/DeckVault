@@ -9,6 +9,7 @@ import {
   resolveGeminiVisionModels,
 } from "@/lib/scanning/gemini-models";
 import { detectGameFromSignals } from "@/lib/scanning/game-detection";
+import { withGeminiConcurrency } from "@/lib/scanning/gemini-concurrency";
 
 export type GameRouteSource = "filter" | "image" | "signals" | "none";
 
@@ -25,15 +26,17 @@ export function normalizeRouteGameSlug(
 
 export const GAME_ROUTER_PROMPT = `Classify this trading card image into exactly one game category.
 Allowed values: "pokemon", "mtg", "yugioh", "lorcana", "riftbound", "one-piece", "dragon-ball-super", "sports".
-Use these exact labels:
-- pokemon: Pokemon cards
-- mtg: Magic: The Gathering cards
-- yugioh: Yu-Gi-Oh! cards
-- lorcana: Disney Lorcana cards
-- riftbound: Riftbound cards
-- one-piece: One Piece Card Game cards
-- dragon-ball-super: Dragon Ball Super (Masters or Fusion World) cards
+Classify ONLY by card frame, layout, game icons, and bottom copyright line:
+- pokemon: Pokemon card frame, HP and Energy symbols, Pokemon copyright line
+- mtg: Magic: The Gathering frame, mana symbols, power/toughness, Wizards of the Coast copyright
+- yugioh: Yu-Gi-Oh! frame, Level/Rank stars, ATK/DEF, Konami copyright
+- lorcana: Disney Lorcana frame, ink symbols, Disney/Lorcana copyright
+- riftbound: Riftbound frame, game icons, Riot Games copyright
+- one-piece: One Piece Card Game frame, DON!! and power icons, Bandai copyright
+- dragon-ball-super: Dragon Ball Super (Masters or Fusion World) frame and game icons
 - sports: NBA, NFL, MLB, NHL, or soccer cards (Topps, Panini, Upper Deck, slab labels)
+NEVER use crossover franchise or IP names to choose the game.
+Crossover IPs such as Universes Beyond, Star Trek, Fallout, Final Fantasy, and Doctor Who belong in the set field, not the game field. Example: a Magic: The Gathering Universes Beyond card keeps gameSlug "mtg" and its crossover franchise is part of the set.
 Return ONLY valid JSON: {"gameSlug": "<allowed value>"}`;
 
 export function mapRouterLabelToGameId(
@@ -68,32 +71,34 @@ async function classifyGameFromImageWithGemini(input: {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 6000);
     try {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          signal: controller.signal,
-          body: JSON.stringify({
-            contents: [
-              {
-                parts: [
-                  { text: GAME_ROUTER_PROMPT },
-                  {
-                    inlineData: {
-                      mimeType: input.mimeType,
-                      data: input.imageBase64,
+      const res = await withGeminiConcurrency(() =>
+        fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            signal: controller.signal,
+            body: JSON.stringify({
+              contents: [
+                {
+                  parts: [
+                    { text: GAME_ROUTER_PROMPT },
+                    {
+                      inlineData: {
+                        mimeType: input.mimeType,
+                        data: input.imageBase64,
+                      },
                     },
-                  },
-                ],
+                  ],
+                },
+              ],
+              generationConfig: {
+                responseMimeType: "application/json",
+                temperature: 0,
               },
-            ],
-            generationConfig: {
-              responseMimeType: "application/json",
-              temperature: 0,
-            },
-          }),
-        }
+            }),
+          }
+        )
       );
       if (!res.ok) continue;
       const data = (await res.json()) as {

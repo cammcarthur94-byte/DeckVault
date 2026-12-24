@@ -264,6 +264,7 @@ export async function POST(
       game_hint: gameHint,
       error_message: null,
       review_reason: null,
+      diagnostic_reason: null,
       confidence_score: null,
       matched_catalog_id: null,
       condition_estimate: null,
@@ -280,11 +281,24 @@ export async function POST(
       .update({ ...baseUpdate, batch_index: effectiveBatchIndex })
       .eq("id", itemId)
       .eq("business_id", tenant.activeBusiness.id);
-    // Tolerate a database where migration 0031 has not been applied yet.
-    if (updateResult.error && /batch_index/i.test(updateResult.error.message)) {
+    // Tolerate a database where new scan_items columns are not applied yet.
+    if (
+      updateResult.error &&
+      /batch_index|diagnostic_reason/i.test(updateResult.error.message)
+    ) {
+      const retryPayload: Record<string, unknown> = {
+        ...baseUpdate,
+        batch_index: effectiveBatchIndex,
+      };
+      if (/batch_index/i.test(updateResult.error.message)) {
+        delete retryPayload.batch_index;
+      }
+      if (/diagnostic_reason/i.test(updateResult.error.message)) {
+        delete retryPayload.diagnostic_reason;
+      }
       updateResult = await supabase
         .from("scan_items")
-        .update(baseUpdate)
+        .update(retryPayload)
         .eq("id", itemId)
         .eq("business_id", tenant.activeBusiness.id);
     }

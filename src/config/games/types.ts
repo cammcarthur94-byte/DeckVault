@@ -82,6 +82,9 @@ export interface CardIdentificationCandidate {
   year: number | null;
   finish: string | null;
   confidence_score: number | null;
+  market_value?: number | null;
+  currency?: string | null;
+  price_source?: string | null;
   external_provider?: string | null;
   external_id?: string | null;
   image_url?: string | null;

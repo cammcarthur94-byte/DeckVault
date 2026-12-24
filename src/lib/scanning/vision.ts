@@ -29,6 +29,20 @@ import {
   getGameRecognitionProfile,
 } from "@/lib/scanning/game-rules";
 import { withExponentialBackoff } from "@/lib/reliability/retry";
+import {
+  VisionDiagnosticError,
+  getVisionDiagnosticReason,
+} from "@/lib/scanning/diagnostic-reason";
+import {
+  GEMINI_VISION_RETRY_DELAYS_MS,
+  withGeminiConcurrency,
+} from "@/lib/scanning/gemini-concurrency";
+
+export {
+  GEMINI_VISION_MAX_CONCURRENT,
+  GEMINI_VISION_RETRY_DELAYS_MS,
+  withGeminiConcurrency,
+} from "@/lib/scanning/gemini-concurrency";
 
 // Phase 2 & 3 evidence-only base prompt: Gemini detects the game first and applies
 // ONLY that game's extraction rules. Never invents set names, collector numbers,
@@ -370,13 +384,20 @@ function parseVisionJson(
   modelUsed?: string | null,
   usedEnlargedCrops = false
 ): VisionExtractionResult {
-  const cleaned = text
-    .replace(/^```json\s*/i, "")
-    .replace(/^```\s*/i, "")
-    .replace(/```\s*$/i, "")
-    .trim();
-
-  const parsed = JSON.parse(cleaned) as RawVisionJson;
+  let parsed: RawVisionJson;
+  try {
+    const cleaned = sanitizeJsonResponseText(text);
+    const value = JSON.parse(cleaned) as unknown;
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      throw new Error("Expected a JSON object");
+    }
+    parsed = value as RawVisionJson;
+  } catch {
+    throw new VisionDiagnosticError("Invalid JSON response from Vision", {
+      diagnosticReason: "Invalid JSON",
+      retryable: false,
+    });
+  }
 
   const validConditions = new Set<ConditionEstimate>([
     "near_mint",
@@ -622,6 +643,32 @@ function parseVisionJson(
 const geminiModelCooldownUntil = new Map<string, number>();
 const QUOTA_COOLDOWN_MS = 5 * 60 * 1000;
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Removes markdown fences and surrounding prose before JSON.parse(). */
+export function sanitizeJsonResponseText(raw: string): string {
+  let text = (raw ?? "").trim();
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced) {
+    text = fenced[1].trim();
+  } else {
+    text = text
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/\s*```$/i, "")
+      .trim();
+  }
+  if (text && !text.startsWith("{") && !text.startsWith("[")) {
+    const firstBrace = text.indexOf("{");
+    const lastBrace = text.lastIndexOf("}");
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      text = text.slice(firstBrace, lastBrace + 1);
+    }
+  }
+  return text;
+}
+
 export function getConfiguredVisionProvider(): "gemini" | "openai" | "none" {
   if (process.env.GEMINI_API_KEY?.trim()) return "gemini";
   if (process.env.OPENAI_API_KEY?.trim()) return "openai";
@@ -672,20 +719,37 @@ async function callGeminiOnce(
   const timeout = setTimeout(() => controller.abort(), 12_000);
   let res: Response;
   try {
-    res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal: controller.signal,
-        body: JSON.stringify({
-          contents: [{ parts }],
-          generationConfig: {
-            responseMimeType: "application/json",
-            temperature: 0.1,
-          },
-        }),
-      }
+    res = await withGeminiConcurrency(() =>
+      fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
+          body: JSON.stringify({
+            contents: [{ parts }],
+            generationConfig: {
+              responseMimeType: "application/json",
+              temperature: 0.1,
+            },
+          }),
+        }
+      )
+    );
+  } catch (err) {
+    const isAbort =
+      controller.signal.aborted ||
+      (err instanceof Error &&
+        (err.name === "AbortError" || err.name === "TimeoutError"));
+    if (isAbort) {
+      throw new VisionDiagnosticError("Gemini Vision request timed out", {
+        diagnosticReason: "Vision timeout",
+        retryable: true,
+      });
+    }
+    throw new VisionDiagnosticError(
+      `Gemini Vision network error: ${err instanceof Error ? err.message : String(err)}`,
+      { diagnosticReason: "Vision network error", retryable: true }
     );
   } finally {
     clearTimeout(timeout);
@@ -693,19 +757,36 @@ async function callGeminiOnce(
 
   if (!res.ok) {
     const errBody = await res.text().catch(() => "");
-    const err = new Error(
-      `Gemini Vision HTTP ${res.status}: ${errBody.slice(0, 180)}`
-    ) as Error & { status?: number };
-    err.status = res.status;
-    throw err;
+    const diagnosticReason =
+      res.status === 429
+        ? "Rate limited (429)"
+        : res.status === 408
+          ? "Vision timeout"
+          : `Vision HTTP ${res.status}`;
+    throw new VisionDiagnosticError(
+      `Gemini Vision HTTP ${res.status}: ${errBody.slice(0, 180)}`,
+      {
+        diagnosticReason,
+        status: res.status,
+        retryable: res.status === 429 || res.status === 408 || res.status >= 500,
+      }
+    );
   }
 
-  const data = (await res.json()) as {
+  let data: {
     candidates?: Array<{
       finishReason?: string;
       content?: { parts?: Array<{ text?: string }> };
     }>;
   };
+  try {
+    data = (await res.json()) as typeof data;
+  } catch {
+    throw new VisionDiagnosticError("Invalid JSON response envelope from Gemini Vision", {
+      diagnosticReason: "Invalid JSON",
+      retryable: false,
+    });
+  }
   const candidate = data.candidates?.[0];
   return {
     text: candidate?.content?.parts?.[0]?.text ?? null,
@@ -836,6 +917,7 @@ export async function extractCardWithVision(input: {
       },
       error:
         "No AI Vision provider key configured (GEMINI_API_KEY or OPENAI_API_KEY). Use manual catalog search to match this card.",
+      diagnosticReason: "Vision provider not configured",
     };
   }
 
@@ -904,11 +986,13 @@ export async function extractCardWithVision(input: {
       let text: string | null = null;
       let usedModel: string | null = null;
       let lastErr: unknown = null;
+      const maxAttempts = 1 + GEMINI_VISION_RETRY_DELAYS_MS.length;
 
-      for (const model of fallbackModels) {
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        const model =
+          fallbackModels[Math.min(attempt, fallbackModels.length - 1)];
+        if (!model) break;
         try {
-          // Fail over immediately to the next healthy model on 429/404/5xx/timeout
-          // instead of burning 10-20s retrying an overloaded model bucket.
           text = await runWithModel(model);
           usedModel = model;
           break;
@@ -919,6 +1003,7 @@ export async function extractCardWithVision(input: {
             JSON.stringify({
               event: "gemini_vision_model_fallback",
               model,
+              attempt: attempt + 1,
               status: status ?? "timeout_or_network",
               error: err instanceof Error ? err.message.slice(0, 160) : String(err),
             })
@@ -926,15 +1011,15 @@ export async function extractCardWithVision(input: {
           if (status === 429) {
             geminiModelCooldownUntil.set(model, Date.now() + QUOTA_COOLDOWN_MS);
           }
-          if (
-            !status ||
-            status === 429 ||
-            status === 404 ||
-            status >= 500
-          ) {
-            continue;
+          const retryable =
+            err instanceof VisionDiagnosticError
+              ? err.retryable
+              : !status || status === 429 || status === 408 || status >= 500;
+          if (status === 404) continue;
+          if (!retryable) break;
+          if (attempt < GEMINI_VISION_RETRY_DELAYS_MS.length) {
+            await sleep(GEMINI_VISION_RETRY_DELAYS_MS[attempt]);
           }
-          break;
         }
       }
 
@@ -1051,6 +1136,7 @@ export async function extractCardWithVision(input: {
         notes: ["Vision extraction failed — manual review required"],
       },
       error: err instanceof Error ? err.message : "Vision extraction failed",
+      diagnosticReason: getVisionDiagnosticReason(err),
     };
   }
 }

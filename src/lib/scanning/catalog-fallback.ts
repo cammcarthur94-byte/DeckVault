@@ -87,6 +87,20 @@ export function nameSimilarity(
   return overlap / Math.max(tokensA.size, tokensB.size);
 }
 
+function sportsCatalogFields(
+  extraction: VisionExtractionResult
+): Partial<CatalogSearchParams> {
+  const s = extraction.sportsMetadata;
+  if (!s) return {};
+  return {
+    playerName: s.player_name ?? extraction.cardName ?? undefined,
+    brand: s.brand ?? undefined,
+    parallelColor: s.parallel_color ?? undefined,
+    serialNumber: s.serial_number ?? undefined,
+    releaseYear: s.year ?? extraction.copyrightYear ?? undefined,
+  };
+}
+
 function dedupeCards(cards: CatalogCardResult[]): CatalogCardResult[] {
   const map = new Map<string, CatalogCardResult>();
   for (const c of cards) {
@@ -150,6 +164,7 @@ export async function findTier1Cards(params: {
   const attempts: CatalogSearchParams[] = [];
   const name = extraction.cardName?.trim() || "";
   if (setCode || setName) {
+    const sportsFields = sportsCatalogFields(extraction);
     attempts.push({
       gameSlug,
       query: name,
@@ -157,6 +172,7 @@ export async function findTier1Cards(params: {
       setCode,
       setName,
       language: extraction.language ?? undefined,
+      ...sportsFields,
       limit: 12,
     });
     attempts.push({
@@ -166,6 +182,7 @@ export async function findTier1Cards(params: {
       setCode,
       setName,
       language: extraction.language ?? undefined,
+      ...sportsFields,
       limit: 12,
     });
   }
@@ -234,12 +251,14 @@ export async function findTier2Cards(params: {
 
   if (found.length === 0) {
     const attempts: CatalogSearchParams[] = [];
+    const sportsFields = sportsCatalogFields(extraction);
     if (normalizedNumber) {
       attempts.push({
         gameSlug,
         query: name,
         cardNumber: normalizedNumber,
         language: extraction.language ?? undefined,
+        ...sportsFields,
         limit: 50,
       });
     }
@@ -247,6 +266,7 @@ export async function findTier2Cards(params: {
       gameSlug,
       query: name,
       language: extraction.language ?? undefined,
+      ...sportsFields,
       limit: 50,
     });
     attempts.push({
@@ -254,6 +274,7 @@ export async function findTier2Cards(params: {
       query: name,
       fuzzy: true,
       language: extraction.language ?? undefined,
+      ...sportsFields,
       limit: 50,
     });
     for (const attempt of attempts) {
@@ -300,6 +321,7 @@ export async function findTier3Cards(params: {
     extraction.sportsMetadata?.year ?? extraction.copyrightYear ?? null;
   const sportsBrand = extraction.sportsMetadata?.brand?.trim() || null;
   const attempts: CatalogSearchParams[] = [];
+  const sportsFields = sportsCatalogFields(extraction);
   if (setName?.trim()) {
     attempts.push({
       gameSlug,
@@ -307,6 +329,7 @@ export async function findTier3Cards(params: {
       setName: setName.trim(),
       fuzzy: true,
       language: extraction.language ?? undefined,
+      ...sportsFields,
       limit: 12,
     });
   }
@@ -315,12 +338,14 @@ export async function findTier3Cards(params: {
     query: name,
     fuzzy: true,
     language: extraction.language ?? undefined,
+    ...sportsFields,
     limit: 12,
   });
   attempts.push({
     gameSlug,
     query: name,
     language: extraction.language ?? undefined,
+    ...sportsFields,
     limit: 12,
   });
 

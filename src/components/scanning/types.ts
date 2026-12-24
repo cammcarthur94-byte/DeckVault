@@ -1,4 +1,5 @@
 import { coercePokemonRarity } from "@/lib/scanning/pokemon-rarity";
+import type { CardIdentification } from "@/config/games/types";
 
 export interface ScanSessionRecord {
   id: string;
@@ -81,6 +82,8 @@ export interface ScanItemRecord {
   image_quality_notes: string | null;
   review_reason: string | null;
   error_message: string | null;
+  diagnostic_reason?: string | null;
+  diagnosticReason?: string | null;
   /** Client-assigned upload order for desktop batches (0, 1, 2, ...). */
   batch_index?: number | null;
   vision_raw?: {
@@ -98,6 +101,7 @@ export interface ScanItemRecord {
     variantHints?: string[] | null;
     copyrightYear?: number | null;
     error?: string | null;
+    diagnosticReason?: string | null;
     confidenceBreakdown?: {
       cardIdentityConfidence: number | null;
       setConfidence?: number | null;
@@ -128,6 +132,7 @@ export interface ScanItemRecord {
       source: string | null;
     } | null;
     manualOverrides?: ManualCardOverrides | null;
+    cardIdentification?: CardIdentification | null;
   } | null;
   created_at: string;
 }
@@ -301,7 +306,12 @@ export function resolveEffectiveCardFields(
     baseCard?.language ||
     item.vision_raw?.language ||
     "";
-  const rawRarity = manual?.rarity?.trim() || baseCard?.rarity || "";
+  const rawRarity =
+    manual?.rarity?.trim() ||
+    baseCard?.rarity ||
+    item.vision_raw?.cardIdentification?.rarity ||
+    item.vision_raw?.raritySymbol ||
+    "";
   const rarity =
     gameSlug === "pokemon" ? (coercePokemonRarity(rawRarity) ?? "") : rawRarity;
   const finish =

@@ -134,34 +134,24 @@ export async function persistRecognitionResult(
     rarityVerified &&
     !hasCriticalUncertainField;
 
-  // Run scan_items update and candidate replacement in parallel
-  await Promise.all([
-    supabase
-      .from("scan_candidates")
-      .delete()
-      .eq("scan_item_id", scanItemId)
-      .then(async () => {
-        if (candidateRows.length > 0) {
-          await supabase.from("scan_candidates").insert(candidateRows);
-        }
-      }),
-    supabase
-      .from("scan_items")
-      .update({
-        status: decision.status,
-        matched_catalog_id: matchedCatalogId,
-        confidence_score: decision.confidenceScore,
-        condition_estimate: decision.conditionEstimate,
-        market_price_snapshot: allowExactPrice
-          ? priceCard?.marketValue ?? null
-          : null,
-        currency: allowExactPrice ? priceCard?.currency ?? null : null,
-        price_source: allowExactPrice ? priceCard?.priceSource ?? null : null,
-        price_retrieved_at: allowExactPrice
-          ? priceCard?.priceRetrievedAt ?? null
-          : null,
-        ocr_raw: decision.extraction.ocrLines,
-        vision_raw: {
+  const diagnosticReason =
+    decision.diagnosticReason ?? decision.extraction.diagnosticReason ?? null;
+  const scanItemUpdate = {
+    status: decision.status,
+    matched_catalog_id: matchedCatalogId,
+    confidence_score: decision.confidenceScore,
+    condition_estimate: decision.conditionEstimate,
+    market_price_snapshot: allowExactPrice
+      ? priceCard?.marketValue ?? null
+      : null,
+    currency: allowExactPrice ? priceCard?.currency ?? null : null,
+    price_source: allowExactPrice ? priceCard?.priceSource ?? null : null,
+    price_retrieved_at: allowExactPrice
+      ? priceCard?.priceRetrievedAt ?? null
+      : null,
+    ocr_raw: decision.extraction.ocrLines,
+    diagnostic_reason: diagnosticReason,
+    vision_raw: {
           provider: decision.extraction.provider,
           verificationTier:
             decision.verificationTier ??
@@ -205,14 +195,41 @@ export async function persistRecognitionResult(
           confidenceBreakdown: decision.confidenceBreakdown ?? null,
           catalogProvider: decision.catalogProvider,
           error: decision.extraction.error ?? null,
+          diagnosticReason,
           processingTimeMs: decision.processingTimeMs ?? null,
         },
         image_quality_notes: decision.imageQualityNotes || null,
         review_reason: decision.reviewReason,
         error_message:
           decision.status === "failed" ? decision.reviewReason : null,
-      })
-      .eq("id", scanItemId),
+  };
+
+  // Run scan_items update and candidate replacement in parallel
+  await Promise.all([
+    supabase
+      .from("scan_candidates")
+      .delete()
+      .eq("scan_item_id", scanItemId)
+      .then(async () => {
+        if (candidateRows.length > 0) {
+          await supabase.from("scan_candidates").insert(candidateRows);
+        }
+      }),
+    (async () => {
+      let updateResult = await supabase
+        .from("scan_items")
+        .update(scanItemUpdate)
+        .eq("id", scanItemId);
+      // Tolerate a database where migration 0032 has not been applied yet.
+      if (updateResult.error && /diagnostic_reason/i.test(updateResult.error.message)) {
+        const legacyUpdate: Record<string, unknown> = { ...scanItemUpdate };
+        delete legacyUpdate.diagnostic_reason;
+        updateResult = await supabase
+          .from("scan_items")
+          .update(legacyUpdate)
+          .eq("id", scanItemId);
+      }
+    })(),
   ]);
 
   await recomputeSessionCounters(supabase, sessionId);

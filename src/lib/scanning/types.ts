@@ -193,6 +193,7 @@ export interface VisionExtractionResult {
   imageQuality: ImageQualityAssessment;
   raw?: unknown;
   error?: string;
+  diagnosticReason?: string;
 }
 
 export interface ConfidenceBreakdown {
@@ -238,5 +239,6 @@ export interface RecognitionDecision {
   } | null;
   extraction: VisionExtractionResult;
   catalogProvider: string;
+  diagnosticReason?: string;
   processingTimeMs?: number;
 }

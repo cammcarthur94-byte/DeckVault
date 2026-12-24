@@ -8,6 +8,7 @@ import {
   ArrowUpDown,
   Boxes,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Columns3,
@@ -40,6 +41,14 @@ import {
 import { AddToInventoryDialog } from "@/components/scanning/add-to-inventory-dialog";
 import { BulkEditDialog } from "@/components/scanning/bulk-edit-dialog";
 import { InlineEditDialog } from "@/components/scanning/inline-edit-dialog";
+import { CandidatePickerPopover } from "@/components/scanning/candidate-picker-popover";
+import {
+  applyCandidateToItem,
+  buildCandidateSelectionPayload,
+  isCandidatePickerAvailable,
+} from "@/components/scanning/candidate-selection";
+import type { CardIdentificationCandidate } from "@/config/games/types";
+import type { CatalogCardResult } from "@/lib/scanning/types";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { CardPreview } from "@/components/shared/card-preview";
 import {
@@ -155,6 +164,21 @@ export function ScanResultsTable({
 }: ScanResultsTableProps) {
   const { notify } = useToast();
   const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [optimisticSelections, setOptimisticSelections] = useState<
+    Record<
+      string,
+      {
+        candidate: CardIdentificationCandidate;
+        catalogCard: CatalogCardResult | null;
+      }
+    >
+  >({});
+  const [candidatePicker, setCandidatePicker] = useState<{
+    itemId: string;
+    top: number;
+    left: number;
+  } | null>(null);
+  const [candidateSavingId, setCandidateSavingId] = useState<string | null>(null);
 
   // Locations (loaded once for Add All / Assign Location / Bulk Edit)
   const [locations, setLocations] = useState<InventoryLocationOption[]>([]);
@@ -276,14 +300,29 @@ export function ScanResultsTable({
     return next;
   }, [items, selectedIds]);
 
+  // Optimistically apply a clicked candidate until the refreshed session arrives.
+  const effectiveItems = useMemo(
+    () =>
+      items.map((item) => {
+        const pending = optimisticSelections[item.id];
+        if (!pending) return item;
+        return applyCandidateToItem(
+          item,
+          pending.candidate,
+          pending.catalogCard
+        );
+      }),
+    [items, optimisticSelections]
+  );
+
   // Precompute resolved display rows for fast filter/sort
   const enrichedRows = useMemo(() => {
-    return items.map((item) => ({
+    return effectiveItems.map((item) => ({
       item,
       fields: resolveEffectiveCardFields(item),
       status: resolveDisplayRecognitionStatus(item),
     }));
-  }, [items]);
+  }, [effectiveItems]);
 
   // Unique values for column filters
   const filterOptions = useMemo(() => {
@@ -683,6 +722,88 @@ export function ScanResultsTable({
     }
   }
 
+  function toggleCandidatePicker(
+    itemId: string,
+    event: React.MouseEvent<HTMLButtonElement>
+  ) {
+    event.stopPropagation();
+    if (candidatePicker?.itemId === itemId) {
+      setCandidatePicker(null);
+      return;
+    }
+    const rect = event.currentTarget.getBoundingClientRect();
+    const popoverWidth = 380;
+    const left = Math.max(
+      8,
+      Math.min(rect.right - popoverWidth, window.innerWidth - popoverWidth - 8)
+    );
+    const top = Math.max(
+      8,
+      Math.min(rect.bottom + 6, window.innerHeight - 430)
+    );
+    setCandidatePicker({ itemId, top, left });
+  }
+
+  async function handleSelectCandidate(
+    item: ScanItemRecord,
+    candidate: CardIdentificationCandidate,
+    catalogCard?: CatalogCardResult | null
+  ) {
+    setCandidateSavingId(item.id);
+    setOptimisticSelections((prev) => ({
+      ...prev,
+      [item.id]: { candidate, catalogCard: catalogCard ?? null },
+    }));
+    const clearOptimistic = () =>
+      setOptimisticSelections((prev) => {
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
+    try {
+      const payload = buildCandidateSelectionPayload(
+        item,
+        candidate,
+        catalogCard ?? null
+      );
+      const res = await fetch(`/api/scanning/items/${item.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        clearOptimistic();
+        notify({
+          variant: "error",
+          title: "Could not save selected match",
+          description: json.error || "Please try again.",
+        });
+        return;
+      }
+      setCandidatePicker(null);
+      notify({
+        variant: "success",
+        title: `Matched "${candidate.name || "card"}"`,
+        description: "Row updated and saved to the database.",
+      });
+      try {
+        await onRefresh();
+        clearOptimistic();
+      } catch {
+        // The PATCH succeeded; keep the optimistic row until the next refresh.
+      }
+    } catch {
+      clearOptimistic();
+      notify({
+        variant: "error",
+        title: "Network error while saving matched card",
+      });
+    } finally {
+      setCandidateSavingId(null);
+    }
+  }
+
   async function handleQuickConfirmSuggestion(item: ScanItemRecord) {
     const fields = resolveEffectiveCardFields(item);
     const card = fields.topCandidate?.card;
@@ -761,6 +882,9 @@ export function ScanResultsTable({
 
   const visibleColCount =
     4 + Object.values(visibleCols).filter(Boolean).length;
+  const candidatePickerItem = candidatePicker
+    ? (items.find((i) => i.id === candidatePicker.itemId) ?? null)
+    : null;
 
   return (
     <>
@@ -1585,6 +1709,8 @@ export function ScanResultsTable({
                 ) : (
                   pagedRows.map(({ item, fields, status }, rowIdx) => {
                     const card = item.matched_card ?? fields.topCandidate?.card ?? null;
+                    const diagnosticReason =
+                      item.diagnosticReason ?? item.diagnostic_reason ?? null;
                     const subtitleParts = [
                       fields.quantity > 1 ? `Qty ${fields.quantity}` : null,
                       fields.hasAnyOverride ? "Edited" : null,
@@ -1634,6 +1760,7 @@ export function ScanResultsTable({
 
                     const thumbSrc =
                       item.front_signed_url || card?.image_url || null;
+                    const canPickCandidate = isCandidatePickerAvailable(item);
 
                     return (
                       <tr
@@ -1702,6 +1829,14 @@ export function ScanResultsTable({
                                   title={subtitleParts.join(" · ")}
                                 >
                                   {subtitleParts.join(" · ")}
+                                </p>
+                              )}
+                              {diagnosticReason && (
+                                <p
+                                  className="truncate px-1.5 text-[10px] text-muted-foreground/80"
+                                  title={diagnosticReason}
+                                >
+                                  {diagnosticReason}
                                 </p>
                               )}
                             </div>
@@ -2091,6 +2226,22 @@ export function ScanResultsTable({
                         {/* 12. Actions */}
                         <td className="border-l border-border/60 px-2 py-2.5 align-middle text-right">
                           <div className="flex flex-wrap items-center justify-end gap-1">
+                            {canPickCandidate && (
+                              <Button
+                                type="button"
+                                size="xs"
+                                variant="secondary"
+                                data-candidate-picker-trigger
+                                aria-expanded={candidatePicker?.itemId === item.id}
+                                onClick={(e) =>
+                                  toggleCandidatePicker(item.id, e)
+                                }
+                                title="Pick a match from the top candidates"
+                              >
+                                <ChevronDown className="mr-0.5 h-3 w-3" />
+                                Select Match
+                              </Button>
+                            )}
                             {status.key === "processing_error" && (
                               <Button
                                 type="button"
@@ -2187,6 +2338,8 @@ export function ScanResultsTable({
               pagedRows.map(({ item, fields, status }) => {
                 const card =
                   item.matched_card ?? fields.topCandidate?.card ?? null;
+                const diagnosticReason =
+                  item.diagnosticReason ?? item.diagnostic_reason ?? null;
                 return (
                   <div
                     key={item.id}
@@ -2235,6 +2388,14 @@ export function ScanResultsTable({
                         {item.error_message ||
                           item.review_reason ||
                           "Scan failed"}
+                      </p>
+                    )}
+                    {diagnosticReason && (
+                      <p
+                        className="pl-6 text-[10px] text-muted-foreground"
+                        title={diagnosticReason}
+                      >
+                        {diagnosticReason}
                       </p>
                     )}
 
@@ -2288,6 +2449,19 @@ export function ScanResultsTable({
                     </div>
 
                     <div className="flex flex-wrap items-center justify-end gap-1.5 pl-6">
+                      {isCandidatePickerAvailable(item) && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="secondary"
+                          data-candidate-picker-trigger
+                          aria-expanded={candidatePicker?.itemId === item.id}
+                          onClick={(e) => toggleCandidatePicker(item.id, e)}
+                        >
+                          <ChevronDown className="mr-0.5 h-3 w-3" />
+                          Select Match
+                        </Button>
+                      )}
                       {status.key === "processing_error" && (
                         <Button
                           type="button"
@@ -2413,6 +2587,19 @@ export function ScanResultsTable({
           )}
         </CardContent>
       </Card>
+
+      {candidatePicker && candidatePickerItem && (
+        <CandidatePickerPopover
+          key={candidatePicker.itemId}
+          item={candidatePickerItem}
+          anchor={{ top: candidatePicker.top, left: candidatePicker.left }}
+          saving={candidateSavingId === candidatePickerItem.id}
+          onClose={() => setCandidatePicker(null)}
+          onSelect={(candidate, catalogCard) =>
+            handleSelectCandidate(candidatePickerItem, candidate, catalogCard)
+          }
+        />
+      )}
 
       {/* Add All / Add Selected Confirmation Dialog */}
       <AddToInventoryDialog

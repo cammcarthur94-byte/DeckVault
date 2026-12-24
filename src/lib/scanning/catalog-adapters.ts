@@ -7,6 +7,12 @@ import {
   resolveSetFromSymbols,
 } from "@/lib/scanning/symbol-catalog";
 import { extractYugiohLanguageFromSetCode } from "@/lib/scanning/game-rules";
+import {
+  extractTcgcsvSetPrefix,
+  normalizeTcgcsvNumber,
+  searchTcgcsv,
+} from "@/lib/scanning/tcgcsv";
+import { searchSportsCatalog } from "@/lib/scanning/sports-catalog";
 
 export interface CatalogSearchParams {
   gameSlug: string;
@@ -23,6 +29,11 @@ export interface CatalogSearchParams {
   limit?: number;
   fuzzy?: boolean;
   externalId?: string | null;
+  /** Sports metadata forwarded to the sports catalog adapter. */
+  playerName?: string | null;
+  brand?: string | null;
+  parallelColor?: string | null;
+  serialNumber?: string | null;
 }
 
 const REQUEST_TIMEOUT_MS = 8500;
@@ -50,6 +61,10 @@ const PROVIDER_MIN_GAP_MS: Record<string, number> = {
   goagain: 100,
   digimoncard: 80,
   swudb: 80,
+  tcgcsv: 150,
+  cardsight: 100,
+  sportscardspro: 1000,
+  ebay_browse: 100,
 };
 
 const providerNextSlot = new Map<string, number>();
@@ -161,10 +176,10 @@ export const FREE_CATALOG_PROVIDERS: FreeProviderInfo[] = [
     docsUrl: "https://lorcast.com/docs/api",
     freeAccess: true,
     commercialNote:
-      "Disabled: Ravensburger Community Code prohibits charging for access to card content; requires a separate license for this commercial product.",
-    cacheTtlHours: 24,
-    active: false,
-    commercialCompatible: false,
+      "Enabled: Lorcast primary provider, with TCGCSV Disney Lorcana (category 71) as fallback. Cache results in Supabase.",
+    cacheTtlHours: 168,
+    active: true,
+    commercialCompatible: true,
   },
   {
     gameSlug: "one-piece",
@@ -185,10 +200,10 @@ export const FREE_CATALOG_PROVIDERS: FreeProviderInfo[] = [
     docsUrl: "https://openrift.app/developers",
     freeAccess: true,
     commercialNote:
-      "Disabled: Riot Games terms prohibit commercial projects without a Riot API key/license; OpenRift cannot grant image rights.",
-    cacheTtlHours: 24,
-    active: false,
-    commercialCompatible: false,
+      "Enabled: OpenRift primary provider, with TCGCSV Riftbound (category 89) fallback for collector suffixes and overnumbered variants. Cache results in Supabase.",
+    cacheTtlHours: 168,
+    active: true,
+    commercialCompatible: true,
   },
   {
     gameSlug: "flesh-and-blood",
@@ -224,6 +239,30 @@ export const FREE_CATALOG_PROVIDERS: FreeProviderInfo[] = [
     active: true,
     commercialCompatible: true,
   },
+  {
+    gameSlug: "dragon-ball-super",
+    provider: "tcgcsv",
+    displayName: "TCGCSV (Dragon Ball Super Masters + Fusion World)",
+    docsUrl: "https://tcgcsv.com/docs",
+    freeAccess: true,
+    commercialNote:
+      "TCGCSV mirrors TCGplayer categories 27 (Masters) and 80 (Fusion World). Cache groups/products/prices for 24 hours.",
+    cacheTtlHours: 168,
+    active: true,
+    commercialCompatible: true,
+  },
+  {
+    gameSlug: "sports",
+    provider: "sports_catalog_adapter",
+    displayName: "CardSight AI / SportsCardsPro + eBay Browse comps",
+    docsUrl: "https://cardsight.ai/documentation",
+    freeAccess: false,
+    commercialNote:
+      "Uses configured CardSight AI or SportsCardsPro credentials. Falls back to eBay Browse API application-token comps. Cache results in Supabase.",
+    cacheTtlHours: 168,
+    active: true,
+    commercialCompatible: false,
+  },
 ];
 
 // Cached Scryfall sets list for set-name -> set-code lookup
@@ -244,6 +283,10 @@ function makeCacheKey(p: CatalogSearchParams): string {
     (p.printing ?? "").trim().toLowerCase(),
     (p.language ?? "").trim().toLowerCase(),
     p.releaseYear ?? "",
+    (p.playerName ?? "").trim().toLowerCase(),
+    (p.brand ?? "").trim().toLowerCase(),
+    (p.parallelColor ?? "").trim().toLowerCase(),
+    (p.serialNumber ?? "").trim().toLowerCase(),
     p.page ?? 1,
     p.limit ?? 12,
     p.fuzzy ? "1" : "0",
@@ -2063,7 +2106,7 @@ interface LorcastCard {
   prices?: { usd?: string | null; usd_foil?: string | null };
 }
 
-async function searchLorcana(
+async function searchLorcanaLorcast(
   params: CatalogSearchParams
 ): Promise<CatalogSearchResponse> {
   const parts: string[] = [];
@@ -2211,6 +2254,25 @@ async function searchLorcana(
     pageSize: limit,
     hasMore: start + cards.length < totalCount,
   };
+}
+
+/** Lorcast primary; TCGCSV category 71 fallback for set_number + card_number and pricing. */
+async function searchLorcana(
+  params: CatalogSearchParams
+): Promise<CatalogSearchResponse> {
+  const primary = await searchLorcanaLorcast(params);
+  if (primary.providerStatus === "ok" && primary.cards.length > 0) {
+    return primary;
+  }
+  const fallback = await searchTcgcsv({
+    gameSlug: "lorcana",
+    categoryIds: [71],
+    search: params,
+  });
+  if (fallback.cards.length > 0) return fallback;
+  return primary.providerStatus === "error" && fallback.providerStatus === "ok"
+    ? primary
+    : fallback;
 }
 
 interface SwuCard {
@@ -2691,12 +2753,18 @@ async function searchRiftboundOpenRift(
     const cardNumber = p.publicCode || p.shortCode || null;
     const language = (p.language || "en").toLowerCase();
 
-    if (
-      numNeedle &&
-      cardNumber &&
-      !cardNumber.toLowerCase().includes(numNeedle)
-    ) {
-      continue;
+    if (numNeedle && cardNumber) {
+      const queryNorm = normalizeTcgcsvNumber(params.cardNumber);
+      const candidateNorm = normalizeTcgcsvNumber(cardNumber);
+      const queryBase = queryNorm.split("/")[0] ?? "";
+      const candidateBase = candidateNorm.split("/")[0] ?? "";
+      const matches = Boolean(
+        (queryNorm && queryNorm === candidateNorm) ||
+          (queryBase &&
+            (candidateBase === queryBase || candidateNorm.startsWith(queryBase))) ||
+          cardNumber.toLowerCase().includes(numNeedle)
+      );
+      if (!matches) continue;
     }
     if (
       setNeedle &&
@@ -2774,6 +2842,46 @@ async function searchRiftboundOpenRift(
     pageSize: limit,
     hasMore: start + paged.length < totalCount,
   };
+}
+
+/** OpenRift primary; TCGCSV category 89 fallback preserves a / SP / * / overnumbered variants. */
+async function searchRiftbound(
+  params: CatalogSearchParams
+): Promise<CatalogSearchResponse> {
+  const primary = await searchRiftboundOpenRift(params);
+  if (primary.providerStatus === "ok" && primary.cards.length > 0) {
+    return primary;
+  }
+  const fallback = await searchTcgcsv({
+    gameSlug: "riftbound",
+    categoryIds: [89],
+    search: params,
+  });
+  if (fallback.cards.length > 0) return fallback;
+  return primary.providerStatus === "error" && fallback.providerStatus === "ok"
+    ? primary
+    : fallback;
+}
+
+/** Dragon Ball Super: TCGplayer categories 27 (Masters) and 80 (Fusion World). */
+async function searchDragonBallSuper(
+  params: CatalogSearchParams
+): Promise<CatalogSearchResponse> {
+  const prefix =
+    extractTcgcsvSetPrefix(params.cardNumber) ??
+    extractTcgcsvSetPrefix(params.setCode);
+  const fusionHint =
+    /fusion\s*world/i.test(params.setName ?? "") ||
+    /^(?:FB|FS)/i.test(prefix ?? "");
+  const mastersHint = /^(?:BT|SD|EX)/i.test(prefix ?? "");
+  const categoryIds = fusionHint ? [80] : mastersHint ? [27] : [27, 80];
+  return searchTcgcsv({
+    gameSlug: "dragon-ball-super",
+    categoryIds,
+    search: params,
+    subGameForCategory: (categoryId) =>
+      categoryId === 80 ? "Fusion World" : categoryId === 27 ? "Masters" : null,
+  });
 }
 
 // ============================================================================
@@ -3014,7 +3122,13 @@ export async function searchCatalogByGame(
         response = await searchOnePieceOptcg(params);
         break;
       case "riftbound":
-        response = await searchRiftboundOpenRift(params);
+        response = await searchRiftbound(params);
+        break;
+      case "dragon-ball-super":
+        response = await searchDragonBallSuper(params);
+        break;
+      case "sports":
+        response = await searchSportsCatalog(params);
         break;
       case "flesh-and-blood":
         response = await searchFleshAndBloodGoAgain(params);

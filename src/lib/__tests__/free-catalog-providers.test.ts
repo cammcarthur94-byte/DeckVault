@@ -45,7 +45,7 @@ function makeCard(
 }
 
 describe("Free Catalog Providers & 4-Axis Confidence / Top-5 Suggestions", () => {
-  it("registers all 9 verified free catalog providers with zero paid APIs", () => {
+  it("registers verified free catalog providers plus the configured sports provider", () => {
     const slugs = FREE_CATALOG_PROVIDERS.map((p) => p.gameSlug);
     expect(slugs).toEqual(
       expect.arrayContaining([
@@ -58,19 +58,34 @@ describe("Free Catalog Providers & 4-Axis Confidence / Top-5 Suggestions", () =>
         "flesh-and-blood",
         "digimon",
         "star-wars-unlimited",
+        "dragon-ball-super",
+        "sports",
       ])
     );
     for (const p of FREE_CATALOG_PROVIDERS) {
-      expect(p.freeAccess).toBe(true);
+      expect(p.active).toBe(true);
+      if (p.gameSlug !== "sports") {
+        expect(p.freeAccess).toBe(true);
+      }
       expect(p.cacheTtlHours).toBeGreaterThanOrEqual(24);
     }
+    expect(
+      FREE_CATALOG_PROVIDERS.find((p) => p.gameSlug === "sports")?.freeAccess
+    ).toBe(false);
   });
 
-  it("returns honest not_connected status for games without free commercial APIs", async () => {
-    for (const gameSlug of ["dragon-ball-super", "naruto", "sports"]) {
-      const res = await searchCatalogByGame({ gameSlug, query: "Test" });
-      expect(res.providerStatus).toBe("not_connected");
-      expect(res.cards).toEqual([]);
+  it("returns honest not_connected status for unsupported game slugs", async () => {
+    const res = await searchCatalogByGame({ gameSlug: "naruto", query: "Test" });
+    expect(res.providerStatus).toBe("not_connected");
+    expect(res.cards).toEqual([]);
+  });
+
+  it("marks the remaining Lorcana, Riftbound, Dragon Ball Super, and Sports adapters active", () => {
+    for (const gameSlug of ["lorcana", "riftbound", "dragon-ball-super", "sports"]) {
+      const provider = FREE_CATALOG_PROVIDERS.find(
+        (p) => p.gameSlug === gameSlug
+      );
+      expect(provider?.active).toBe(true);
     }
   });
 

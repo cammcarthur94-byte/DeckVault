@@ -30,6 +30,11 @@ import { attachCardIdentification } from "@/lib/scanning/game-identification";
 import { routeScanGame } from "@/lib/scanning/game-router";
 import { cropGameRois, getGameCropSpecs } from "@/lib/scanning/game-roi";
 import type { VisionGameCrop } from "@/lib/scanning/vision";
+import {
+  CATALOG_MISS_REASON,
+  getVisionDiagnosticReason,
+  lowConfidenceReason,
+} from "@/lib/scanning/diagnostic-reason";
 
 async function searchCatalogInPriorityOrder(
   gameSlug: string,
@@ -37,12 +42,18 @@ async function searchCatalogInPriorityOrder(
   setCode: string | null,
   setName: string | null
 ) {
+  const sports = extraction.sportsMetadata ?? null;
   const base: Omit<CatalogSearchParams, "query"> = {
     gameSlug,
     cardNumber: extraction.cardNumber,
     setCode,
     setName,
     language: extraction.language ?? undefined,
+    releaseYear: sports?.year ?? extraction.copyrightYear ?? undefined,
+    playerName: sports?.player_name ?? undefined,
+    brand: sports?.brand ?? undefined,
+    parallelColor: sports?.parallel_color ?? undefined,
+    serialNumber: sports?.serial_number ?? undefined,
     limit: 12,
   };
 
@@ -283,6 +294,7 @@ export async function runHybridRecognitionPipeline(input: {
     decision.confidenceScore = null;
     decision.reviewReason =
       "Game could not be determined confidently from the card layout, text, collector number, or a game hint. Please select the game or search the catalog manually.";
+    decision.diagnosticReason = `Unmapped game: ${extraction.gameSlug?.trim() || "unknown"}`;
     decision.processingTimeMs = Date.now() - startMs;
     return attachCardIdentification(decision);
   }
@@ -508,6 +520,41 @@ export async function runHybridRecognitionPipeline(input: {
             ? null
             : foilDetection.finish_confidence,
       };
+    }
+  }
+
+  // Sports cards may auto-match only on an exact catalog ID. Otherwise keep
+  // the row in review so the top candidates are selectable in the UI.
+  if (
+    gameSlug === "sports" &&
+    decision.status === "matched" &&
+    decision.bestMatch?.metadata?.exactCatalogId !== true
+  ) {
+    decision.status = "needs_review";
+    decision.verificationTier = "possible_match";
+    decision.bestMatch = null;
+    decision.reviewReason =
+      "No exact sports catalog ID found. Pick the correct card from the top candidates.";
+  }
+
+  if (!decision.diagnosticReason) {
+    if (decision.status === "failed") {
+      decision.diagnosticReason = extraction.diagnosticReason ??
+        getVisionDiagnosticReason(
+          new Error(extraction.error ?? decision.reviewReason ?? "Vision error")
+        );
+    } else if (decision.status === "needs_review") {
+      if (
+        decision.reviewReason === CATALOG_MISS_REASON ||
+        decision.reviewReason?.startsWith("No matching card found")
+      ) {
+        decision.diagnosticReason = CATALOG_MISS_REASON;
+      } else if (typeof decision.confidenceScore === "number") {
+        decision.diagnosticReason = lowConfidenceReason(decision.confidenceScore);
+      } else {
+        decision.diagnosticReason =
+          decision.reviewReason?.split(".")[0]?.slice(0, 100) || "Needs review";
+      }
     }
   }
 
