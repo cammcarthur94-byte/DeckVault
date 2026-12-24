@@ -5,6 +5,7 @@ export type MarketplaceProvider =
   | "whatnot"
   | "mana_pool"
   | "misprint"
+  | "cardmarket"
   | "square"
   | "wix"
   | "woocommerce";
@@ -28,6 +29,8 @@ export interface MarketplaceDefinition {
   apiNotes: string;
   dashboardUrl?: string;
   exportNotes?: string;
+  /** Optional short subtitle shown on the Channel Directory card. */
+  directorySubtitle?: string;
   defaultRegion: string;
   supportedRegions: Array<{
     code: string;

@@ -172,6 +172,7 @@ const PROVIDER_LABELS: Record<string, string> = {
   wix: "Wix",
   woocommerce: "WooCommerce",
   misprint: "Misprint",
+  cardmarket: "Cardmarket",
 };
 
 const GAME_LABELS: Record<string, string> = {

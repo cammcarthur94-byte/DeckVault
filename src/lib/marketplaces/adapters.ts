@@ -1,5 +1,10 @@
 import { exportListingsToMarketplaceCsv } from "@/lib/marketplaces/ebay";
 import type { MarketplaceProvider } from "@/lib/marketplaces/types";
+import {
+  exportCardmarketCsv,
+  type CardmarketExportSummary,
+  type CardmarketSettings,
+} from "@/lib/marketplaces/cardmarket";
 
 export interface ExportListingRow {
   sku: string;
@@ -18,6 +23,17 @@ export interface ExportListingRow {
   currency: string;
   description?: string;
   image_url?: string | null;
+  edition?: string | null;
+  manual_price?: number | null;
+  market_price?: number | null;
+  price_status?: string | null;
+  location_path?: string | null;
+  location_code?: string | null;
+  notes?: string | null;
+  cardmarket_id?: string | null;
+  scryfall_id?: string | null;
+  tcgplayer_id?: string | null;
+  stored_eur_price?: number | null;
 }
 
 const CONDITION_MAP_TCGPLAYER: Record<string, string> = {
@@ -402,8 +418,12 @@ export function exportEbaySellerHubDraftsCsv(
 export function exportListingsForProvider(
   provider: MarketplaceProvider,
   rows: ExportListingRow[],
-  options?: { ebayAction?: "Add" | "Draft"; ebayRegion?: string | null }
-): { csv: string; filename: string } {
+  options?: {
+    ebayAction?: "Add" | "Draft";
+    ebayRegion?: string | null;
+    cardmarket?: Partial<CardmarketSettings>;
+  }
+): { csv: string; filename: string; summary?: CardmarketExportSummary } {
   switch (provider) {
     case "tcgplayer":
       return {
@@ -430,6 +450,14 @@ export function exportListingsForProvider(
         csv: exportMisprintCsv(rows),
         filename: "deckledger-misprint-export.csv",
       };
+    case "cardmarket": {
+      const result = exportCardmarketCsv(rows, options?.cardmarket);
+      return {
+        csv: result.csv,
+        filename: result.filename,
+        summary: result.summary,
+      };
+    }
     case "square":
       return {
         csv: exportSquareCsv(rows),

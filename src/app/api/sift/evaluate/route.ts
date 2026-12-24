@@ -16,6 +16,7 @@ import type {
   SiftRuleRecord,
   SiftTargetCard,
 } from "@/lib/sift/types";
+import { getEffectivePrice } from "@/lib/pricing/effective-price";
 
 const evaluateSchema = z.object({
   sessionId: z.string().uuid("Select a valid scanning session"),
@@ -131,11 +132,12 @@ export async function POST(request: Request) {
       finish: item.finish_override ?? card?.finish ?? null,
       condition: item.condition_override ?? item.condition_estimate ?? null,
       edition: card?.edition ?? null,
-      marketValue:
-        item.market_price_snapshot !== null &&
-        item.market_price_snapshot !== undefined
-          ? Number(item.market_price_snapshot)
-          : null,
+      marketValue: getEffectivePrice({
+        manual_price: item.manual_price,
+        market_price: item.market_price,
+        estimated_market_value: item.estimated_market_value,
+        market_price_snapshot: item.market_price_snapshot,
+      }),
       confidenceScore:
         item.confidence_score !== null && item.confidence_score !== undefined
           ? Number(item.confidence_score)

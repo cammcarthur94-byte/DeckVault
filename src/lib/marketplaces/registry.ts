@@ -153,6 +153,32 @@ export const MARKETPLACE_REGISTRY: readonly MarketplaceDefinition[] = [
     },
   },
   {
+    provider: "cardmarket",
+    name: "Cardmarket",
+    phase: 11,
+    apiNotes:
+      "European TCG marketplace CSV export formatted for Cardmarket bulk-import tools (PowerTools compatible), with automatic EU condition mapping and EUR pricing.",
+    dashboardUrl: "https://www.cardmarket.com/",
+    exportNotes:
+      "Cardmarket PowerTools bulk CSV with EU condition, language, foil flags, and EUR price.",
+    directorySubtitle: "CSV export (EUR)",
+    defaultRegion: "EU",
+    supportedRegions: [
+      { code: "EU", marketplaceId: "CARDMARKET_EU", currency: "EUR", label: "Cardmarket Europe (EUR)" },
+    ],
+    capabilities: {
+      authentication: "csv_only",
+      catalogMatching: true,
+      productListing: false,
+      inventorySynchronization: false,
+      orderRetrieval: false,
+      priceUpdates: false,
+      listingUpdates: false,
+      listingDeletion: false,
+      csvExportFallback: true,
+    },
+  },
+  {
     provider: "square",
     name: "Square",
     phase: 10,

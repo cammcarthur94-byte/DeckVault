@@ -1574,6 +1574,11 @@ export function SiftWorkspace({
                   <span className="rounded bg-muted px-1.5 py-0.5">
                     Safeguarded: {manualSummary.safeguardedCount}
                   </span>
+                  {(manualSummary.needsPriceReviewCount ?? 0) > 0 && (
+                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-medium text-amber-700 dark:text-amber-400">
+                      Needs Price Review: {manualSummary.needsPriceReviewCount}
+                    </span>
+                  )}
                   <span className="rounded bg-muted px-1.5 py-0.5">
                     Overridden: {manualSummary.overriddenCount}
                   </span>

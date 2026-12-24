@@ -304,6 +304,7 @@ const MARKETPLACE_TITLE_LIMITS: Record<string, number> = {
   tcgplayer: 160,
   mana_pool: 160,
   misprint: 160,
+  cardmarket: 160,
 };
 
 const HTML_DESCRIPTION_PROVIDERS = new Set(["ebay", "shopify"]);

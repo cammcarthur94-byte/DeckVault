@@ -1,4 +1,5 @@
 import type { SiftSimulationSample, SiftTargetCard } from "@/lib/sift/types";
+import { getEffectivePrice } from "@/lib/pricing/effective-price";
 
 type AnyRecord = Record<string, unknown>;
 
@@ -36,7 +37,20 @@ export function buildSiftTargetFromScanItem(item: AnyRecord): SiftTargetCard {
       asStringOrNull(item.condition_override) ??
       asStringOrNull(item.condition_estimate),
     edition: asStringOrNull(card?.edition),
-    marketValue: asNumberOrNull(item.market_price_snapshot),
+    marketValue: getEffectivePrice({
+      manual_price: item.manual_price as number | string | null | undefined,
+      market_price: item.market_price as number | string | null | undefined,
+      estimated_market_value: item.estimated_market_value as
+        | number
+        | string
+        | null
+        | undefined,
+      market_price_snapshot: item.market_price_snapshot as
+        | number
+        | string
+        | null
+        | undefined,
+    }),
     confidenceScore: asNumberOrNull(item.confidence_score),
   };
 }
@@ -57,7 +71,7 @@ export function buildSiftTargetFromSample(sample: SiftSimulationSample): SiftTar
     finish: sample.finish ?? null,
     condition: sample.condition ?? null,
     edition: sample.edition ?? null,
-    marketValue: sample.marketValue ?? null,
+    marketValue: getEffectivePrice({ market_price: sample.marketValue ?? null }),
     confidenceScore: sample.confidenceScore ?? null,
     inventoryQuantity: sample.inventoryQuantity ?? null,
   };

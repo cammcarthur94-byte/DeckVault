@@ -38,6 +38,7 @@ import { SquareSettingsPanel } from "@/components/marketplaces/square-settings-p
 import { WhatnotSettingsPanel } from "@/components/marketplaces/whatnot-settings-panel";
 import { WixSettingsPanel } from "@/components/marketplaces/wix-settings-panel";
 import { WooCommerceSettingsPanel } from "@/components/marketplaces/woocommerce-settings-panel";
+import { CardmarketSettingsPanel } from "@/components/marketplaces/cardmarket-settings-panel";
 import { MarketplaceIcon } from "@/components/marketplaces/marketplace-icon";
 import { MarketplaceIntegrationPanel } from "@/components/marketplaces/marketplace-integration-panel";
 import { MarketplaceManagementView } from "@/components/marketplaces/marketplace-management-view";
@@ -481,7 +482,8 @@ function DirectoryChannelCard({
                 {definition.name}
               </p>
               <p className="text-[11px] text-muted-foreground">
-                {AUTH_LABELS[definition.capabilities.authentication] ??
+                {definition.directorySubtitle ??
+                  AUTH_LABELS[definition.capabilities.authentication] ??
                   definition.capabilities.authentication}
               </p>
             </div>
@@ -945,6 +947,15 @@ export function MarketplacesWorkspace({
       case "woocommerce":
         settingsContent = (
           <WooCommerceSettingsPanel
+            connection={managingConnection}
+            onBack={() => setManagingConnectionId(null)}
+            onConnectionChanged={refreshConnections}
+          />
+        );
+        break;
+      case "cardmarket":
+        settingsContent = (
+          <CardmarketSettingsPanel
             connection={managingConnection}
             onBack={() => setManagingConnectionId(null)}
             onConnectionChanged={refreshConnections}

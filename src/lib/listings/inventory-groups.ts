@@ -279,6 +279,7 @@ const PROVIDER_LABELS: Record<string, string> = {
   whatnot: "Whatnot",
   mana_pool: "Mana Pool",
   misprint: "Misprint",
+  cardmarket: "Cardmarket",
   square: "Square",
   wix: "Wix",
   woocommerce: "WooCommerce",

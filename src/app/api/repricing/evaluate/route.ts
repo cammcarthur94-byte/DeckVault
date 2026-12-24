@@ -24,6 +24,7 @@ const runSchema = z
     action: z.enum(["run", "propose"]).default("run"),
     listingIds: z.array(z.string().uuid()).max(200).optional(),
     ruleId: z.string().uuid().optional(),
+    includeManualPrices: z.boolean().optional(),
   })
   .default({ action: "run" });
 
@@ -121,6 +122,7 @@ export async function POST(request: Request) {
       listingIds: parsed.data.listingIds,
       ruleId: parsed.data.ruleId,
       proposeOnly: parsed.data.action === "propose",
+      includeManualPrices: parsed.data.includeManualPrices === true,
     });
 
     const existingPending = new Set<string>();
@@ -222,6 +224,22 @@ export async function PATCH(request: Request) {
     return NextResponse.json(
       { error: "Pending repricing proposal not found or already processed." },
       { status: 404 }
+    );
+  }
+
+  // Hard push gate: reject null, zero, negative, or invalid prices before any
+  // marketplace call. Explicit approval above is also required.
+  const proposedPrice = Number(log.proposed_price);
+  if (
+    log.proposed_price === null ||
+    log.proposed_price === undefined ||
+    log.proposed_price === "" ||
+    !Number.isFinite(proposedPrice) ||
+    proposedPrice <= 0
+  ) {
+    return NextResponse.json(
+      { error: "Proposed price must be a valid number greater than $0.00." },
+      { status: 400 }
     );
   }
 

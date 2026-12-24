@@ -63,6 +63,11 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { CardPreview } from "@/components/shared/card-preview";
+import { ManualPriceControl } from "@/components/shared/manual-price-control";
+import {
+  PRICE_UNAVAILABLE_LABEL,
+  getEffectivePrice,
+} from "@/lib/pricing/effective-price";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { TableEmptyRow } from "@/components/shared/table-empty-row";
 import { formatConditionLabel } from "@/components/scanning/types";
@@ -107,6 +112,10 @@ export interface InventoryRow {
   reserved_quantity: number;
   acquisition_cost: number | null;
   estimated_market_value: number | null;
+  market_price?: number | null;
+  manual_price?: number | null;
+  price_status?: "market" | "manual" | "unavailable" | null;
+  price_updated_at?: string | null;
   listing_price: number | null;
   currency: string;
   location_id: string | null;
@@ -142,6 +151,14 @@ export interface InventoryRow {
   card_catalog?: { image_url: string | null } | null;
   listing_status: string;
   created_at: string;
+}
+
+function effectivePrice(row: InventoryRow): number | null {
+  return getEffectivePrice({
+    manual_price: row.manual_price,
+    market_price: row.market_price,
+    estimated_market_value: row.estimated_market_value,
+  });
 }
 
 interface LocationOption {
@@ -902,10 +919,10 @@ export function InventoryBrowser({
             ]
           : [];
     const listings = getRowListings(row);
-    const marketEstimate = formatOptionalMoney(
-      row.estimated_market_value,
-      row.currency
-    );
+    const marketEstimate =
+      effectivePrice(row) !== null
+        ? formatOptionalMoney(effectivePrice(row), row.currency)
+        : PRICE_UNAVAILABLE_LABEL;
     return (
       <div className="grid gap-3 md:grid-cols-2">
         <div className="rounded-lg border bg-background p-3">
@@ -1176,24 +1193,23 @@ export function InventoryBrowser({
               />
               <span className="whitespace-nowrap text-[10px] text-muted-foreground">
                 Market:{" "}
-                {formatOptionalMoney(
-                  row.estimated_market_value,
-                  row.currency
-                )}
+                {effectivePrice(row) !== null
+                  ? formatOptionalMoney(effectivePrice(row), row.currency)
+                  : PRICE_UNAVAILABLE_LABEL}
               </span>
             </div>
           );
         }
         return (
-          <span
-            className={`whitespace-nowrap tabular-nums ${
-              row.estimated_market_value === null
-                ? "text-xs text-muted-foreground"
-                : "text-xs font-medium"
-            }`}
-          >
-            {formatOptionalMoney(row.estimated_market_value, row.currency)}
-          </span>
+          <ManualPriceControl
+            target="inventory_item"
+            itemId={row.id}
+            manualPrice={row.manual_price}
+            marketPrice={row.market_price}
+            legacyPrice={row.estimated_market_value}
+            currency={row.currency}
+            onSaved={onRefresh}
+          />
         );
       case "listing_price":
         return <div className="text-right">{renderListingPriceCell(row)}</div>;
@@ -2328,10 +2344,9 @@ export function InventoryBrowser({
                       <div className="text-right">
                         <p className="text-muted-foreground">Market / Cost</p>
                         <p className="whitespace-nowrap tabular-nums">
-                          {formatOptionalMoney(
-                            row.estimated_market_value,
-                            row.currency
-                          )}
+                          {effectivePrice(row) !== null
+                            ? formatOptionalMoney(effectivePrice(row), row.currency)
+                            : PRICE_UNAVAILABLE_LABEL}
                         </p>
                         <p className="whitespace-nowrap tabular-nums text-muted-foreground">
                           {formatOptionalMoney(row.acquisition_cost, row.currency)}

@@ -14,6 +14,10 @@ import {
   updateMarketplaceListingPrice,
   type ListingPriceUpdateTarget,
 } from "@/lib/repricing/marketplace-update";
+import {
+  getMarketPrice,
+  positivePrice,
+} from "@/lib/pricing/effective-price";
 
 export interface RepricingSettings {
   business_id: string;
@@ -152,6 +156,8 @@ export interface PreviewOptions {
   listingIds?: string[];
   ruleId?: string;
   proposeOnly?: boolean;
+  /** Explicit opt-in to include cards with a manual price override. */
+  includeManualPrices?: boolean;
   draftRule?: RepricingRuleRecord;
 }
 
@@ -209,7 +215,7 @@ export async function loadRepricingPreview(
     const { data: invData, error: invError } = await supabase
       .from("inventory_items")
       .select(
-        "id, sku, card_name, game_slug, card_catalog_id, set_name, rarity, finish, printing, condition, language, quantity, acquisition_cost, estimated_market_value, listing_price, currency, created_at"
+        "id, sku, card_name, game_slug, card_catalog_id, set_name, rarity, finish, printing, condition, language, quantity, acquisition_cost, estimated_market_value, market_price, manual_price, price_status, price_updated_at, listing_price, currency, created_at"
       )
       .eq("business_id", businessId)
       .in("id", inventoryIds);
@@ -366,6 +372,10 @@ export async function loadRepricingPreview(
       inv.language
     );
     const exactPrice = priceLookupKey ? exactPriceByKey.get(priceLookupKey) : undefined;
+    const manualPrice = positivePrice(inv.manual_price);
+    const inventoryMarketPrice = getMarketPrice(inv);
+    const marketPrice = inventoryMarketPrice ?? exactPrice?.market_value ?? null;
+    const effectivePrice = manualPrice ?? inventoryMarketPrice;
 
     const target: RepricingTargetItem = {
       inventoryItemId: inv.id as string,
@@ -386,9 +396,14 @@ export async function loadRepricingPreview(
       confidenceScore: inv.card_catalog_id ? 100 : 0,
       currentListingPrice: Number(l.listing_price),
       acquisitionCost: nullableNumber(inv.acquisition_cost),
-      marketValue: exactPrice?.market_value ?? null,
-      priceSource: exactPrice?.price_source ?? null,
-      priceRetrievedAt: exactPrice?.retrieved_at ?? null,
+      marketValue: marketPrice,
+      manualPrice,
+      priceStatus: effectivePrice === null ? "unavailable" : manualPrice !== null ? "manual" : "market",
+      priceSource: exactPrice?.price_source ?? (inv.market_price ? "inventory market price" : null),
+      priceRetrievedAt:
+        (inv.price_updated_at as string | null) ??
+        exactPrice?.retrieved_at ??
+        (manualPrice !== null ? new Date().toISOString() : null),
       currency: exactPrice?.currency ?? listingCurrency,
       marketplace: provider || null,
       ambiguousListingMapping:
@@ -403,6 +418,7 @@ export async function loadRepricingPreview(
     recommendations.push(
       evaluateRepricingForItem(target, rules, new Date(), {
         emergencyPaused: settings.auto_repricing_paused,
+        includeManualPrices: options.includeManualPrices === true,
       })
     );
   }
@@ -470,6 +486,8 @@ export function recommendationLogRow(
     estimated_margin_pct: rec.estimatedMarginPct ?? null,
     status,
     block_reason: rec.blockReason,
+    large_drop_warning: Boolean(rec.largeDropWarning),
+    price_status: rec.marketValue === null ? "unavailable" : null,
     approval_status:
       status === "pending_approval"
         ? "pending"
@@ -549,11 +567,23 @@ export async function applyPendingRepricingLog(
   const listingId = typeof log.listing_id === "string" ? log.listing_id : null;
   const proposedPrice = nullableNumber(log.proposed_price);
 
+  // Nothing is ever pushed automatically. Only explicit manual approval pushes.
+  if (params.auto) {
+    return {
+      ok: false,
+      status: 400,
+      error: "Automatic price pushes are disabled. Explicit approval is required.",
+    };
+  }
   if (!listingId) {
     return { ok: false, status: 400, error: "This repricing proposal is not linked to a marketplace listing." };
   }
-  if (proposedPrice === null || proposedPrice <= 0) {
-    return { ok: false, status: 400, error: "This repricing proposal has no valid proposed price." };
+  if (proposedPrice === null || !Number.isFinite(proposedPrice) || proposedPrice <= 0) {
+    return {
+      ok: false,
+      status: 400,
+      error: "Proposed price must be a valid number greater than $0.00.",
+    };
   }
 
   // Atomic claim: only one concurrent request can move pending_approval -> applied.

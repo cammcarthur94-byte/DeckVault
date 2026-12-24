@@ -114,7 +114,11 @@ export interface SiftEvaluationResult {
   safeguardReason: string | null;
   isOverridden: boolean;
   overrideAction: SiftActionType | null;
+  /** True when the card was routed to the Needs Price Review bucket. */
+  priceReview?: boolean;
 }
+
+export const SIFT_PRICE_REVIEW_LABEL = "Needs Price Review";
 
 export interface SiftConflict {
   ruleAId: string;
@@ -131,6 +135,7 @@ export interface SiftSummary {
   safeguardedCount: number;
   overriddenCount: number;
   unmatchedCount: number;
+  needsPriceReviewCount: number;
 }
 
 export interface SiftRuleSetVersion {

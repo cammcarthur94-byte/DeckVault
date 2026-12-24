@@ -73,6 +73,13 @@ const BRAND_ASSETS: Record<MarketplaceProvider, BrandAsset> = {
     image: "",
     mode: "bleed",
   },
+  cardmarket: {
+    src: "/marketplaces/cardmarket.svg",
+    name: "Cardmarket",
+    tile: "bg-white ring-1 ring-slate-200",
+    image: "",
+    mode: "contain",
+  },
 };
 
 const TILE_SIZES = {

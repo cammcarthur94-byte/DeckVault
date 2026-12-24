@@ -4,6 +4,7 @@ import type {
   CatalogCardResult,
   RecognitionDecision,
 } from "@/lib/scanning/types";
+import { positivePrice } from "@/lib/pricing/effective-price";
 
 export async function upsertCatalogCard(
   _supabase: SupabaseClient,
@@ -136,14 +137,22 @@ export async function persistRecognitionResult(
 
   const diagnosticReason =
     decision.diagnosticReason ?? decision.extraction.diagnosticReason ?? null;
+  // A missing, failed, or zero price is saved as null (never $0.00) so the
+  // scanned card keeps its name, set, number, rarity, and finish.
+  const marketPrice = allowExactPrice ? positivePrice(priceCard?.marketValue) : null;
+  const priceUpdatedAt = allowExactPrice
+    ? priceCard?.priceRetrievedAt ??
+      (marketPrice !== null ? new Date().toISOString() : null)
+    : null;
   const scanItemUpdate = {
     status: decision.status,
     matched_catalog_id: matchedCatalogId,
     confidence_score: decision.confidenceScore,
     condition_estimate: decision.conditionEstimate,
-    market_price_snapshot: allowExactPrice
-      ? priceCard?.marketValue ?? null
-      : null,
+    market_price_snapshot: marketPrice,
+    market_price: marketPrice,
+    price_status: marketPrice !== null ? "market" : "unavailable",
+    price_updated_at: priceUpdatedAt,
     currency: allowExactPrice ? priceCard?.currency ?? null : null,
     price_source: allowExactPrice ? priceCard?.priceSource ?? null : null,
     price_retrieved_at: allowExactPrice

@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Cardmarket">
+  <rect width="64" height="64" rx="14" fill="#0b2f5b"/>
+  <path d="M14 40c6-2 9-6 12-12l5 4c-3 8-9 13-17 15z" fill="#ff8a1f"/>
+  <path d="M22 18h20c5 0 8 3 8 8s-3 8-8 8H32l-4 12h-8l6-16h4c3 0 4-1 4-4s-1-4-4-4H24z" fill="#ffffff"/>
+</svg>

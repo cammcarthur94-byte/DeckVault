@@ -12,6 +12,7 @@ import { runHybridRecognitionPipeline } from "@/lib/scanning/pipeline";
 import { rememberKnownCard } from "@/lib/scanning/known-cards";
 import type { CatalogCardResult } from "@/lib/scanning/types";
 import { GAME_CONFIG_LIST } from "@/config/games";
+import { marketPricePatch } from "@/lib/pricing/effective-price";
 
 const catalogCardSchema = z.object({
   gameSlug: z.string().min(1),
@@ -277,6 +278,7 @@ export async function PATCH(
         const exactPrice = finishPrices?.[parsed.data.finishOverride];
         if (typeof exactPrice === "number" && exactPrice > 0) {
           updates.market_price_snapshot = exactPrice;
+          Object.assign(updates, marketPricePatch(exactPrice));
           const refRange = existingVision.referencePriceRange as
             | { currency?: string; source?: string | null }
             | undefined;
@@ -377,6 +379,13 @@ export async function PATCH(
     updates.price_retrieved_at =
       card.priceRetrievedAt ??
       (card.marketValue !== null ? new Date().toISOString() : null);
+    Object.assign(
+      updates,
+      marketPricePatch(
+        card.marketValue,
+        card.priceRetrievedAt ?? (card.marketValue !== null ? new Date().toISOString() : undefined)
+      )
+    );
 
     // Phase 9: Record structured user correction with field-level diff & recognition evidence
     // (stored for validated benchmark creation only — never auto-retrains models).
@@ -619,6 +628,10 @@ export async function PATCH(
     updates.currency = latestPrice?.currency ?? null;
     updates.price_source = latestPrice?.price_source ?? null;
     updates.price_retrieved_at = latestPrice?.retrieved_at ?? null;
+    Object.assign(
+      updates,
+      marketPricePatch(latestPrice?.market_value ?? null, latestPrice?.retrieved_at ?? undefined)
+    );
   }
 
   const { data: updated, error: updateErr } = await supabase

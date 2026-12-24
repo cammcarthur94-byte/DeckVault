@@ -828,9 +828,15 @@ export function InventoryWorkspace({
               summary.valueCurrency
             )}
             subtext={
-              summary.missingCostBasisUnits > 0
-                ? `${summary.missingCostBasisUnits.toLocaleString()} unit(s) missing cost · Est. mkt ${formatSummaryMoney(summary.estimatedMarketValue ?? 0, summary.valueCurrency)}`
-                : `Total paid in ${summary.valueCurrency} · Est. mkt ${formatSummaryMoney(summary.estimatedMarketValue ?? 0, summary.valueCurrency)}`
+              `${
+                summary.missingCostBasisUnits > 0
+                  ? `${summary.missingCostBasisUnits.toLocaleString()} unit(s) missing cost · `
+                  : `Total paid in ${summary.valueCurrency} · `
+              }Est. mkt ${formatSummaryMoney(summary.estimatedMarketValue ?? 0, summary.valueCurrency)}${
+                summary.unpricedUnits > 0
+                  ? ` (excludes ${summary.unpricedUnits.toLocaleString()} unpriced card${summary.unpricedUnits === 1 ? "" : "s"})`
+                  : ""
+              }`
             }
             icon={<CircleDollarSign className="h-3.5 w-3.5" />}
             tone="success"

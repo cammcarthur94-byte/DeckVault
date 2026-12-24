@@ -19,6 +19,7 @@ const upsertConnectionSchema = z.object({
     "whatnot",
     "mana_pool",
     "misprint",
+    "cardmarket",
     "square",
     "wix",
     "woocommerce",
@@ -36,6 +37,7 @@ const upsertConnectionSchema = z.object({
       environment: z.enum(["sandbox", "production"]).optional(),
     })
     .optional(),
+  settings: z.record(z.string(), z.unknown()).optional(),
 });
 
 export async function GET() {
@@ -119,7 +121,7 @@ export async function POST(request: Request) {
 
   const { data: existing } = await supabase
     .from("marketplace_connections")
-    .select("id, status, policies, enabled_marketplaces")
+    .select("id, status, policies, enabled_marketplaces, settings")
     .eq("business_id", tenant.activeBusiness.id)
     .eq("provider", parsed.data.provider)
     .eq("account_key", accountKey)
@@ -167,7 +169,9 @@ export async function POST(request: Request) {
         provider: parsed.data.provider,
         account_key: accountKey,
         region: regionUpper,
-        currency: mpInfo?.currency ?? "USD",
+        currency:
+          mpInfo?.currency ??
+          (parsed.data.provider === "cardmarket" ? "EUR" : "USD"),
         enabled_marketplaces: enabledMarketplaces,
         status: defaultStatus,
         account_identifier: parsed.data.account_identifier ?? null,
@@ -175,6 +179,10 @@ export async function POST(request: Request) {
         policies: {
           ...(existing?.policies ?? {}),
           ...(parsed.data.policies ?? {}),
+        },
+        settings: {
+          ...((existing?.settings as Record<string, unknown> | null) ?? {}),
+          ...(parsed.data.settings ?? {}),
         },
       },
       { onConflict: "business_id,provider,account_key" }

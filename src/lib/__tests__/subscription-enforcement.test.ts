@@ -493,6 +493,36 @@ describe("Marketplace connection limits per tier", () => {
     expect((await allowanceFor("shop_studio", 25)).allowed).toBe(true);
   });
 
+  it("counts a connected Cardmarket CSV channel toward Starter and Pro Seller limits", async () => {
+    async function allowanceWithCardmarket(planKey: PlanKey) {
+      const fake = createFakeSupabase({
+        tables: {
+          business_entitlements: [planEntitlementRow(planKey)],
+          marketplace_connections: [
+            {
+              id: "conn-1",
+              business_id: "biz-1",
+              provider: "cardmarket",
+              status: "csv_only",
+            },
+            { id: "conn-2", business_id: "biz-1", provider: "ebay" },
+            { id: "conn-3", business_id: "biz-1", provider: "tcgplayer" },
+          ],
+        },
+      });
+      return checkMarketplaceConnectionAllowance(fake.client, {
+        businessId: "biz-1",
+      });
+    }
+    const starter = await allowanceWithCardmarket("starter");
+    expect(starter.allowed).toBe(false);
+    expect(starter.current).toBe(3);
+    expect(starter.limit).toBe(1);
+    const pro = await allowanceWithCardmarket("pro_seller");
+    expect(pro.allowed).toBe(false);
+    expect(pro.limit).toBe(3);
+  });
+
   it("suspended and canceled plans allow 0 marketplace connections", async () => {
     expect(
       (await allowanceFor("pro_seller", 0, { status: "suspended" })).allowed

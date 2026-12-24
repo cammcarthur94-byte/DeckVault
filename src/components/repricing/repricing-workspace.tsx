@@ -49,6 +49,7 @@ import {
   RuleBuilderDialog,
   type ConnectionOption,
 } from "@/components/repricing/rule-builder-dialog";
+import { LARGE_DROP_WARNING_LABEL } from "@/lib/pricing/effective-price";
 
 interface PreviewListing {
   listingId: string;
@@ -87,6 +88,7 @@ interface AuditLogRow {
   estimated_margin_pct: number | string | null;
   status: string;
   block_reason: string | null;
+  large_drop_warning?: boolean | null;
   approval_status: string | null;
   api_result: Record<string, unknown> | null;
   note: string | null;
@@ -309,6 +311,7 @@ export function RepricingWorkspace({
   const [editingRule, setEditingRule] = useState<RepricingRuleRecord | null>(null);
   const [selectedListingIds, setSelectedListingIds] = useState<Set<string>>(new Set());
   const [bulkRuleId, setBulkRuleId] = useState("auto");
+  const [includeManualPrices, setIncludeManualPrices] = useState(false);
   const [ruleSearch, setRuleSearch] = useState("");
   const [historyFilter, setHistoryFilter] = useState("all");
 
@@ -410,6 +413,7 @@ export function RepricingWorkspace({
     setError(null);
     try {
       const body: Record<string, unknown> = { action };
+      if (includeManualPrices) body.includeManualPrices = true;
       if (action === "propose") {
         if (selectedListingIds.size === 0) {
           setError("Select at least one listing to queue for approval.");
@@ -794,7 +798,17 @@ export function RepricingWorkspace({
                               <p className="text-[10px] text-muted-foreground">{log.strategy ? REPRICING_STRATEGY_LABELS[log.strategy as keyof typeof REPRICING_STRATEGY_LABELS] ?? log.strategy : ""}</p>
                             </td>
                             <td className="px-3 py-2 text-right tabular-nums">{money(log.previous_price)}</td>
-                            <td className="px-3 py-2 text-right font-medium tabular-nums">{money(log.proposed_price)}</td>
+                            <td className="px-3 py-2 text-right font-medium tabular-nums">
+                              {money(log.proposed_price)}
+                              {log.large_drop_warning && (
+                                <Badge
+                                  variant="destructive"
+                                  className="mt-1 block w-fit text-[10px]"
+                                >
+                                  {LARGE_DROP_WARNING_LABEL}
+                                </Badge>
+                              )}
+                            </td>
                             <td className="px-3 py-2 text-right tabular-nums">
                               {money(log.estimated_fees)}
                               <span className="block text-[10px] text-muted-foreground">
@@ -831,6 +845,15 @@ export function RepricingWorkspace({
                   <CardDescription className="text-[11px]">
                     Current preview across {listings.length} active/draft listing(s). Prices use exact-variant market references only.
                   </CardDescription>
+                  <label className="mt-1.5 flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground">
+                    <input
+                      type="checkbox"
+                      className="h-3.5 w-3.5"
+                      checked={includeManualPrices}
+                      onChange={(event) => setIncludeManualPrices(event.target.checked)}
+                    />
+                    Include manually priced cards
+                  </label>
                 </div>
               </div>
             </CardHeader>

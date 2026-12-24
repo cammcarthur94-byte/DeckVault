@@ -76,6 +76,10 @@ export interface ScanItemRecord {
   game_hint: string | null;
   target_location_id?: string | null;
   market_price_snapshot: number | null;
+  market_price?: number | null;
+  manual_price?: number | null;
+  price_status?: "market" | "manual" | "unavailable" | null;
+  price_updated_at?: string | null;
   currency: string | null;
   price_source: string | null;
   price_retrieved_at: string | null;

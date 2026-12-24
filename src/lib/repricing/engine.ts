@@ -3,6 +3,11 @@ import {
   type EstimatedFeeResult,
   type SellerFeeOverride,
 } from "@/lib/marketplaces/fee-schedules";
+import {
+  MANUAL_OVERRIDE_SKIP_REASON,
+  PRICE_UNAVAILABLE_SKIP_REASON,
+  positivePrice,
+} from "@/lib/pricing/effective-price";
 
 export type RepricingStrategy =
   | "match_market"
@@ -68,6 +73,9 @@ export interface RepricingTargetItem {
   currentListingPrice: number | null;
   acquisitionCost: number | null;
   marketValue: number | null;
+  /** Active manual price override. Never auto-repriced unless opted in. */
+  manualPrice?: number | null;
+  priceStatus?: string | null;
   priceSource: string | null;
   priceRetrievedAt: string | null;
   currency: string;
@@ -125,6 +133,8 @@ export interface RepricingRecommendation {
   estimatedProfit?: number | null;
   estimatedMarginPct?: number | null;
   feeStatus?: "estimated" | "unavailable" | "not_required";
+  /** True when the proposed price drops more than 50% from the current price. */
+  largeDropWarning?: boolean;
 }
 
 export const REPRICING_STRATEGY_LABELS: Record<RepricingStrategy, string> = {
@@ -336,6 +346,15 @@ function feeInputFor(
   };
 }
 
+function isLargeDrop(
+  previousPrice: number | null,
+  proposedPrice: number | null
+): boolean {
+  if (previousPrice === null || proposedPrice === null) return false;
+  if (previousPrice <= 0 || proposedPrice <= 0) return false;
+  return (previousPrice - proposedPrice) / previousPrice > 0.5;
+}
+
 function withProfitFields(
   base: RepricingRecommendation,
   fee: EstimatedFeeResult | null,
@@ -344,6 +363,7 @@ function withProfitFields(
   return {
     ...base,
     feeStatus,
+    largeDropWarning: isLargeDrop(base.previousPrice, base.proposedPrice),
     estimatedFees: fee && fee.status !== "unavailable" ? fee.totalEstimatedFees : null,
     estimatedProfit: fee && fee.status !== "unavailable" ? fee.profit.estimatedProfit : null,
     estimatedMarginPct: fee && fee.status !== "unavailable" ? fee.profit.estimatedMarginPct : null,
@@ -354,16 +374,18 @@ export function evaluateRepricingForItem(
   item: RepricingTargetItem,
   rules: RepricingRuleRecord[],
   now: Date = new Date(),
-  options: { emergencyPaused?: boolean } = {}
+  options: { emergencyPaused?: boolean; includeManualPrices?: boolean } = {}
 ): RepricingRecommendation {
+  const manualPrice = positivePrice(item.manualPrice);
+  const effectiveMarketValue = manualPrice ?? positivePrice(item.marketValue);
   const priceDiff =
-    item.currentListingPrice !== null && item.marketValue !== null
-      ? round2(item.currentListingPrice - item.marketValue)
+    item.currentListingPrice !== null && effectiveMarketValue !== null
+      ? round2(item.currentListingPrice - effectiveMarketValue)
       : null;
 
   const percentDiff =
-    priceDiff !== null && item.marketValue && item.marketValue > 0
-      ? Number(((priceDiff / item.marketValue) * 100).toFixed(1))
+    priceDiff !== null && effectiveMarketValue && effectiveMarketValue > 0
+      ? Number(((priceDiff / effectiveMarketValue) * 100).toFixed(1))
       : null;
 
   const base: RepricingRecommendation = {
@@ -378,13 +400,14 @@ export function evaluateRepricingForItem(
     mode: "manual",
     strategy: null,
     previousPrice: item.currentListingPrice,
-    marketValue: item.marketValue,
+    marketValue: effectiveMarketValue,
     priceDiff,
     percentDiff,
     proposedPrice: null,
     status: "unchanged",
     blockReason: null,
     approvalReason: null,
+    largeDropWarning: false,
     marketPriceSource: item.priceSource,
     marketPriceRetrievedAt: item.priceRetrievedAt,
     currency: item.currency || "USD",
@@ -428,6 +451,16 @@ export function evaluateRepricingForItem(
     mode: matchingRule.mode,
     strategy: matchingRule.strategy,
   };
+
+  // Safeguard 0a: Manual price overrides are never auto-queued unless opted in.
+  if (manualPrice !== null && !options.includeManualPrices) {
+    return blocked(MANUAL_OVERRIDE_SKIP_REASON);
+  }
+
+  // Safeguard 0b: Never create a proposal from a missing or non-positive price.
+  if (effectiveMarketValue === null) {
+    return blocked(PRICE_UNAVAILABLE_SKIP_REASON);
+  }
 
   if (matchingRule.mode === "automatic" && options.emergencyPaused) {
     return withProfitFields(
@@ -473,18 +506,13 @@ export function evaluateRepricingForItem(
 
   const needsMarketPrice = strategyNeedsMarketPrice(matchingRule.strategy);
 
-  // Safeguard 4: Missing market price data
-  if (
-    needsMarketPrice &&
-    (item.marketValue === null ||
-      item.marketValue === undefined ||
-      Number.isNaN(item.marketValue))
-  ) {
-    return blocked("Blocked: verified market price data is unavailable.");
+  // Safeguard 4: Missing or non-positive effective price data
+  if (needsMarketPrice && effectiveMarketValue === null) {
+    return blocked(PRICE_UNAVAILABLE_SKIP_REASON);
   }
 
   // Safeguard 5: Market data freshness (required for strategies that use a reference price)
-  if (needsMarketPrice) {
+  if (needsMarketPrice && manualPrice === null) {
     if (!item.priceRetrievedAt) {
       return blocked("Blocked: market price timestamp is unavailable; freshness cannot be verified.");
     }
@@ -503,7 +531,7 @@ export function evaluateRepricingForItem(
   // Strategy calculation
   const adjustment = Number(matchingRule.adjustment_value || 0);
   let proposed: number | null = null;
-  const marketValue = item.marketValue as number;
+  const marketValue = effectiveMarketValue as number;
 
   switch (matchingRule.strategy) {
     case "match_market":
@@ -582,7 +610,7 @@ export function evaluateRepricingForItem(
   }
 
   if (proposed === null || !Number.isFinite(proposed) || proposed <= 0) {
-    return blocked("Blocked: strategy could not produce a valid positive price.");
+    return blocked(PRICE_UNAVAILABLE_SKIP_REASON);
   }
   proposed = round2(proposed);
 

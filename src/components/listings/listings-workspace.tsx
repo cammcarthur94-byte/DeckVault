@@ -166,6 +166,7 @@ const EXPORT_PROVIDER_ITEMS: Array<{ value: string; label: string }> = [
   { value: "whatnot", label: "Whatnot CSV" },
   { value: "mana_pool", label: "Mana Pool CSV" },
   { value: "misprint", label: "Misprint CSV" },
+  { value: "cardmarket", label: "Cardmarket CSV" },
   { value: "square", label: "Square CSV" },
   { value: "wix", label: "Wix CSV" },
   { value: "woocommerce", label: "WooCommerce CSV" },
@@ -743,7 +744,7 @@ export function ListingsWorkspace({
       }
     }
 
-    const { csv, filename } = exportListingsForProvider(
+    const { csv, filename, summary } = exportListingsForProvider(
       resolvedProvider,
       rows.map((l) => {
         const inv = unwrapSingle(l.inventory_item);
@@ -799,9 +800,11 @@ export function ListingsWorkspace({
     if (status) {
       await refreshLimitStatuses();
       setInfo(
-        isEbayDrafts
-          ? `Exported ${rows.length} listing${rows.length === 1 ? "" : "s"} to eBay Seller Hub Drafts CSV. Upload it in Seller Hub → Reports → Uploads.`
-          : `Exported ${rows.length} listing${rows.length === 1 ? "" : "s"} to ${providerLabel} CSV.`
+        summary
+          ? summary.message
+          : isEbayDrafts
+            ? `Exported ${rows.length} listing${rows.length === 1 ? "" : "s"} to eBay Seller Hub Drafts CSV. Upload it in Seller Hub → Reports → Uploads.`
+            : `Exported ${rows.length} listing${rows.length === 1 ? "" : "s"} to ${providerLabel} CSV.`
       );
     }
   }

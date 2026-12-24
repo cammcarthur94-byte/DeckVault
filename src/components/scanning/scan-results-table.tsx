@@ -51,6 +51,11 @@ import type { CardIdentificationCandidate } from "@/config/games/types";
 import type { CatalogCardResult } from "@/lib/scanning/types";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { CardPreview } from "@/components/shared/card-preview";
+import { ManualPriceControl } from "@/components/shared/manual-price-control";
+import {
+  formatTotalWithUnpriced,
+  getEffectivePrice,
+} from "@/lib/pricing/effective-price";
 import {
   TableEmptyContent,
   TableEmptyRow,
@@ -124,6 +129,14 @@ const STATUS_FILTER_LABELS: Record<string, string> = {
   in_inventory: "In Inventory",
   processing_error: "Scan Failed",
 };
+
+function scanItemEffectivePrice(item: ScanItemRecord): number | null {
+  return getEffectivePrice({
+    manual_price: item.manual_price,
+    market_price: item.market_price,
+    market_price_snapshot: item.market_price_snapshot,
+  });
+}
 
 function getGameDisplayName(slug: string): string {
   if (!slug) return "—";
@@ -495,7 +508,7 @@ export function ScanResultsTable({
       if (conditionFilter !== "all" && fields.condition !== conditionFilter)
         return false;
       if (priceFilter !== "all") {
-        const p = item.market_price_snapshot;
+        const p = scanItemEffectivePrice(item);
         if (priceFilter === "no_price" && p !== null) return false;
         if (priceFilter === "under_5" && (p === null || p >= 5)) return false;
         if (priceFilter === "5_to_25" && (p === null || p < 5 || p >= 25)) return false;
@@ -551,8 +564,8 @@ export function ScanResultsTable({
           );
         case "price":
           return (
-            ((a.item.market_price_snapshot ?? -1) -
-              (b.item.market_price_snapshot ?? -1)) *
+            ((scanItemEffectivePrice(a.item) ?? -1) -
+              (scanItemEffectivePrice(b.item) ?? -1)) *
             dir
           );
         case "cost":
@@ -616,14 +629,18 @@ export function ScanResultsTable({
     };
     let estValue = 0;
     let pricedCount = 0;
+    let unpricedCount = 0;
     for (const r of enrichedRows) {
       counts[r.status.key] += 1;
-      if (r.item.market_price_snapshot !== null) {
-        estValue += Number(r.item.market_price_snapshot) * r.fields.quantity;
+      const price = scanItemEffectivePrice(r.item);
+      if (price !== null) {
+        estValue += price * r.fields.quantity;
         pricedCount += 1;
+      } else {
+        unpricedCount += 1;
       }
     }
-    return { counts, estValue, pricedCount };
+    return { counts, estValue, pricedCount, unpricedCount };
   }, [enrichedRows]);
 
   const totalTableWidth = useMemo(() => {
@@ -906,7 +923,12 @@ export function ScanResultsTable({
                     variant="outline"
                     className="text-[10px] font-medium tabular-nums"
                   >
-                    Est. Value: ${statusCounts.estValue.toFixed(2)}
+                    Est. Value:{" "}
+                    {formatTotalWithUnpriced(
+                      statusCounts.estValue,
+                      "USD",
+                      statusCounts.unpricedCount
+                    )}
                   </Badge>
                 )}
               </CardTitle>
@@ -2101,41 +2123,31 @@ export function ScanResultsTable({
                         {/* 10. Market Price */}
                         {visibleCols.price && (
                           <td className="px-2 py-2 align-middle text-right tabular-nums">
-                            {item.market_price_snapshot !== null ? (
-                              <div title={item.price_source || undefined}>
-                                <p className="font-semibold text-foreground whitespace-nowrap">
-                                  ${Number(item.market_price_snapshot).toFixed(2)}
-                                  {item.currency && item.currency !== "USD"
-                                    ? ` ${item.currency}`
-                                    : ""}
-                                </p>
-                                {shortPriceSource && (
-                                  <p className="truncate text-[10px] text-muted-foreground">
-                                    {shortPriceSource}
-                                  </p>
-                                )}
-                              </div>
-                            ) : isFinishUnconfirmed(item) ? (
-                              <div title="Confirm the exact physical finish to unlock variant pricing">
-                                <span className="block text-[10px] font-medium text-amber-600 dark:text-amber-400">
+                            <div title={item.price_source || undefined}>
+                              <ManualPriceControl
+                                target="scan_item"
+                                itemId={item.id}
+                                manualPrice={item.manual_price}
+                                marketPrice={item.market_price}
+                                legacyPrice={item.market_price_snapshot}
+                                currency={item.currency}
+                                compact
+                                onSaved={onRefresh}
+                              />
+                              {isFinishUnconfirmed(item) && (
+                                <span
+                                  className="block text-[10px] font-medium text-amber-600 dark:text-amber-400"
+                                  title="Confirm the exact physical finish to unlock variant pricing"
+                                >
                                   Confirm finish
                                 </span>
-                                {item.vision_raw?.referencePriceRange && (
-                                  <span className="block text-[10px] text-muted-foreground whitespace-nowrap">
-                                    $
-                                    {item.vision_raw.referencePriceRange.min.toFixed(2)}
-                                    {item.vision_raw.referencePriceRange.max >
-                                    item.vision_raw.referencePriceRange.min
-                                      ? `–$${item.vision_raw.referencePriceRange.max.toFixed(2)}`
-                                      : ""}
-                                  </span>
-                                )}
-                              </div>
-                            ) : (
-                              <span className="text-muted-foreground font-medium">
-                                —
-                              </span>
-                            )}
+                              )}
+                              {shortPriceSource && (
+                                <p className="truncate text-[10px] text-muted-foreground">
+                                  {shortPriceSource}
+                                </p>
+                              )}
+                            </div>
                           </td>
                         )}
 
@@ -2441,11 +2453,15 @@ export function ScanResultsTable({
                         <span className="text-muted-foreground block text-[10px]">
                           Price
                         </span>
-                        <span className="tabular-nums font-medium">
-                          {item.market_price_snapshot !== null
-                            ? `$${Number(item.market_price_snapshot).toFixed(2)}`
-                            : "N/A"}
-                        </span>
+                        <ManualPriceControl
+                          target="scan_item"
+                          itemId={item.id}
+                          manualPrice={item.manual_price}
+                          marketPrice={item.market_price}
+                          legacyPrice={item.market_price_snapshot}
+                          currency={item.currency}
+                          onSaved={onRefresh}
+                        />
                       </div>
                     </div>
 

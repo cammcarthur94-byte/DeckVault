@@ -15,6 +15,7 @@ import type {
 import {
   SIFT_DESTRUCTIVE_ACTIONS,
   SIFT_METADATA_ACTIONS,
+  SIFT_PRICE_REVIEW_LABEL,
   SIFT_TERMINAL_ACTIONS,
 } from "@/lib/sift/types";
 
@@ -267,6 +268,15 @@ export function evaluateConditionNode(
   return evaluateCondition(card, node);
 }
 
+/** True when a rule compares the card's market value. */
+export function ruleUsesMarketValue(
+  rule: Pick<SiftRuleDraft, "conditions">
+): boolean {
+  return flattenConditionNodes(rule.conditions ?? []).some(
+    (condition) => condition.field === "market_value"
+  );
+}
+
 export function evaluateRuleMatches(
   card: SiftTargetCard,
   rule: Pick<SiftRuleDraft, "is_active" | "conditions" | "logic_operator">
@@ -327,6 +337,32 @@ export function evaluateCardAgainstRules(
       safeguardReason: null,
       isOverridden: true,
       overrideAction: existingOverride,
+    };
+  }
+
+  // Price safeguard: a card without a usable price must never be judged as
+  // $0.00 bulk by value-based rules. Route it to Needs Price Review instead.
+  const priceMissing =
+    card.marketValue === null ||
+    card.marketValue === undefined ||
+    Number.isNaN(card.marketValue) ||
+    card.marketValue <= 0;
+  if (priceMissing && activeRules.some(ruleUsesMarketValue)) {
+    return {
+      scanItemId: card.scanItemId,
+      matchedRuleId: null,
+      matchedRuleName: SIFT_PRICE_REVIEW_LABEL,
+      outcomeAction: "flag_for_review",
+      actionValue: null,
+      allActions: [{ type: "flag_for_review" }],
+      matchedRules: [],
+      accumulatedActions: [],
+      safeguardTriggered: true,
+      safeguardReason:
+        "Price unavailable — sent to Needs Price Review instead of bulk.",
+      isOverridden: false,
+      overrideAction: null,
+      priceReview: true,
     };
   }
 
@@ -570,12 +606,14 @@ export function summarizeSiftResults(
   let safeguardedCount = 0;
   let overriddenCount = 0;
   let unmatchedCount = 0;
+  let needsPriceReviewCount = 0;
 
   for (const r of results) {
     byAction[r.outcomeAction] = (byAction[r.outcomeAction] ?? 0) + 1;
     if (r.safeguardTriggered) safeguardedCount += 1;
     if (r.isOverridden) overriddenCount += 1;
     if (!r.matchedRuleId && !r.isOverridden) unmatchedCount += 1;
+    if (r.priceReview) needsPriceReviewCount += 1;
   }
 
   return {
@@ -584,5 +622,6 @@ export function summarizeSiftResults(
     safeguardedCount,
     overriddenCount,
     unmatchedCount,
+    needsPriceReviewCount,
   };
 }

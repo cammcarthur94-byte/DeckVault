@@ -1,5 +1,6 @@
 import { randomBytes } from "crypto";
 import { NextResponse } from "next/server";
+import { getEffectivePrice } from "@/lib/pricing/effective-price";
 import { z } from "zod";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { getTenantContext } from "@/lib/tenant/context";
@@ -173,8 +174,9 @@ export async function GET(request: Request) {
       } else {
         missingCostBasisUnits += qty;
       }
-      if (row.estimated_market_value !== null && row.estimated_market_value !== undefined) {
-        estimatedMarketValue += qty * Number(row.estimated_market_value);
+      const effectivePrice = getEffectivePrice(row);
+      if (effectivePrice !== null) {
+        estimatedMarketValue += qty * effectivePrice;
       } else {
         unpricedUnits += qty;
       }
