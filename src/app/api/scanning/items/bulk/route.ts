@@ -7,6 +7,7 @@ import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import { enforceRateLimit } from "@/lib/api/rate-limit-guard";
 import { recomputeSessionCounters } from "@/lib/scanning/persist";
+import { rememberKnownCard } from "@/lib/scanning/known-cards";
 import {
   findExactInventoryVariantMatch,
   type MergeInventoryRecord,
@@ -146,7 +147,7 @@ export async function PATCH(request: Request) {
   if (hasManualOverrides && parsed.data.manualOverrides) {
     const { data: existingRows, error: fetchErr } = await supabase
       .from("scan_items")
-      .select("id, vision_raw")
+      .select("id, status, game_hint, vision_raw")
       .eq("business_id", tenant.activeBusiness.id)
       .in("id", parsed.data.itemIds);
 
@@ -185,6 +186,34 @@ export async function PATCH(request: Request) {
         .update({ vision_raw: nextVision })
         .eq("id", row.id)
         .eq("business_id", tenant.activeBusiness.id);
+
+      const patchManual = parsed.data.manualOverrides;
+      const identityTouched = [
+        "cardName",
+        "gameSlug",
+        "setName",
+        "cardNumber",
+        "rarity",
+      ].some((key) => {
+        const value = patchManual[key as keyof typeof patchManual];
+        return typeof value === "string" && value.trim().length > 0;
+      });
+      if (row.status === "needs_review" && identityTouched) {
+        const text = (value: unknown) =>
+          typeof value === "string" && value.trim() ? value.trim() : null;
+        await rememberKnownCard(supabase, {
+          gameSlug:
+            text(mergedManual.gameSlug) ||
+            text(existingVision.gameSlug) ||
+            text(row.game_hint),
+          cardName: text(mergedManual.cardName) || text(existingVision.cardName),
+          cardNumber:
+            text(mergedManual.cardNumber) || text(existingVision.cardNumber),
+          setName: text(mergedManual.setName) || text(existingVision.setName),
+          rarity:
+            text(mergedManual.rarity) || text(existingVision.raritySymbol),
+        });
+      }
     }
   }
 

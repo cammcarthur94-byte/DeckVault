@@ -4,7 +4,7 @@ import {
   type CustomListingTemplateOverrides,
 } from "@/lib/marketplaces/listing-templates";
 
-export const SHOPIFY_API_VERSION = "2026-04";
+export const SHOPIFY_API_VERSION = "2026-10";
 
 /**
  * Official approved Shopify Admin API scopes required for DeckLedger:
@@ -182,6 +182,8 @@ export interface ShopifyConfig {
   appUrl: string;
   redirectUri: string;
   webhookUrl: string;
+  privacyPolicyUrl: string;
+  termsOfServiceUrl: string;
   apiVersion: string;
   isConfigured: boolean;
 }
@@ -199,6 +201,8 @@ export function getShopifyConfig(): ShopifyConfig {
     appUrl,
     redirectUri: `${appUrl}/api/marketplaces/shopify/oauth/callback`,
     webhookUrl: `${appUrl}/api/marketplaces/shopify/webhooks`,
+    privacyPolicyUrl: `${appUrl}/privacy`,
+    termsOfServiceUrl: `${appUrl}/terms`,
     apiVersion: SHOPIFY_API_VERSION,
     isConfigured: Boolean(clientId && clientSecret),
   };

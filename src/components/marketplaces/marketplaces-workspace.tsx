@@ -87,6 +87,8 @@ interface MarketplacesWorkspaceProps {
   shopifyOAuthReady: boolean;
   shopifyWebhookUrl: string;
   shopifyRedirectUri: string;
+  shopifyPrivacyPolicyUrl: string;
+  shopifyTermsOfServiceUrl: string;
   squareOAuthReady: boolean;
   squareEnvironment: "sandbox" | "production";
   squareRedirectUri: string;
@@ -569,6 +571,8 @@ export function MarketplacesWorkspace({
   shopifyOAuthReady,
   shopifyWebhookUrl,
   shopifyRedirectUri,
+  shopifyPrivacyPolicyUrl,
+  shopifyTermsOfServiceUrl,
   squareOAuthReady,
   squareEnvironment,
   squareRedirectUri,
@@ -902,6 +906,8 @@ export function MarketplacesWorkspace({
             connection={managingConnection}
             shopifyOAuthReady={shopifyOAuthReady}
             webhookUrl={shopifyWebhookUrl}
+            privacyPolicyUrl={shopifyPrivacyPolicyUrl}
+            termsOfServiceUrl={shopifyTermsOfServiceUrl}
             onBack={() => setManagingConnectionId(null)}
             onConnectionChanged={refreshConnections}
           />

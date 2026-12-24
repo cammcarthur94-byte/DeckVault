@@ -150,6 +150,7 @@ describe("Shopify listing quantity sync regression", () => {
     ).quantities;
     expect(quantities[0].changeFromQuantity).toBe(5);
     expect(quantities[0].quantity).toBe(3);
+    expect(quantities[0]).not.toHaveProperty("compareQuantity");
     expect(setCall!.query).toContain("@idempotent");
     expect(fake.tables.inventory_conflicts).toHaveLength(0);
   });
@@ -244,7 +245,7 @@ describe("Shopify listing quantity sync regression", () => {
 });
 
 describe("Shopify listing creation regression", () => {
-  it("creates a product and sets its inventory through the 2026-04 mutation", async () => {
+  it("creates a product and sets its inventory through the 2026-10 mutation", async () => {
     const { fetchImpl, calls } = makeFetch((call) => {
       if (call.query.includes("CreateCardProduct")) {
         return jsonResponse({
@@ -325,6 +326,7 @@ describe("Shopify listing creation regression", () => {
       changeFromQuantity: 0,
     });
     expect(calls.some((c) => c.query.includes("ignoreCompareQuantity"))).toBe(false);
+    expect(calls.some((c) => c.query.includes("compareQuantity"))).toBe(false);
   });
 
   it("returns an error when inventory sync fails after creating a product", async () => {

@@ -380,6 +380,105 @@ export async function handleShopifyCustomerRedact(
   return result;
 }
 
+export interface ShopifyShopPurgeTarget {
+  id: string;
+  business_id: string;
+}
+
+export interface ShopifyShopPurgeResult {
+  ok: boolean;
+  deletedOrders: number;
+  deletedListings: number;
+  error?: string;
+}
+
+/**
+ * Erases stored Shopify shop data for one connection: orders, published
+ * listing links, privacy requests for the shop, and encrypted credentials.
+ * The connection row stays, disconnected and anonymized.
+ */
+export async function purgeShopifyShopData(
+  supabase: SupabaseClient,
+  conn: ShopifyShopPurgeTarget,
+  shopDomain: string
+): Promise<ShopifyShopPurgeResult> {
+  const deleted = { deletedOrders: 0, deletedListings: 0 };
+
+  const orders = await supabase
+    .from("orders")
+    .delete()
+    .eq("business_id", conn.business_id)
+    .eq("marketplace", "shopify")
+    .eq("connection_id", conn.id);
+  if (orders.error) {
+    return { ok: false, ...deleted, error: orders.error.message };
+  }
+  deleted.deletedOrders += orders.count ?? 0;
+
+  // Orders created before connection_id was set may still hold shop data.
+  const legacyOrders = await supabase
+    .from("orders")
+    .select("id")
+    .eq("business_id", conn.business_id)
+    .eq("marketplace", "shopify")
+    .is("connection_id", null);
+  if (legacyOrders.error) {
+    return { ok: false, ...deleted, error: legacyOrders.error.message };
+  }
+  for (const order of (legacyOrders.data ?? []) as Array<{ id: string }>) {
+    const del = await supabase
+      .from("orders")
+      .delete()
+      .eq("id", order.id)
+      .eq("business_id", conn.business_id);
+    if (del.error) return { ok: false, ...deleted, error: del.error.message };
+    deleted.deletedOrders += 1;
+  }
+
+  const listings = await supabase
+    .from("marketplace_listings")
+    .delete()
+    .eq("business_id", conn.business_id)
+    .eq("connection_id", conn.id);
+  if (listings.error) {
+    return { ok: false, ...deleted, error: listings.error.message };
+  }
+  deleted.deletedListings += listings.count ?? 0;
+
+  if (shopDomain) {
+    const requests = await supabase
+      .from("shopify_privacy_requests")
+      .delete()
+      .eq("business_id", conn.business_id)
+      .eq("shop_domain", shopDomain);
+    if (requests.error) {
+      return { ok: false, ...deleted, error: requests.error.message };
+    }
+  }
+
+  const creds = await supabase
+    .from("marketplace_credentials")
+    .delete()
+    .eq("connection_id", conn.id);
+  if (creds.error) return { ok: false, ...deleted, error: creds.error.message };
+
+  const patched = await supabase
+    .from("marketplace_connections")
+    .update({
+      status: "disconnected",
+      account_identifier: "[redacted-shop]",
+      settings: {},
+      auth_error: "Shopify shop data erased after app uninstall.",
+    })
+    .eq("id", conn.id)
+    .eq("business_id", conn.business_id);
+  if (patched.error) {
+    return { ok: false, ...deleted, error: patched.error.message };
+  }
+
+  return { ok: true, ...deleted };
+}
+
 /**
  * shop/redact: erase the shop's Shopify data after uninstall. Removes stored
  * credentials, order records (including customer data), and published listing
@@ -395,66 +494,16 @@ export async function handleShopifyShopRedact(
   result.matchedConnections = connections.rows.length;
 
   for (const conn of connections.rows) {
-    const orders = await supabase
-      .from("orders")
-      .delete()
-      .eq("business_id", conn.business_id)
-      .eq("marketplace", "shopify")
-      .eq("connection_id", conn.id);
-    if (orders.error) return { ...result, ok: false, error: orders.error.message };
-    result.deletedOrders += orders.count ?? 0;
-
-    // Orders created before connection_id was set may still hold shop data.
-    const legacyOrders = await supabase
-      .from("orders")
-      .select("id")
-      .eq("business_id", conn.business_id)
-      .eq("marketplace", "shopify");
-    if (legacyOrders.error) {
-      return { ...result, ok: false, error: legacyOrders.error.message };
+    const purged = await purgeShopifyShopData(
+      supabase,
+      conn,
+      payload.shopDomain
+    );
+    if (!purged.ok) {
+      return { ...result, ok: false, error: purged.error };
     }
-    for (const order of (legacyOrders.data ?? []) as Array<{ id: string }>) {
-      const del = await supabase
-        .from("orders")
-        .delete()
-        .eq("id", order.id)
-        .eq("business_id", conn.business_id);
-      if (del.error) return { ...result, ok: false, error: del.error.message };
-      result.deletedOrders += 1;
-    }
-
-    const listings = await supabase
-      .from("marketplace_listings")
-      .delete()
-      .eq("business_id", conn.business_id)
-      .eq("connection_id", conn.id);
-    if (listings.error) return { ...result, ok: false, error: listings.error.message };
-    result.deletedListings += listings.count ?? 0;
-
-    const requests = await supabase
-      .from("shopify_privacy_requests")
-      .delete()
-      .eq("business_id", conn.business_id)
-      .eq("shop_domain", payload.shopDomain);
-    if (requests.error) return { ...result, ok: false, error: requests.error.message };
-
-    const creds = await supabase
-      .from("marketplace_credentials")
-      .delete()
-      .eq("connection_id", conn.id);
-    if (creds.error) return { ...result, ok: false, error: creds.error.message };
-
-    const patched = await supabase
-      .from("marketplace_connections")
-      .update({
-        status: "disconnected",
-        account_identifier: "[redacted-shop]",
-        settings: {},
-        auth_error: "Shopify shop data erased after app uninstall (shop/redact).",
-      })
-      .eq("id", conn.id)
-      .eq("business_id", conn.business_id);
-    if (patched.error) return { ...result, ok: false, error: patched.error.message };
+    result.deletedOrders += purged.deletedOrders;
+    result.deletedListings += purged.deletedListings;
   }
 
   logEvent("info", "shopify_shop_redact", {

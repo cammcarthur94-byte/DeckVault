@@ -28,6 +28,7 @@ import type {
 } from "@/lib/scanning/types";
 import { attachCardIdentification } from "@/lib/scanning/game-identification";
 import { routeScanGame } from "@/lib/scanning/game-router";
+import { fillKnownCardFields } from "@/lib/scanning/known-cards";
 import { cropGameRois, getGameCropSpecs } from "@/lib/scanning/game-roi";
 import type { VisionGameCrop } from "@/lib/scanning/vision";
 import {
@@ -300,6 +301,11 @@ export async function runHybridRecognitionPipeline(input: {
     return attachCardIdentification(decision);
   }
   extraction.gameSlug = gameSlug;
+
+  // Auto-fill set/rarity that Vision left empty from earlier manual corrections.
+  if (input.supabase) {
+    await fillKnownCardFields(input.supabase, extraction);
+  }
 
   // Normalize printed set codes to provider identifiers before searching.
   const resolvedSet = resolveSetFromSymbols({

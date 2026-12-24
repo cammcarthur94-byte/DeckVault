@@ -9,6 +9,7 @@ import {
   upsertCatalogCard,
 } from "@/lib/scanning/persist";
 import { runHybridRecognitionPipeline } from "@/lib/scanning/pipeline";
+import { rememberKnownCard } from "@/lib/scanning/known-cards";
 import type { CatalogCardResult } from "@/lib/scanning/types";
 import { GAME_CONFIG_LIST } from "@/config/games";
 
@@ -217,6 +218,13 @@ export async function PATCH(
   }
 
   const updates: Record<string, unknown> = {};
+  let learnedCard: {
+    gameSlug: string | null;
+    cardName: string | null;
+    cardNumber: string | null;
+    setName: string | null;
+    rarity: string | null;
+  } | null = null;
 
   if (parsed.data.conditionOverride !== undefined) {
     updates.condition_override = parsed.data.conditionOverride;
@@ -356,6 +364,13 @@ export async function PATCH(
     updates.finish_override = null;
     // Keep the original AI confidence separate from user confirmation.
     updates.review_reason = null;
+    learnedCard = {
+      gameSlug: card.gameSlug,
+      cardName: card.cardName,
+      cardNumber: card.cardNumber,
+      setName: card.setName,
+      rarity: card.rarity,
+    };
     updates.market_price_snapshot = card.marketValue;
     updates.currency = card.currency;
     updates.price_source = card.priceSource;
@@ -581,6 +596,16 @@ export async function PATCH(
       ],
     };
 
+    if (correctedCard) {
+      learnedCard = {
+        gameSlug: correctedCard.game_slug,
+        cardName: correctedCard.card_name,
+        cardNumber: correctedCard.card_number,
+        setName: correctedCard.set_name,
+        rarity: correctedCard.rarity,
+      };
+    }
+
     // Fetch latest price snapshot if available
     const { data: latestPrice } = await supabase
       .from("market_prices")
@@ -606,6 +631,54 @@ export async function PATCH(
 
   if (updateErr) {
     return NextResponse.json({ error: updateErr.message }, { status: 500 });
+  }
+
+  // Learn from manual identity fixes on Needs Review cards.
+  const patchIdentity = parsed.data.manualOverrides ?? null;
+  const identityTouched =
+    Boolean(parsed.data.selectedCatalogCard || parsed.data.matchedCatalogId) ||
+    IDENTITY_OVERRIDE_KEYS.some((key) => {
+      const value = patchIdentity?.[key];
+      return typeof value === "string" && value.trim().length > 0;
+    });
+  if (existingItem.status === "needs_review" && identityTouched) {
+    const baseVision =
+      existingItem.vision_raw && typeof existingItem.vision_raw === "object"
+        ? (existingItem.vision_raw as Record<string, unknown>)
+        : {};
+    const existingManual =
+      baseVision.manualOverrides &&
+      typeof baseVision.manualOverrides === "object"
+        ? (baseVision.manualOverrides as Record<string, unknown>)
+        : {};
+    const patchManual = parsed.data.manualOverrides ?? {};
+    const pick = (key: keyof typeof patchManual, visionKey: string) => {
+      const patched = patchManual[key];
+      if (typeof patched === "string" && patched.trim()) return patched.trim();
+      const existing = existingManual[key];
+      if (typeof existing === "string" && existing.trim()) {
+        return existing.trim();
+      }
+      const visionValue = baseVision[visionKey];
+      return typeof visionValue === "string" && visionValue.trim()
+        ? visionValue.trim()
+        : null;
+    };
+    await rememberKnownCard(supabase, {
+      gameSlug: learnedCard
+        ? learnedCard.gameSlug
+        : pick("gameSlug", "gameSlug"),
+      cardName: learnedCard
+        ? learnedCard.cardName
+        : pick("cardName", "cardName"),
+      cardNumber: learnedCard
+        ? learnedCard.cardNumber
+        : pick("cardNumber", "cardNumber"),
+      setName: learnedCard
+        ? learnedCard.setName
+        : pick("setName", "setName"),
+      rarity: learnedCard ? learnedCard.rarity : pick("rarity", "raritySymbol"),
+    });
   }
 
   await recomputeSessionCounters(supabase, existingItem.session_id);

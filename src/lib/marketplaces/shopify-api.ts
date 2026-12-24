@@ -296,7 +296,7 @@ export async function refreshShopifyAccessToken(
 }
 
 /**
- * Executes a Shopify Admin GraphQL API (2026-04) request with automatic retry
+ * Executes a Shopify Admin GraphQL API (2026-10) request with automatic retry
  * on HTTP 429 / 5xx and GraphQL THROTTLED errors.
  */
 export async function shopifyGraphql<T>(
@@ -1746,10 +1746,12 @@ function inventoryConflictError(params: {
 /**
  * Sets the available quantity for one Shopify inventory item at one location.
  *
- * Uses the Admin API 2026-04 compare-and-swap contract:
+ * Uses the Admin API compare-and-swap contract that remains valid in 2026-07:
  * - reads the current Shopify quantity first and skips the mutation when the
  *   quantity already matches (no unnecessary updates)
- * - passes that current quantity as `changeFromQuantity` on each quantity
+ * - passes that current quantity as `changeFromQuantity` on every quantity item
+ *   (never `ignoreCompareQuantity` or `compareQuantity`, which are removed in
+ *   2026-07)
  * - passes a stable `@idempotent` key so retries cannot apply the update twice
  * - reads the item state before enabling tracking or activating the location
  * - never retries a stale compare-and-swap with a blind overwrite; returns a
@@ -1847,7 +1849,7 @@ export async function setShopifyInventoryQuantity(
   let state = initial.data;
 
   // 2. Activate the item at the location only when no level exists yet.
-  // The 2026-04 inventoryActivate mutation requires an idempotency key and
+  // The inventoryActivate mutation requires an idempotency key and
   // preserves existing quantities when `available` is omitted.
   if (!state.levelExists) {
     const actRes = await shopifyGraphql<{

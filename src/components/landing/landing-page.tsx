@@ -289,6 +289,18 @@ export function LandingPage({ isAuthenticated }: LandingPageProps) {
               Marketplaces
             </a>
             <Link
+              href="/privacy"
+              className="transition-colors hover:text-white"
+            >
+              Privacy Policy
+            </Link>
+            <Link
+              href="/terms"
+              className="transition-colors hover:text-white"
+            >
+              Terms of Service
+            </Link>
+            <Link
               href={isAuthenticated ? "/dashboard" : "/login"}
               className="text-zinc-300 transition-colors hover:text-white"
             >

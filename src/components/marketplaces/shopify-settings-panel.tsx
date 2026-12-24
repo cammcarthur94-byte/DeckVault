@@ -116,6 +116,8 @@ interface ShopifySettingsPanelProps {
   connection: MarketplaceConnectionRecord;
   shopifyOAuthReady: boolean;
   webhookUrl: string;
+  privacyPolicyUrl: string;
+  termsOfServiceUrl: string;
   onBack: () => void;
   onConnectionChanged: () => Promise<void>;
 }
@@ -124,6 +126,8 @@ export function ShopifySettingsPanel({
   connection,
   shopifyOAuthReady,
   webhookUrl,
+  privacyPolicyUrl,
+  termsOfServiceUrl,
   onBack,
   onConnectionChanged,
 }: ShopifySettingsPanelProps) {
@@ -635,7 +639,7 @@ export function ShopifySettingsPanel({
                 <CardHeader className="pb-2">
                   <CardTitle className="text-sm">Store Diagnostics</CardTitle>
                   <CardDescription className="text-xs">
-                    Verified Shopify Admin GraphQL (2026-04) connection and
+                    Verified Shopify Admin GraphQL (2026-10) connection and
                     encrypted token health.
                   </CardDescription>
                 </CardHeader>
@@ -1467,6 +1471,36 @@ export function ShopifySettingsPanel({
                         {lastSuccessfulSync
                           ? formatFullDateTime(lastSuccessfulSync)
                           : "No completed sync recorded yet"}
+                      </dd>
+                    </div>
+                    <div className="rounded-lg border p-2.5">
+                      <dt className="text-[11px] text-muted-foreground">
+                        Privacy policy URL (Shopify app listing)
+                      </dt>
+                      <dd className="mt-0.5">
+                        <a
+                          href={privacyPolicyUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="break-all font-medium text-primary underline underline-offset-2"
+                        >
+                          {privacyPolicyUrl}
+                        </a>
+                      </dd>
+                    </div>
+                    <div className="rounded-lg border p-2.5">
+                      <dt className="text-[11px] text-muted-foreground">
+                        Terms of service URL (Shopify app listing)
+                      </dt>
+                      <dd className="mt-0.5">
+                        <a
+                          href={termsOfServiceUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="break-all font-medium text-primary underline underline-offset-2"
+                        >
+                          {termsOfServiceUrl}
+                        </a>
                       </dd>
                     </div>
                   </dl>

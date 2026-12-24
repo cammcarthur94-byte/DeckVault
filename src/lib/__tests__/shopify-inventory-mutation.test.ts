@@ -49,7 +49,25 @@ function makeFetch(
   return { fetchImpl, calls };
 }
 
-describe("Shopify inventorySetQuantities 2026-04 contract", () => {
+function expectNoDeprecatedInventoryFields(call: GraphqlCall) {
+  const input = call.variables.input as Record<string, unknown> | undefined;
+  const quantities = Array.isArray(input?.quantities)
+    ? (input.quantities as Array<Record<string, unknown>>)
+    : [];
+  expect(call.query).not.toContain("ignoreCompareQuantity");
+  expect(call.query).not.toContain("compareQuantity");
+  expect(input).not.toHaveProperty("ignoreCompareQuantity");
+  expect(input).not.toHaveProperty("compareQuantity");
+  for (const item of quantities) {
+    expect(item).not.toHaveProperty("ignoreCompareQuantity");
+    expect(item).not.toHaveProperty("compareQuantity");
+    expect(Object.prototype.hasOwnProperty.call(item, "changeFromQuantity")).toBe(
+      true
+    );
+  }
+}
+
+describe("Shopify inventorySetQuantities 2026-10 contract", () => {
   it("reads the current quantity and sends changeFromQuantity with an idempotency key", async () => {
     const { fetchImpl, calls } = makeFetch((call) => {
       if (call.query.includes("InventoryItemState")) {
@@ -80,8 +98,7 @@ describe("Shopify inventorySetQuantities 2026-04 contract", () => {
     expect(calls).toHaveLength(2);
     const setCall = calls[1];
     expect(setCall.query).toContain("@idempotent(key: $idempotencyKey)");
-    expect(setCall.query).not.toContain("ignoreCompareQuantity");
-    expect(setCall.query).not.toContain("compareQuantity");
+    expectNoDeprecatedInventoryFields(setCall);
     const quantities = (
       setCall.variables.input as { quantities: Array<Record<string, unknown>> }
     ).quantities;
@@ -256,6 +273,7 @@ describe("Shopify inventorySetQuantities 2026-04 contract", () => {
     expect(String(activateCall!.variables.idempotencyKey)).toContain(":activate");
     const setCall = calls.find((c) => c.query.includes("SetCardInventory"));
     expect(setCall).toBeTruthy();
+    expectNoDeprecatedInventoryFields(setCall!);
     expect(setCall!.variables.idempotencyKey).not.toBe(activateCall!.variables.idempotencyKey);
     const quantities = (
       setCall!.variables.input as { quantities: Array<Record<string, unknown>> }

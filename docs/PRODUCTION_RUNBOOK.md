@@ -222,6 +222,15 @@ limit 100;
 - [ ] Marketplace credentials/OAuth redirect URLs verified in staging; no live publishing until approved.
 - [ ] Rollback deployment/commit identified and documented.
 
+## 8a. Shopify app listing: privacy policy and terms URLs
+
+The public legal pages are served by the app:
+
+- Privacy policy: `https://<app-url>/privacy`
+- Terms of service: `https://<app-url>/terms`
+
+Use these exact URLs in the Shopify Dev Dashboard for the app listing (Privacy policy URL and Terms of service URL fields) and in the app's protected customer data / data protection answers. They are also shown with copyable links in DeckLedger under Marketplaces > Shopify > Webhooks & OAuth Scopes. Set `NEXT_PUBLIC_APP_URL` to the public HTTPS origin first so the displayed URLs use your production domain. Both pages are public and need no sign-in.
+
 ## 9. Known launch blockers / prerequisites
 
 - Hosted Supabase project must have migrations through 0029 applied and recorded in `supabase_migrations.schema_migrations` using the repository filename versions. Use `npx supabase db push` for future migrations.

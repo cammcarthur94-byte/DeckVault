@@ -55,6 +55,8 @@ async function MarketplacesContent() {
       shopifyOAuthReady={shopify.isConfigured}
       shopifyWebhookUrl={shopify.webhookUrl}
       shopifyRedirectUri={shopify.redirectUri}
+      shopifyPrivacyPolicyUrl={shopify.privacyPolicyUrl}
+      shopifyTermsOfServiceUrl={shopify.termsOfServiceUrl}
       squareOAuthReady={square.isConfigured && square.redirectUriValid}
       squareEnvironment={square.environment}
       squareRedirectUri={square.redirectUri}

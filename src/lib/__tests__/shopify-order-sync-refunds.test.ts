@@ -222,7 +222,7 @@ beforeEach(() => {
   installStockMock();
 });
 
-describe("Shopify order query uses supported refund structure (API 2026-04)", () => {
+describe("Shopify order query uses supported refund structure (API 2026-10)", () => {
   it("requests refunds as a plain list and refund line items via nodes", async () => {
     let requestedUrl = "";
     let requestedQuery = "";
@@ -262,7 +262,7 @@ describe("Shopify order query uses supported refund structure (API 2026-04)", ()
     );
 
     expect(result.ok).toBe(true);
-    expect(requestedUrl).toContain("/admin/api/2026-04/graphql.json");
+    expect(requestedUrl).toContain("/admin/api/2026-10/graphql.json");
     expect(requestedQuery).toMatch(
       /refunds\(first: 20\)\s*\{\s*id\s+refundLineItems\(first: 50\)\s*\{\s*nodes\s*\{/
     );
