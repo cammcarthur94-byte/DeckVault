@@ -1,4 +1,3 @@
-import { createHmac } from "crypto";
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
@@ -81,52 +80,8 @@ export async function GET(request: Request) {
   }
 
   if (!verifyShopifyOAuthHmac(searchParams, cfg.clientSecret)) {
-    const received = (searchParams.get("hmac") ?? "").toLowerCase();
-    const sign = (message: string) =>
-      createHmac("sha256", cfg.clientSecret!)
-        .update(message, "utf8")
-        .digest("hex");
-    const encodedParams = new URLSearchParams(searchParams);
-    encodedParams.delete("hmac");
-    encodedParams.delete("signature");
-    encodedParams.sort();
-    const encodedMessage = encodedParams.toString().replaceAll("+", "%20");
-    const decodedMessage = Array.from(encodedParams.keys())
-      .map((key) => `${key}=${encodedParams.get(key) ?? ""}`)
-      .join("&");
-    const rawQuery = new URL(request.url).search.replace(/^\?/, "");
-    const rawPairs = rawQuery
-      .split("&")
-      .filter(Boolean)
-      .map((pair) => {
-        const idx = pair.indexOf("=");
-        const rawKey = idx === -1 ? pair : pair.slice(0, idx);
-        const rawValue = idx === -1 ? "" : pair.slice(idx + 1);
-        return {
-          key: decodeURIComponent(rawKey.replaceAll("+", " ")),
-          raw: `${rawKey}=${rawValue}`,
-        };
-      })
-      .filter((pair) => pair.key !== "hmac" && pair.key !== "signature")
-      .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
-    const rawMessage = rawPairs.map((pair) => pair.raw).join("&");
-    const debug = {
-      receivedLength: received.length,
-      encodedMatch: sign(encodedMessage) === received,
-      decodedMatch: sign(decodedMessage) === received,
-      rawMatch: sign(rawMessage) === received,
-      keys: Array.from(searchParams.keys()),
-      rawHasEncodedEquals: rawQuery.includes("%3D"),
-      hostEndsWithEquals: (searchParams.get("host") ?? "").endsWith("="),
-      rawMessageLength: rawMessage.length,
-      encodedMessageLength: encodedMessage.length,
-      decodedMessageLength: decodedMessage.length,
-      rawMessageTail: rawMessage.slice(-24),
-      encodedMessageTail: encodedMessage.slice(-24),
-      decodedMessageTail: decodedMessage.slice(-24),
-    };
     return NextResponse.redirect(
-      `${origin}/marketplaces?error=shopify_hmac_invalid&detail=${encodeURIComponent(JSON.stringify(debug))}`
+      `${origin}/marketplaces?error=shopify_hmac_invalid`
     );
   }
 
