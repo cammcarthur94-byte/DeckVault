@@ -71,6 +71,19 @@ describe("catalog misses preserve raw Gemini extraction", () => {
     expect(decision.extraction.raritySymbol).toBe("C");
     expect(decision.extraction.finishHint).toBe("foil");
   });
+
+  it("sets an exact missing-fields diagnostic reason for a partial extraction", () => {
+    const extraction = makeExtraction({
+      setName: null,
+      setCode: null,
+      raritySymbol: null,
+      cardNumber: "146",
+    });
+    const decision = evaluateRecognitionDecision(extraction, [], "scryfall");
+
+    expect(decision.status).toBe("needs_review");
+    expect(decision.diagnosticReason).toBe("Missing from image: set, rarity");
+  });
 });
 
 describe("Gemini JSON parsing", () => {

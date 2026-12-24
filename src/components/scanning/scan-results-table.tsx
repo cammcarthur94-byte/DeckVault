@@ -1835,6 +1835,7 @@ export function ScanResultsTable({
                                 <p
                                   className="truncate px-1.5 text-[10px] text-muted-foreground/80"
                                   title={diagnosticReason}
+                                  data-diagnostic-reason="true"
                                 >
                                   {diagnosticReason}
                                 </p>

@@ -98,6 +98,9 @@ export const SPORTS_GAME_CONFIG: GameConfig = {
   },
   extractionRules: [
     "Sports Cards ROI crops: full_front (Player Name, Team, Brand/Set logo like Topps Chrome / Panini Prizm / Upper Deck Young Guns, Rookie RC shield, Autograph, Serial #/99, and slab label), optional back_top_crop (card #), optional back_bottom_crop (copyright year and manufacturer).",
+    "Extract Player Name as cardName. Extract Year (from the copyright line or design), Manufacturer/Brand (e.g. Upper Deck, Panini, Topps, Bowman), and Product Line / Subset (e.g. Upper Deck Series 1 - Young Guns, Panini Prizm, Topps Chrome) into Set/setName.",
+    "Map Parallel / Insert / Serial Number (e.g. Base, Rookie (RC), Silver Prizm, Refractor, /99, /25) into Rarity or Finish, and extract cardNumber if visible.",
+    "If only the front is scanned and Card # or Year is not printed on the front, leave those fields blank rather than guessing.",
     "If the card is in a PSA, BGS, SGC, or CGC slab, read the slab label first and use it for brand, year, set, card number, grade, and player name when visible.",
     "Strict variant/rarity enum: Base, Rookie, Insert, Parallel, Refractor / Prizm, Numbered, Autograph, Relic / Patch, Auto Relic, Short Print (SP), Super Short Print (SSP), Case Hit.",
     "Return sportsMetadata with: player_name, sport, team, brand, set_name, year, card_number, parallel_color, serial_number, is_rookie, is_autograph, is_graded (and slab_company/slab_grade when in a slab).",

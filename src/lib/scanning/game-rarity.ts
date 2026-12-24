@@ -46,6 +46,8 @@ export function normalizeGameRarity(
   const key = normalizeKey(raw);
   if (!key) return null;
 
+  if (config.id === "mtg" && (key === "l" || key === "land")) return "Land";
+
   const exact = config.rarityEnum.find((value) => normalizeKey(value) === key);
   if (exact) return exact;
 

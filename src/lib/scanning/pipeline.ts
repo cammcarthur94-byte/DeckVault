@@ -32,6 +32,7 @@ import { cropGameRois, getGameCropSpecs } from "@/lib/scanning/game-roi";
 import type { VisionGameCrop } from "@/lib/scanning/vision";
 import {
   CATALOG_MISS_REASON,
+  getMissingRequiredFieldsReason,
   getVisionDiagnosticReason,
   lowConfidenceReason,
 } from "@/lib/scanning/diagnostic-reason";
@@ -544,7 +545,10 @@ export async function runHybridRecognitionPipeline(input: {
           new Error(extraction.error ?? decision.reviewReason ?? "Vision error")
         );
     } else if (decision.status === "needs_review") {
-      if (
+      const missingReason = getMissingRequiredFieldsReason(extraction);
+      if (missingReason) {
+        decision.diagnosticReason = missingReason;
+      } else if (
         decision.reviewReason === CATALOG_MISS_REASON ||
         decision.reviewReason?.startsWith("No matching card found")
       ) {

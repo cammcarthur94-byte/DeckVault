@@ -18,6 +18,10 @@ import {
   normalizeGameRarity,
   resolveSportsRarity,
 } from "@/lib/scanning/game-rarity";
+import {
+  expandSetCodeToName,
+  inferSetCodeFromCardNumber,
+} from "@/lib/scanning/set-code-expansion";
 
 const CONDITION_MAP: Record<Exclude<ConditionEstimate, "review_required">, string> = {
   near_mint: "NM",
@@ -332,8 +336,18 @@ function resolveGameFields(
         : findIdentifierInText(text, config.regexes.cardNumber);
     if (idRaw) {
       cardNumber = idRaw.toUpperCase();
-      const prefix = cardNumber.match(/^([A-Z]+\d*)-/)?.[1] ?? (cardNumber.startsWith("P-") ? "P" : setCode);
+      const prefix =
+        cardNumber.match(/^([A-Z]+\d*)-/)?.[1] ??
+        (cardNumber.startsWith("P-") ? "P" : setCode) ??
+        inferSetCodeFromCardNumber(config.id, cardNumber);
       if (prefix) setCode = prefix;
+    }
+    if (setCode) {
+      const expanded = expandSetCodeToName(config.id, setCode);
+      if (expanded) setName = expanded;
+      if (setCode === "P" && !rarity) {
+        rarity = normalizeGameRarity(config.id, "P");
+      }
     }
     const hasParallelStar =
       /★/.test(extraction.raritySymbol ?? "") ||
@@ -416,6 +430,25 @@ function resolveGameFields(
     config.id !== "yugioh"
   ) {
     reviewReasons.push(`${config.displayName} card number format not verified`);
+  }
+
+  if (config.id !== "sports") {
+    const inferredCode =
+      setCode ?? inferSetCodeFromCardNumber(config.id, cardNumber);
+    if (inferredCode && !setCode) setCode = inferredCode;
+    const expanded = expandSetCodeToName(config.id, setCode);
+    if (expanded && (!setName || (config.id === "one-piece" && setCode === "P"))) {
+      setName = expanded;
+    } else if (
+      !setName &&
+      setCode &&
+      (config.id === "mtg" ||
+        config.id === "one-piece" ||
+        config.id === "riftbound" ||
+        config.id === "yugioh")
+    ) {
+      setName = setCode;
+    }
   }
 
   if (glareOrBlur) {

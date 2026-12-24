@@ -68,9 +68,10 @@ export const MTG_GAME_CONFIG: GameConfig = {
     rarityCode: /\b([CURMSBP])\b/,
   },
   extractionRules: [
-    "Magic: The Gathering ROI crops: header_crop (Name), mid_right_crop (set symbol + color), bottom_left_crop (3-letter set code, collector #, rarity letter C/U/R/M, foil star ★ vs non-foil dot •).",
-    "Strict rarity enum: Common, Uncommon, Rare, Mythic Rare, Special, Bonus, Promo. Map rarity letters C/U/R/M/S/B/P into this enum.",
-    "Set code must match /\\b[A-Z0-9]{3,4}\\b/ and collector number is a 3-4 digit number (optional letter/star suffix).",
-    "Treat a ★ next to the set code as foil and a • as non-foil. Keep frame treatments (borderless, showcase, extended art, retro) in variantHints, not rarity.",
+    "Magic: The Gathering ROI crops: header_crop (Name), mid_right_crop (set symbol + color), bottom_left_crop (3-letter set code, collector #, rarity letter, foil star ★ vs non-foil dot •).",
+    "Inspect the bottom-left collector block for the 3-letter set code, the single-letter rarity (C = Common, U = Uncommon, R = Rare, M = Mythic Rare, S = Special, L = Land), and the collector number (e.g. 1932). Expand known set codes into full set names (e.g. SLD → Secret Lair Drop).",
+    "For Universes Beyond / Secret Lair reskins, keep game as Magic: The Gathering, use the top flavor name as cardName, and pull Set and Rarity from the bottom-left footer.",
+    "Strict rarity enum: Common, Uncommon, Rare, Mythic Rare, Special, Bonus, Promo (report Land for L). Map rarity letters C/U/R/M/S/B/P into this enum.",
+    "Set code must match /\\b[A-Z0-9]{3,4}\\b/ and collector number is a 3-4 digit number (optional letter/star suffix). Treat a ★ next to the set code as foil and a • as non-foil. Keep frame treatments (borderless, showcase, extended art, retro) in variantHints, not rarity.",
   ].join("\n"),
 };

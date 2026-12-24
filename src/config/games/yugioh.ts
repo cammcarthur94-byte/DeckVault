@@ -19,7 +19,7 @@ export const YUGIOH_GAME_CONFIG: GameConfig = {
       name: "mid_right_under_art_crop",
       label:
         "mid_right_under_art_crop — directly under the right edge of the artwork (SET-EN### code):",
-      box: { left: 0.58, top: 0.36, width: 0.42, height: 0.18 },
+      box: { left: 0.58, top: 0.36, width: 0.42, height: 0.26 },
       targetWidth: 900,
     },
     {
@@ -83,8 +83,9 @@ export const YUGIOH_GAME_CONFIG: GameConfig = {
   },
   extractionRules: [
     "Yu-Gi-Oh! ROI crops: header_crop (Name + lettering color), mid_right_under_art_crop (SET-EN### code), bottom_left_crop (8-digit passcode).",
-    "Always extract the SET-EN### code first and preserve it exactly. Set the set prefix in setCode and the full code in cardNumber.",
+    "Inspect the right side directly beneath the artwork for the set/card ID (e.g. LOB-EN001, RA01-EN025, MP24-EN001). Use the prefix before the hyphen (LOB, RA01, MP24) to identify the Set, the middle letters (EN, JP, etc.) for Language, and the full string as Card # (cardNumber). Always extract the SET-EN### code first and preserve it exactly; put the set prefix in setCode.",
+    "Determine Rarity visually from name foil + artwork foil: plain name & non-foil art = Common; silver foil name & non-foil art = Rare; plain name & holo art = Super Rare; gold foil name & holo art = Ultra Rare; rainbow/silver name & diagonal sparkle art = Secret Rare; full-card stamp/texture = Quarter Century Secret Rare / Collector's Rare / Starlight Rare.",
     "Strict rarity enum: Common, Rare, Super Rare, Ultra Rare, Secret Rare, Quarter Century Secret Rare, Starlight Rare, Ultimate Rare, Collector's Rare, Ghost Rare, Prismatic Secret Rare, Platinum Secret Rare, Gold Rare, Parallel Rare, Promo.",
-    "Rarity depends on foil and lettering color. If glare or blur obscures lettering or foil pattern, return raritySymbol=null, add raritySymbol to uncertainFields, and mark manual review.",
+    "If glare or blur obscures lettering or foil pattern, return raritySymbol=null, add raritySymbol to uncertainFields, and mark manual review.",
   ].join("\n"),
 };

@@ -7,6 +7,7 @@ import type {
 } from "@/lib/scanning/types";
 import {
   CATALOG_MISS_REASON,
+  getMissingRequiredFieldsReason,
   getVisionDiagnosticReason,
   lowConfidenceReason,
 } from "@/lib/scanning/diagnostic-reason";
@@ -874,7 +875,8 @@ export function evaluateRecognitionDecision(
       uncertainFields: extraction.evidence?.uncertainFields ?? ["cardName", "set", "rarity"],
       extraction,
       catalogProvider,
-      diagnosticReason: CATALOG_MISS_REASON,
+      diagnosticReason:
+        getMissingRequiredFieldsReason(extraction) ?? CATALOG_MISS_REASON,
     };
   }
 
@@ -932,9 +934,9 @@ export function evaluateRecognitionDecision(
         ? `No candidate survived confirmed-identifier checks. Leading conflict: ${top.conflicts.join(", ") || "insufficient evidence"}`
         : "No matching card found in trusted catalog databases. Please search manually.",
       uncertainFields: extraction.evidence?.uncertainFields ?? ["set", "cardNumber", "rarity"],
-      diagnosticReason: top
-        ? lowConfidenceReason(top.confidenceScore)
-        : CATALOG_MISS_REASON,
+      diagnosticReason:
+        getMissingRequiredFieldsReason(extraction) ??
+        (top ? lowConfidenceReason(top.confidenceScore) : CATALOG_MISS_REASON),
       extraction,
       catalogProvider,
     };
@@ -1098,7 +1100,9 @@ export function evaluateRecognitionDecision(
     imageQualityNotes: qualityNotes,
     reviewReason: reasons.join(". "),
     uncertainFields,
-    diagnosticReason: lowConfidenceReason(top1.confidenceScore),
+    diagnosticReason:
+      getMissingRequiredFieldsReason(extraction) ??
+      lowConfidenceReason(top1.confidenceScore),
     extraction,
     catalogProvider,
   };

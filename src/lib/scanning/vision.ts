@@ -28,6 +28,10 @@ import {
   GAME_RECOGNITION_PROFILES,
   getGameRecognitionProfile,
 } from "@/lib/scanning/game-rules";
+import {
+  expandSetCodeToName,
+  inferSetCodeFromCardNumber,
+} from "@/lib/scanning/set-code-expansion";
 import { withExponentialBackoff } from "@/lib/reliability/retry";
 import {
   VisionDiagnosticError,
@@ -51,7 +55,7 @@ const BASE_EXTRACTION_PROMPT = `Extract ONLY visibly printed cataloging identifi
 STEP 1 — DETECT THE GAME FIRST: Identify the exact trading card game ("pokemon", "mtg", "yugioh", "riftbound", "lorcana", "one-piece", etc.) from the card layout, frame, and printed identifiers. Apply ONLY the rules for that detected game — never apply Pokémon rules to other TCGs.
 You may receive multiple images of the SAME card: (1) full card, (2) enlarged top title strip, (3) enlarged bottom identifier strip, (4) enlarged mid-right symbol strip, and optionally the back. Use the enlarged crops to read small collector numbers, set codes, rarity icons, and subtitles accurately.
 PRESERVE ORIGINAL IDENTIFIER FORMATTING: Keep letters, numbers, prefixes, suffixes, hyphens, slashes, and special symbols (e.g. "LOB-EN001", "RA01-EN001", "256★", "0451a", "207/204", "OGN-001/298", "OP05-119", "P-001").
-DO NOT invent or guess set names, collector numbers, rarities, or printings from memory. If an attribute is not clearly visible or is obscured by glare/blur, return null and list its field name in "uncertainFields".
+DO NOT invent or guess set names, collector numbers, rarities, or printings from memory beyond the explicit per-game code-expansion rules included in this prompt. Always inspect the bottom edge/corners and under-art strips closely: populate setName (or setCode that expands to setName), raritySymbol, and cardNumber whenever they are visibly printed. If an attribute is not clearly visible or is obscured by glare/blur, return null and list its field name in "uncertainFields".
 DO NOT transcribe attack descriptions, rules text, or flavor text.
 Return ONLY valid JSON matching this schema:
 {
@@ -83,7 +87,7 @@ Return ONLY valid JSON matching this schema:
   "qualityNotes": string[]
 }
 Universal Evidence Rules:
-- setName: Leave NULL unless the expansion name is literally printed on the card. Report the printed setCode and/or visual setSymbolDescription instead.
+- setName: Expand known printed set codes into full set names using the per-game expansion rules below (for example SVP → Scarlet & Violet Black Star Promos, SLD → Secret Lair Drop, P-### → Promotion Cards, OGN → Origins). Otherwise report the printed setCode and/or visual setSymbolDescription; never invent a name that is neither printed nor in the expansion rules.
 - Finish & regional foil cues (BE CONSERVATIVE — leave null if unsure!):
   * artworkFoil: true ONLY if holographic shine/pattern is visibly inside the illustration box.
   * bodyOrTextBoxFoil: true ONLY if metallic/holo sheen or energy/pattern foil is visibly on the card body or text box OUTSIDE the illustration.
@@ -489,9 +493,11 @@ function parseVisionJson(
       setCode,
       gameHint,
     });
+  const inferredSetCode =
+    setCode || inferSetCodeFromCardNumber(resolvedGame, cardNumber);
   const resolvedSet = resolveSetFromSymbols({
     gameSlug: resolvedGame,
-    setCode,
+    setCode: inferredSetCode,
     setName: parsed.setName?.trim() || null,
     setSymbolDescription: parsed.setSymbolDescription?.trim() || null,
   });
@@ -508,7 +514,13 @@ function parseVisionJson(
         .replace(/\s+/g, " ")
         .trim()
     : null;
-  const resolvedSetCode = setCode || resolvedSet.canonicalSetCode || null;
+  const resolvedSetCode =
+    setCode || inferredSetCode || resolvedSet.canonicalSetCode || null;
+  const expandedSetName =
+    parsed.setName?.trim() ||
+    resolvedSet.canonicalSetName ||
+    expandSetCodeToName(resolvedGame, resolvedSetCode) ||
+    null;
   const identifierRarity = inferRarityFromCardIdentifiers({
     gameSlug: resolvedGame,
     cardName: resolvedCardName,
@@ -522,7 +534,7 @@ function parseVisionJson(
     parsed.raritySymbol?.trim() ||
     det.raritySymbols[0] ||
     identifierRarity ||
-    null;
+    (resolvedGame === "one-piece" && resolvedSetCode === "P" ? "P" : null);
 
   // Correct a common glare misread: regular-numbered Pokémon `ex` cards (num <= total)
   // are Double Rare (★★), never Ultra Rare (which only appears at num > total).
@@ -572,7 +584,7 @@ function parseVisionJson(
       parsed.hp !== null && parsed.hp !== undefined && String(parsed.hp).trim()
         ? String(parsed.hp).replace(/[^\d]/g, "") || null
         : null,
-    setName: parsed.setName?.trim() || resolvedSet.canonicalSetName || null,
+    setName: expandedSetName,
     setCode: resolvedSetCode,
     setSymbolDescription: parsed.setSymbolDescription?.trim() || null,
     raritySymbol: finalRaritySymbol,

@@ -74,6 +74,8 @@ export const RIFTBOUND_GAME_CONFIG: GameConfig = {
   },
   extractionRules: [
     "Riftbound ROI crops: header_crop (Card Name & Domain), bottom_strip_crop (Set code + collector # like OGN 042/298), bottom_center_crop (rarity gem).",
+    "Inspect the bottom collector footer for the set code (e.g. OGN = Origins, SFD = Spiritforged), collector number (###/###), and rarity icon/label (Common, Uncommon, Rare, Epic, Overnumbered, Showcase, Promo).",
+    "Extract the champion/card name from the top banner and note foil or alternate-art finish in variantHints/finishHint.",
     "Valid set codes: OGN, SFD, UNL, VEN, RAD, LGC, OGS, PG2. Keep the full printed collector code (for example 'OGN 042/298').",
     "Strict rarity enum: Common, Uncommon, Rare, Epic, Showcase, Alternate Art, Overnumbered, Signature Overnumbered, Special Art, Ultimate, Promo.",
     "Collector suffix rules: suffix 'a' = Alternate Art, suffix '*' = Signature (Signature Overnumbered when overnumbered), suffix 'SP' = Special Art, numerator greater than denominator = Overnumbered.",

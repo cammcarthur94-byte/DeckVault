@@ -7,6 +7,8 @@
  * TCGdex, Scryfall, YGOPRODeck, Lorcast, SWU-DB).
  */
 
+import { expandSetCodeToName } from "@/lib/scanning/set-code-expansion";
+
 export interface SetSymbolEntry {
   apiCode: string; // e.g. "SV2", "EX2", "SWSH7"
   printedCodes: string[]; // e.g. ["PAL"], ["SSP"], ["EVS"]
@@ -440,9 +442,13 @@ export function resolveSetFromSymbols(input: {
     }
   }
 
+  const printedCode = input.setCode?.trim().toUpperCase() || null;
   return {
-    canonicalSetCode: input.setCode?.trim().toUpperCase() || null,
-    canonicalSetName: input.setName?.trim() || null,
+    canonicalSetCode: printedCode,
+    canonicalSetName:
+      input.setName?.trim() ||
+      expandSetCodeToName(game, printedCode) ||
+      null,
     matchedBy: null,
   };
 }

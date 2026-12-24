@@ -72,6 +72,8 @@ export const POKEMON_GAME_CONFIG: GameConfig = {
   },
   extractionRules: [
     "Pokémon ROI crops: header_crop (name/HP/stage), bottom_left_crop (modern 3-letter set code box, number, rarity), bottom_right_crop (legacy set symbol, number, rarity), footer_crop (copyright year).",
-    "Use the strict Pokémon rarity enum and record symbol shape, count, fill, color and outline before mapping it.",
+    "Inspect the bottom-left footer (modern Scarlet & Violet / Sword & Shield) or bottom-right footer (older eras) for the 3-letter set code (e.g. SVI, PAL, OBF, MEW, PRE, SVP) or set symbol, plus the collector number (e.g. 123/198). Put the printed code in setCode and expand known set codes to full set names (e.g. SVP → Scarlet & Violet Black Star Promos).",
+    "Read the rarity symbol beside the collector number: Circle = Common, Diamond = Uncommon, 1 Black Star = Rare, 2 Black Stars = Double Rare, 2 Silver/White Stars = Ultra Rare, 1 Gold Star = Illustration Rare, 2 Gold Stars = Special Illustration Rare, 3 Gold Stars = Hyper Rare, PROMO = Promo.",
+    "Distinguish finish: Reverse Holo (foil on text/border, not art), Holo (foil on art), or Non-Holo. Record symbol shape, count, fill, color and outline before mapping rarity.",
   ].join("\n"),
 };

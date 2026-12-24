@@ -301,6 +301,38 @@ describe("unified identification across games", () => {
     });
   });
 
+  it("expands MTG SLD + M and One Piece P-001 + P codes", () => {
+    const mtg = buildCardIdentification({
+      extraction: makeExtraction({
+        gameSlug: "mtg",
+        cardName: "Lightning Bolt",
+        cardNumber: "1932",
+        setCode: "SLD",
+        setName: null,
+        raritySymbol: "M",
+      }),
+      decisionConfidence: 0.92,
+    });
+    expect(mtg?.set).toBe("Secret Lair Drop");
+    expect(mtg?.set_code).toBe("SLD");
+    expect(mtg?.rarity).toBe("Mythic Rare");
+
+    const onePiece = buildCardIdentification({
+      extraction: makeExtraction({
+        gameSlug: "one-piece",
+        cardName: "Monkey D. Luffy",
+        cardNumber: "P-001",
+        setCode: null,
+        setName: null,
+        raritySymbol: "P",
+      }),
+      decisionConfidence: 0.92,
+    });
+    expect(onePiece?.set).toBe("Promotion Cards");
+    expect(onePiece?.set_code).toBe("P");
+    expect(onePiece?.rarity).toBe("Promo");
+  });
+
   it("extracts the Yu-Gi-Oh! SET-EN code first and flags glare", () => {
     const result = buildCardIdentification({
       extraction: makeExtraction({
@@ -752,6 +784,11 @@ describe("vision prompt game modules", () => {
     expect(all).toContain("Dragon Ball Super ROI crops");
     expect(all).toContain("Sports Cards ROI crops");
     expect(all).toContain("sportsMetadata");
+    expect(all).toContain("SVP → Scarlet & Violet Black Star Promos");
+    expect(all).toContain("SLD → Secret Lair Drop");
+    expect(all).toContain("P-### → Set: Promotion Cards");
+    expect(all).toContain("OGN = Origins");
+    expect(all).toContain("Player Name as cardName");
 
     const sports = buildVisionExtractionPrompt("sports");
     expect(sports).toContain("Strict variant/rarity enum");

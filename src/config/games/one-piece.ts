@@ -62,8 +62,9 @@ export const ONE_PIECE_GAME_CONFIG: GameConfig = {
   },
   extractionRules: [
     "One Piece Card Game ROI crops: bottom_center_crop (Card Name), bottom_right_crop (Card ID like OP01-001, ST01-001, EB01-001, PRB01-001, P-001 + rarity box + Parallel ★ star).",
+    "Inspect the bottom-right corner for the card number and rarity code: L = Leader, C = Common, UC = Uncommon, R = Rare, SR = Super Rare, SEC = Secret Rare, SP = Special, P = Promo.",
+    "Map prefixes to Set/Rarity: P-### → Set: Promotion Cards, Rarity: Promo. Map OP01- through OP10+, ST01+, EB01+, and PRB01+ prefixes to their corresponding set names (e.g. OP01 → Romance Dawn, OP05 → Awakening of the New Era, ST01 → Straw Hat Crew, EB01 → Extra Booster: Memorial Collection, PRB01 → Premium Booster).",
     "Strict rarity enum: Common, Uncommon, Rare, Super Rare, Secret Rare, Leader, Special, Treasure Rare, Promo. Map rarity codes C/UC/R/SR/SEC/L/SP/TR/P into this enum.",
-    "If a ★ star appears above the rarity box, put 'parallel' in variantHints and append 'Parallel / Alternate Art' to finish metadata.",
-    "Read the exact printed card ID and keep it in cardNumber; put the prefix (OP01, ST01, EB01, PRB01, P) in setCode.",
+    "If a ★ star appears above the rarity box, put 'parallel' in variantHints and append 'Parallel / Alternate Art' to finish metadata. Read the exact printed card ID and keep it in cardNumber; put the prefix (OP01, ST01, EB01, PRB01, P) in setCode.",
   ].join("\n"),
 };
