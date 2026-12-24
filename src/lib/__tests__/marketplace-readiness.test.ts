@@ -144,6 +144,9 @@ describe("Shopify scope and webhook verification helpers", () => {
       "read_locations",
       "read_orders",
       "write_fulfillments",
+      "write_merchant_managed_fulfillment_orders",
+      "write_assigned_fulfillment_orders",
+      "write_third_party_fulfillment_orders",
     ]);
     expect(missing).toEqual([]);
     expect(parseShopifyScopes("read_orders, write_products")).toEqual([

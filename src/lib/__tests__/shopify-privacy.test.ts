@@ -334,12 +334,17 @@ describe("Shopify privacy webhook route", () => {
     expect(fake.tables.orders).toHaveLength(3);
   });
 
-  it("registers the three mandatory privacy topics as required", async () => {
-    const { SHOPIFY_REQUIRED_WEBHOOK_TOPICS } = await import("@/lib/marketplaces/shopify");
-    const rest = SHOPIFY_REQUIRED_WEBHOOK_TOPICS.map((t) => t.restTopic);
-    expect(rest).toEqual(
-      expect.arrayContaining(["customers/data_request", "customers/redact", "shop/redact"])
-    );
+  it("lists the three mandatory privacy topics as app-config managed", async () => {
+    const { SHOPIFY_COMPLIANCE_WEBHOOK_TOPICS, SHOPIFY_REQUIRED_WEBHOOK_TOPICS } =
+      await import("@/lib/marketplaces/shopify");
+    const compliance = SHOPIFY_COMPLIANCE_WEBHOOK_TOPICS.map((t) => t.restTopic);
+    expect(compliance).toEqual([
+      "customers/data_request",
+      "customers/redact",
+      "shop/redact",
+    ]);
+    const adminApi = SHOPIFY_REQUIRED_WEBHOOK_TOPICS.map((t) => t.restTopic);
+    expect(adminApi).not.toContain("customers/data_request");
   });
 });
 

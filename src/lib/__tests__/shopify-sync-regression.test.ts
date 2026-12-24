@@ -9,6 +9,7 @@ import {
 import { syncShopifyListingQuantity } from "@/lib/marketplaces/shopify-workflows";
 import {
   evaluateShopifyWebhookRegistrations,
+  SHOPIFY_COMPLIANCE_WEBHOOK_TOPICS,
   SHOPIFY_PRIVACY_WEBHOOK_TOPICS,
   SHOPIFY_REQUIRED_WEBHOOK_TOPICS,
 } from "@/lib/marketplaces/shopify";
@@ -586,7 +587,18 @@ describe("Shopify OAuth token refresh regression", () => {
 describe("Shopify privacy webhook registration checks", () => {
   const callback = "https://deckvault-seven.vercel.app/api/marketplaces/shopify/webhooks";
 
-  it("requires all three privacy topics with the exact callback URL", () => {
+  it("keeps privacy topics app-config managed instead of Admin API subscriptions", () => {
+    const rest = SHOPIFY_REQUIRED_WEBHOOK_TOPICS.map((topic) => topic.restTopic);
+    expect(rest).not.toContain("customers/data_request");
+    expect(rest).not.toContain("customers/redact");
+    expect(rest).not.toContain("shop/redact");
+    expect(SHOPIFY_COMPLIANCE_WEBHOOK_TOPICS.map((topic) => topic.restTopic)).toEqual([
+      "customers/data_request",
+      "customers/redact",
+      "shop/redact",
+    ]);
+    expect(SHOPIFY_PRIVACY_WEBHOOK_TOPICS.size).toBe(3);
+
     const subscriptions = SHOPIFY_REQUIRED_WEBHOOK_TOPICS.map((topic) => ({
       id: `gid://shopify/WebhookSubscription/${topic.graphqlTopic}`,
       topic: topic.graphqlTopic,
@@ -594,22 +606,14 @@ describe("Shopify privacy webhook registration checks", () => {
     }));
     const status = evaluateShopifyWebhookRegistrations(subscriptions, callback);
     expect(status.healthy).toBe(true);
-    expect(status.registeredTopics).toContain("customers/data_request");
-    expect(status.registeredTopics).toContain("customers/redact");
-    expect(status.registeredTopics).toContain("shop/redact");
-    expect(SHOPIFY_PRIVACY_WEBHOOK_TOPICS.size).toBe(3);
+    expect(status.requiredTopics).toEqual(rest);
 
-    const privacyMissing = subscriptions.filter(
-      (s) =>
-        s.topic !== "CUSTOMERS_DATA_REQUEST" &&
-        s.topic !== "CUSTOMERS_REDACT" &&
-        s.topic !== "SHOP_REDACT"
+    const missing = evaluateShopifyWebhookRegistrations(
+      subscriptions.filter((s) => s.topic !== "ORDERS_UPDATED"),
+      callback
     );
-    const missing = evaluateShopifyWebhookRegistrations(privacyMissing, callback);
     expect(missing.healthy).toBe(false);
-    expect(missing.missingTopics).toContain("customers/data_request");
-    expect(missing.missingTopics).toContain("customers/redact");
-    expect(missing.missingTopics).toContain("shop/redact");
+    expect(missing.missingTopics).toContain("orders/updated");
 
     const wrongCallback = subscriptions.map((s) => ({
       ...s,
@@ -617,6 +621,6 @@ describe("Shopify privacy webhook registration checks", () => {
     }));
     const mismatched = evaluateShopifyWebhookRegistrations(wrongCallback, callback);
     expect(mismatched.healthy).toBe(false);
-    expect(mismatched.mismatchedTopics.map((t) => t.topic)).toContain("customers/data_request");
+    expect(mismatched.mismatchedTopics.map((t) => t.topic)).toContain("orders/create");
   });
 });

@@ -1177,55 +1177,82 @@ export async function createShopifyCardProduct(
   let variantId = defaultVariant?.id ?? null;
   let inventoryItemId = defaultVariant?.inventoryItem?.id ?? null;
 
-  // Update default variant with SKU, price, and tracked inventory
-  if (variantId) {
-    const varRes = await shopifyGraphql<{
-      productVariantsBulkUpdate: {
-        productVariants: Array<{
-          id: string;
-          sku: string | null;
-          price: string;
-          inventoryItem?: { id: string } | null;
-        }>;
-        userErrors: Array<{ field?: string[]; message: string }>;
-      };
-    }>(
-      shopDomain,
-      accessToken,
-      `mutation UpdateCardVariants($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
-        productVariantsBulkUpdate(productId: $productId, variants: $variants) {
-          productVariants {
-            id
-            sku
-            price
-            inventoryItem { id }
-          }
-          userErrors { field message }
-        }
-      }`,
-      {
-        productId: product.id,
-        variants: [
-          {
-            id: variantId,
-            price: input.price,
-            inventoryItem: {
-              sku: input.sku,
-              tracked: true,
-              ...(input.costPerItem ? { cost: input.costPerItem } : {}),
-            },
-          },
-        ],
+  // Update default variant with SKU, price, and tracked inventory. A product
+  // whose variant update is rejected is not a successful publish.
+  if (!variantId) {
+    return {
+      ok: false,
+      error: {
+        status: 422,
+        code: "SHOPIFY_VARIANT_UPDATE_ERROR",
+        message:
+          "Product was created in Shopify, but it has no default variant to update.",
+        retryable: false,
       },
-      fetchImpl
-    );
-
-    if (varRes.ok && varRes.data?.productVariantsBulkUpdate?.productVariants?.[0]) {
-      const updatedVar = varRes.data.productVariantsBulkUpdate.productVariants[0];
-      variantId = updatedVar.id;
-      inventoryItemId = updatedVar.inventoryItem?.id ?? inventoryItemId;
-    }
+    };
   }
+  const varRes = await shopifyGraphql<{
+    productVariantsBulkUpdate: {
+      productVariants: Array<{
+        id: string;
+        sku: string | null;
+        price: string;
+        inventoryItem?: { id: string } | null;
+      }>;
+      userErrors: Array<{ field?: string[]; message: string }>;
+    };
+  }>(
+    shopDomain,
+    accessToken,
+    `mutation UpdateCardVariants($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
+      productVariantsBulkUpdate(productId: $productId, variants: $variants) {
+        productVariants {
+          id
+          sku
+          price
+          inventoryItem { id }
+        }
+        userErrors { field message }
+      }
+    }`,
+    {
+      productId: product.id,
+      variants: [
+        {
+          id: variantId,
+          price: input.price,
+          inventoryItem: {
+            sku: input.sku,
+            tracked: true,
+            ...(input.costPerItem ? { cost: input.costPerItem } : {}),
+          },
+        },
+      ],
+    },
+    fetchImpl
+  );
+
+  const varPayload = varRes.data?.productVariantsBulkUpdate;
+  const varErrs = varPayload?.userErrors ?? [];
+  const updatedVar = varPayload?.productVariants?.[0];
+  if (!varRes.ok || !varPayload || varErrs.length > 0 || !updatedVar) {
+    return {
+      ok: false,
+      error: {
+        status: varRes.error?.status ?? 422,
+        code: "SHOPIFY_VARIANT_UPDATE_ERROR",
+        message: `Product was created in Shopify, but its variant could not be updated: ${
+          varErrs.map((e) => e.message).filter(Boolean).join("; ") ||
+          varRes.error?.message ||
+          "Shopify did not confirm the variant update."
+        }`,
+        retryable: varRes.error?.retryable ?? false,
+        ...(varRes.error?.details ? { details: varRes.error.details } : {}),
+      },
+    };
+  }
+  variantId = updatedVar.id;
+  inventoryItemId = updatedVar.inventoryItem?.id ?? inventoryItemId;
 
   // Activate & set inventory at the selected Shopify location. A product
   // without its inventory quantity is not a successful publish.
@@ -1430,32 +1457,66 @@ export async function updateShopifyCardProduct(
     };
   }
 
-  if (resolvedVariantId) {
-    await shopifyGraphql(
-      shopDomain,
-      accessToken,
-      `mutation UpdateCardVariants($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
-        productVariantsBulkUpdate(productId: $productId, variants: $variants) {
-          productVariants { id sku price }
-          userErrors { field message }
-        }
-      }`,
-      {
-        productId: input.productId,
-        variants: [
-          {
-            id: resolvedVariantId,
-            price: input.price,
-            inventoryItem: {
-              sku: input.sku,
-              tracked: true,
-              ...(input.costPerItem ? { cost: input.costPerItem } : {}),
-            },
-          },
-        ],
+  if (!resolvedVariantId) {
+    return {
+      ok: false,
+      error: {
+        status: 422,
+        code: "SHOPIFY_VARIANT_UPDATE_ERROR",
+        message:
+          "Product was updated in Shopify, but it has no variant to update.",
+        retryable: false,
       },
-      fetchImpl
-    );
+    };
+  }
+  const varRes = await shopifyGraphql<{
+    productVariantsBulkUpdate: {
+      productVariants: Array<{ id: string; sku: string | null; price: string }>;
+      userErrors: Array<{ field?: string[]; message: string }>;
+    };
+  }>(
+    shopDomain,
+    accessToken,
+    `mutation UpdateCardVariants($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
+      productVariantsBulkUpdate(productId: $productId, variants: $variants) {
+        productVariants { id sku price }
+        userErrors { field message }
+      }
+    }`,
+    {
+      productId: input.productId,
+      variants: [
+        {
+          id: resolvedVariantId,
+          price: input.price,
+          inventoryItem: {
+            sku: input.sku,
+            tracked: true,
+            ...(input.costPerItem ? { cost: input.costPerItem } : {}),
+          },
+        },
+      ],
+    },
+    fetchImpl
+  );
+  const varPayload = varRes.data?.productVariantsBulkUpdate;
+  const varErrs = varPayload?.userErrors ?? [];
+  const updatedVar = varPayload?.productVariants?.[0];
+  if (!varRes.ok || !varPayload || varErrs.length > 0 || !updatedVar) {
+    return {
+      ok: false,
+      error: {
+        status: varRes.error?.status ?? 422,
+        code: "SHOPIFY_VARIANT_UPDATE_ERROR",
+        message: `Product was updated in Shopify, but its variant could not be updated: ${
+          varErrs.map((e) => e.message).filter(Boolean).join("; ") ||
+          varRes.error?.message ||
+          "Shopify did not confirm the variant update."
+        }`,
+        retryable: varRes.error?.retryable ?? false,
+        ...(varRes.error?.details ? { details: varRes.error.details } : {}),
+      },
+    };
   }
 
   if (resolvedInventoryItemId && input.locationId) {

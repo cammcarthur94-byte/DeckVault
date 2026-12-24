@@ -360,7 +360,7 @@ describe("Phase 2 fulfillment route", () => {
     expect(mocks.submitEbay).not.toHaveBeenCalled();
   });
 
-  it("keeps local fulfillment when the marketplace call fails, then recovers on retry", async () => {
+  it("does not mark the order shipped when the marketplace call fails, then recovers on retry", async () => {
     setupFrom();
     mocks.ebayToken.mockResolvedValue({ ok: true, accessToken: "ebay-token" });
     let claimCount = 0;
@@ -424,12 +424,16 @@ describe("Phase 2 fulfillment route", () => {
     expect(first.status).toBe(502);
     expect(firstBody).toMatchObject({
       ok: false,
-      localStatus: "shipped",
+      localStatus: "awaiting_fulfillment",
       marketplaceStatus: "failed",
       marketplaceConfirmed: false,
       retryable: true,
       error: "eBay temporary failure",
     });
+    expect(rpcCallOrder()).toEqual([
+      "claim_order_fulfillment",
+      "complete_order_fulfillment",
+    ]);
     expect(mocks.rpc).toHaveBeenCalledWith(
       "complete_order_fulfillment",
       expect.objectContaining({ p_outcome: "failed", p_error: "eBay temporary failure" })

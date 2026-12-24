@@ -22,7 +22,14 @@ export const SHOPIFY_OAUTH_SCOPES_LIST = [
   "write_inventory",
   "read_locations",
   "read_orders",
+  "read_fulfillments",
   "write_fulfillments",
+  "read_merchant_managed_fulfillment_orders",
+  "write_merchant_managed_fulfillment_orders",
+  "read_assigned_fulfillment_orders",
+  "write_assigned_fulfillment_orders",
+  "read_third_party_fulfillment_orders",
+  "write_third_party_fulfillment_orders",
 ] as const;
 
 export const SHOPIFY_OAUTH_SCOPES = SHOPIFY_OAUTH_SCOPES_LIST.join(",");
@@ -36,6 +43,9 @@ export interface ShopifyRequiredWebhookTopic {
 /**
  * Required Shopify webhook subscriptions for DeckLedger order, refund, and
  * uninstall handling. GraphQL topic names are used for Admin API registration.
+ * The mandatory privacy webhooks are app-config managed and are listed
+ * separately below because Shopify does not allow creating them through the
+ * Admin API.
  */
 export const SHOPIFY_REQUIRED_WEBHOOK_TOPICS: readonly ShopifyRequiredWebhookTopic[] = [
   { restTopic: "orders/create", graphqlTopic: "ORDERS_CREATE", label: "Order created" },
@@ -44,7 +54,14 @@ export const SHOPIFY_REQUIRED_WEBHOOK_TOPICS: readonly ShopifyRequiredWebhookTop
   { restTopic: "orders/cancelled", graphqlTopic: "ORDERS_CANCELLED", label: "Order cancelled" },
   { restTopic: "refunds/create", graphqlTopic: "REFUNDS_CREATE", label: "Refund created" },
   { restTopic: "app/uninstalled", graphqlTopic: "APP_UNINSTALLED", label: "App uninstalled" },
-  // Mandatory Shopify privacy webhooks (Protected Customer Data compliance).
+] as const;
+
+/**
+ * Mandatory Shopify privacy webhooks (Protected Customer Data compliance).
+ * These must be configured in the Shopify app configuration or Partner
+ * Dashboard. Shopify rejects Admin API subscriptions for these topics.
+ */
+export const SHOPIFY_COMPLIANCE_WEBHOOK_TOPICS: readonly ShopifyRequiredWebhookTopic[] = [
   {
     restTopic: "customers/data_request",
     graphqlTopic: "CUSTOMERS_DATA_REQUEST",
@@ -62,11 +79,9 @@ export const SHOPIFY_REQUIRED_WEBHOOK_TOPICS: readonly ShopifyRequiredWebhookTop
   },
 ] as const;
 
-export const SHOPIFY_PRIVACY_WEBHOOK_TOPICS = new Set<string>([
-  "customers/data_request",
-  "customers/redact",
-  "shop/redact",
-]);
+export const SHOPIFY_PRIVACY_WEBHOOK_TOPICS = new Set<string>(
+  SHOPIFY_COMPLIANCE_WEBHOOK_TOPICS.map((topic) => topic.restTopic)
+);
 
 export function parseShopifyScopes(raw: string | null | undefined): string[] {
   if (!raw) return [];

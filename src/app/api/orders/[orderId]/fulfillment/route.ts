@@ -272,50 +272,46 @@ export async function POST(
     });
   }
 
-  // Mark the order locally fulfilled and deduct stock once through the atomic
-  // transition RPC. Local fulfillment remains valid even if the remote call fails.
   const localTarget =
     order.order_status === "completed" ? "completed" : "shipped";
-  const { data: localData, error: localErr } = await supabase.rpc(
-    "transition_order_status_atomic",
-    {
-      p_business_id: businessId,
-      p_order_id: orderId,
-      p_next_status: localTarget,
-      p_actor_id: tenant.user.id,
-    }
-  );
-  const local = (localData ?? null) as LocalTransitionResult | null;
-  if (localErr || !local || local.error) {
-    const localError =
-      localErr?.message || local?.error || "Could not mark the order locally fulfilled.";
-    const { data: failedData } = await admin.rpc("complete_order_fulfillment", {
-      p_business_id: businessId,
-      p_order_id: orderId,
-      p_request_key: requestKey,
-      p_outcome: "failed",
-      p_provider_fulfillment_id: null,
-      p_error: `Local fulfillment failed: ${localError}`,
-      p_actor_id: tenant.user.id,
-    });
-    const failed = (failedData ?? null) as CompleteResult | null;
-    return NextResponse.json(
-      {
-        error: `Local fulfillment failed: ${localError}`,
-        localStatus: order.order_status,
-        marketplaceStatus: "failed",
-        marketplaceConfirmed: false,
-        retryable: true,
-        order: failed?.order,
-        fulfillment: failed?.fulfillment,
-      },
-      { status: 500 }
-    );
-  }
 
-  const localStatus = localStatusOf(local.order ?? rawOrder);
-
+  // Unsupported marketplaces only save local fulfillment; the marketplace is
+  // never contacted.
   if (!supported) {
+    const { data: localData, error: localErr } = await supabase.rpc(
+      "transition_order_status_atomic",
+      {
+        p_business_id: businessId,
+        p_order_id: orderId,
+        p_next_status: localTarget,
+        p_actor_id: tenant.user.id,
+      }
+    );
+    const local = (localData ?? null) as LocalTransitionResult | null;
+    if (localErr || !local || local.error) {
+      const localError =
+        localErr?.message || local?.error || "Could not mark the order locally fulfilled.";
+      await admin.rpc("complete_order_fulfillment", {
+        p_business_id: businessId,
+        p_order_id: orderId,
+        p_request_key: requestKey,
+        p_outcome: "failed",
+        p_provider_fulfillment_id: null,
+        p_error: `Local fulfillment failed: ${localError}`,
+        p_actor_id: tenant.user.id,
+      });
+      return NextResponse.json(
+        {
+          error: `Local fulfillment failed: ${localError}`,
+          localStatus: order.order_status,
+          marketplaceStatus: "failed",
+          marketplaceConfirmed: false,
+          retryable: true,
+        },
+        { status: 500 }
+      );
+    }
+    const localStatus = localStatusOf(local.order ?? rawOrder);
     const unsupportedMessage = `Automatic marketplace fulfillment is not supported for ${provider || "this marketplace"}. Tracking was saved and the order was marked locally fulfilled, but the marketplace was not contacted.`;
     const { data: completeData, error: completeErr } = await admin.rpc(
       "complete_order_fulfillment",
@@ -393,63 +389,118 @@ export async function POST(
     };
   }
 
-  const outcome = adapterResult.ok ? "confirmed" : "failed";
+  // Do not mark the order shipped before the marketplace confirms it. On a
+  // failed remote call the order stays unfulfilled locally; tracking is saved.
+  if (!adapterResult.ok) {
+    const { data: completeData, error: completeErr } = await admin.rpc(
+      "complete_order_fulfillment",
+      {
+        p_business_id: businessId,
+        p_order_id: orderId,
+        p_request_key: requestKey,
+        p_outcome: "failed",
+        p_provider_fulfillment_id: null,
+        p_error: adapterResult.error || "Marketplace fulfillment failed.",
+        p_actor_id: tenant.user.id,
+      }
+    );
+    const complete = (completeData ?? null) as CompleteResult | null;
+    return NextResponse.json(
+      {
+        ok: false,
+        error: adapterResult.error || "Marketplace fulfillment failed.",
+        localStatus: localStatusOf(claim.order ?? rawOrder),
+        marketplaceStatus: completeErr ? "pending" : complete?.ok ? "failed" : "pending",
+        marketplaceConfirmed: false,
+        retryable: adapterResult.retryable !== false,
+        order: complete?.order,
+        fulfillment: complete?.fulfillment,
+      },
+      { status: 502 }
+    );
+  }
+
+  // Marketplace confirmed. Now mark the order shipped locally and deduct stock
+  // once through the atomic transition RPC.
+  const { data: localData, error: localErr } = await supabase.rpc(
+    "transition_order_status_atomic",
+    {
+      p_business_id: businessId,
+      p_order_id: orderId,
+      p_next_status: localTarget,
+      p_actor_id: tenant.user.id,
+    }
+  );
+  const local = (localData ?? null) as LocalTransitionResult | null;
+  if (localErr || !local || local.error) {
+    const localError =
+      localErr?.message || local?.error || "Could not mark the order locally fulfilled.";
+    const { data: failedData } = await admin.rpc("complete_order_fulfillment", {
+      p_business_id: businessId,
+      p_order_id: orderId,
+      p_request_key: requestKey,
+      p_outcome: "failed",
+      p_provider_fulfillment_id: adapterResult.providerFulfillmentId ?? null,
+      p_error: `Marketplace confirmed fulfillment, but local fulfillment failed: ${localError}`,
+      p_actor_id: tenant.user.id,
+    });
+    const failed = (failedData ?? null) as CompleteResult | null;
+    return NextResponse.json(
+      {
+        error: `Marketplace confirmed fulfillment, but local fulfillment failed: ${localError}`,
+        localStatus: order.order_status,
+        marketplaceStatus: "failed",
+        marketplaceConfirmed: false,
+        retryable: true,
+        providerFulfillmentId: adapterResult.providerFulfillmentId ?? null,
+        order: failed?.order,
+        fulfillment: failed?.fulfillment,
+      },
+      { status: 500 }
+    );
+  }
+
+  const localStatus = localStatusOf(local.order ?? rawOrder);
   const { data: completeData, error: completeErr } = await admin.rpc(
     "complete_order_fulfillment",
     {
       p_business_id: businessId,
       p_order_id: orderId,
       p_request_key: requestKey,
-      p_outcome: outcome,
+      p_outcome: "confirmed",
       p_provider_fulfillment_id: adapterResult.providerFulfillmentId ?? null,
-      p_error: adapterResult.ok ? null : adapterResult.error || "Marketplace fulfillment failed.",
+      p_error: null,
       p_actor_id: tenant.user.id,
     }
   );
   const complete = (completeData ?? null) as CompleteResult | null;
 
-  if (adapterResult.ok) {
-    if (completeErr || !complete?.ok) {
-      return NextResponse.json(
-        {
-          error:
-            completeErr?.message ||
-            complete?.error ||
-            "Marketplace confirmed fulfillment, but local confirmation could not be saved. Retry the request.",
-          localStatus,
-          marketplaceStatus: "pending",
-          marketplaceConfirmed: false,
-          retryable: true,
-          providerFulfillmentId: adapterResult.providerFulfillmentId ?? null,
-        },
-        { status: 500 }
-      );
-    }
-    return NextResponse.json({
-      ok: true,
-      duplicate: Boolean(complete.duplicate),
-      localStatus,
-      marketplaceStatus: "confirmed",
-      marketplaceConfirmed: true,
-      message: adapterResult.alreadyFulfilled
-        ? "The marketplace already shows this order fulfilled. Local confirmation is saved."
-        : "Fulfillment and tracking were confirmed by the marketplace.",
-      order: complete.order,
-      fulfillment: complete.fulfillment,
-    });
+  if (completeErr || !complete?.ok) {
+    return NextResponse.json(
+      {
+        error:
+          completeErr?.message ||
+          complete?.error ||
+          "Marketplace confirmed fulfillment, but local confirmation could not be saved. Retry the request.",
+        localStatus,
+        marketplaceStatus: "pending",
+        marketplaceConfirmed: false,
+        retryable: true,
+        providerFulfillmentId: adapterResult.providerFulfillmentId ?? null,
+      },
+      { status: 500 }
+    );
   }
-
-  return NextResponse.json(
-    {
-      ok: false,
-      error: adapterResult.error || "Marketplace fulfillment failed.",
-      localStatus,
-      marketplaceStatus: complete?.ok ? "failed" : "pending",
-      marketplaceConfirmed: false,
-      retryable: adapterResult.retryable !== false,
-      order: complete?.order,
-      fulfillment: complete?.fulfillment,
-    },
-    { status: 502 }
-  );
+  return NextResponse.json({
+    ok: true,
+    duplicate: Boolean(complete.duplicate),
+    localStatus,
+    marketplaceStatus: "confirmed",
+    marketplaceConfirmed: true,
+    message: adapterResult.alreadyFulfilled
+      ? "The marketplace already shows this order fulfilled. Local confirmation is saved."
+      : "Fulfillment and tracking were confirmed by the marketplace.",
+    order: complete.order,
+    fulfillment: complete.fulfillment,
+  });
 }
