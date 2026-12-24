@@ -100,6 +100,20 @@ const TEXT_SIGNALS: Array<{ gameSlug: string; patterns: RegExp[] }> = [
       /\b(?:champion\s+legend|battlefield|rune\s+deck)\b/i,
     ],
   },
+  {
+    gameSlug: "dragon-ball-super",
+    patterns: [
+      /\bdragon\s*ball\s+super\b/i,
+      /\b(?:dbs\s+masters|fusion\s+world|dragon\s+ball\s+super\s+card\s+game)\b/i,    ],
+  },
+  {
+    gameSlug: "sports",
+    patterns: [
+      /\b(?:topps|panini|upper\s+deck|prizm|optic|mosaic|donruss|fleer|rookie\s+card|young\s+guns)\b/i,
+      /\b(?:nba|nfl|mlb|nhl|soccer|basketball|baseball|football|hockey)\b/i,
+      /\b(?:psa|bgs|sgc|cgc)\b/i,
+    ],
+  },
 ];
 
 export function normalizeGameSlug(value: string | null | undefined): string | null {
@@ -126,6 +140,19 @@ export function detectGameFromSignals(input: {
 
   const num = (input.cardNumber ?? "").trim().toUpperCase();
   const code = (input.setCode ?? "").trim().toUpperCase();
+
+  const textLower = [input.text, input.cardNumber, input.setCode]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+
+  // Dragon Ball Super codes: FB01-001 / FS01-001 (Fusion World) and BT/SD/EX (Masters)
+  if (/^(?:FB|FS)\d{2}-\d{3}$/.test(num)) return "dragon-ball-super";
+  if (/^(?:BT|SD|EX)\d{2}-\d{3}$/.test(num)) {
+    if (/dragon\s*ball|\bdbs\b|fusion\s+world|masters/.test(textLower)) {
+      return "dragon-ball-super";
+    }
+  }
 
   // One Piece codes: OP01-001, OP05-119, ST01-001, EB01-012, PRB01-001, P-001
   if (/^(?:OP|ST|EB|PRB)\d{2}-\d{3}$/.test(num)) return "one-piece";

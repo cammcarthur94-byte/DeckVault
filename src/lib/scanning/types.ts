@@ -2,6 +2,16 @@ import type {
   FoilDetectionResult,
   VisionRegionalFoilCues,
 } from "@/lib/scanning/foil-detection";
+import type {
+  CardIdentification,
+  SportsMetadata,
+} from "@/config/games/types";
+
+export type {
+  CardIdentification,
+  CardIdentificationCandidate,
+  SportsMetadata,
+} from "@/config/games/types";
 
 export type CardCondition =
   | "near_mint"
@@ -177,6 +187,7 @@ export interface VisionExtractionResult {
   ocrLines: string[];
   evidence?: VisionEvidence;
   pokemonObservations?: PokemonObservations | null;
+  sportsMetadata?: SportsMetadata | null;
   foilCues?: VisionRegionalFoilCues | null;
   conditionEstimate: ConditionEstimate;
   imageQuality: ImageQualityAssessment;
@@ -218,6 +229,7 @@ export interface RecognitionDecision {
   uncertainFields?: string[];
   foilDetection?: FoilDetectionResult | null;
   pokemonIdentification?: PokemonIdentification | null;
+  cardIdentification?: CardIdentification | null;
   referencePriceRange?: {
     min: number;
     max: number;

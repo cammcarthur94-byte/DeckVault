@@ -7,6 +7,7 @@ import {
 import { logStructuredEvent } from "@/lib/reliability/retry";
 import { recordBackgroundJobFailure } from "@/lib/monitoring/logger";
 import type { ConditionMode } from "@/lib/settings/preferences";
+import { attachCardIdentification } from "@/lib/scanning/game-identification";
 
 export const SCAN_JOB_TYPE = "scan_recognition";
 
@@ -199,6 +200,7 @@ export async function processQueuedScanJobs(
 
         if (payload.conditionMode === "manual_confirmation") {
           decision.conditionEstimate = "review_required";
+          attachCardIdentification(decision);
         }
 
         await persistRecognitionResult(supabase, {

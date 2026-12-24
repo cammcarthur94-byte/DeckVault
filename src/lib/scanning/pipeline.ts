@@ -26,8 +26,10 @@ import type {
   RecognitionDecision,
   VisionExtractionResult,
 } from "@/lib/scanning/types";
-import { attachPokemonIdentification } from "@/lib/scanning/pokemon-recognition";
-import { pickPokemonRoiImages } from "@/lib/scanning/pokemon-roi";
+import { attachCardIdentification } from "@/lib/scanning/game-identification";
+import { routeScanGame } from "@/lib/scanning/game-router";
+import { cropGameRois, getGameCropSpecs } from "@/lib/scanning/game-roi";
+import type { VisionGameCrop } from "@/lib/scanning/vision";
 
 async function searchCatalogInPriorityOrder(
   gameSlug: string,
@@ -166,7 +168,9 @@ export async function runHybridRecognitionPipeline(input: {
     ReturnType<typeof preprocessCardImageForRecognition>
   > | null = null;
   try {
-    preprocessed = await preprocessCardImageForRecognition(rawFrontBuffer);
+    preprocessed = await preprocessCardImageForRecognition(rawFrontBuffer, {
+      skipGameRois: true,
+    });
   } catch {
     preprocessed = null;
   }
@@ -181,35 +185,80 @@ export async function runHybridRecognitionPipeline(input: {
     scanSignature = null;
   }
 
-  // 2: Phase 3 Vision extraction. Gemini receives the full uncropped recognition
-  // image (plus enlarged identifier crops) and the same image feeds local OCR.
+  // 2: Step 0 game router runs on the full resized card before game ROI crops.
+  // A selected game filter bypasses image classification.
+  const processingImageBase64 = preprocessed
+    ? preprocessed.recognitionBase64
+    : input.frontImageBase64;
+  const processingMimeType = preprocessed
+    ? preprocessed.recognitionMimeType
+    : input.frontMimeType;
+  const route = await routeScanGame({
+    imageBase64: processingImageBase64,
+    mimeType: processingMimeType,
+    gameHint: input.gameHint,
+  });
+  const routedGameSlug = route.gameSlug;
+
+  // 3: Game-specific ROI crops (front, plus optional sports back crops).
+  const gameCrops: VisionGameCrop[] = [];
+  if (routedGameSlug && preprocessed) {
+    const frontCrops = await cropGameRois(
+      preprocessed.recognitionBuffer,
+      routedGameSlug,
+      "front"
+    );
+    for (const crop of frontCrops?.crops ?? []) {
+      gameCrops.push({
+        name: crop.name,
+        label: crop.label,
+        base64: crop.base64,
+      });
+    }
+    if (input.backImageBase64 && getGameCropSpecs(routedGameSlug, "back").length > 0) {
+      const backCrops = await cropGameRois(
+        Buffer.from(input.backImageBase64, "base64"),
+        routedGameSlug,
+        "back"
+      );
+      for (const crop of backCrops?.crops ?? []) {
+        gameCrops.push({
+          name: crop.name,
+          label: crop.label,
+          base64: crop.base64,
+        });
+      }
+    }
+  }
+
+  // 4: Vision extraction. Gemini receives the full uncropped recognition
+  // image plus that game's ROI crops, and the same image feeds local OCR.
   const extraction = await extractCardWithVision({
-    frontImageBase64: preprocessed
-      ? preprocessed.recognitionBase64
-      : input.frontImageBase64,
-    frontMimeType: preprocessed
-      ? preprocessed.recognitionMimeType
-      : input.frontMimeType,
+    frontImageBase64: processingImageBase64,
+    frontMimeType: processingMimeType,
     backImageBase64: input.backImageBase64,
     backMimeType: input.backMimeType,
     headerCropBase64: preprocessed?.headerCropBase64 ?? null,
     footerCropBase64: preprocessed?.footerCropBase64 ?? null,
     midRightSymbolCropBase64: preprocessed?.midRightSymbolCropBase64 ?? null,
-    pokemonCrops: pickPokemonRoiImages(preprocessed?.pokemonCrops),
+    pokemonCrops: null,
+    gameCrops,
     preprocessQuality: preprocessed?.quality ?? null,
-    gameHint: input.gameHint,
+    gameHint: routedGameSlug ?? input.gameHint,
     languageHint: input.languageHint,
   });
   if (scanSignature) extraction.imageSignature = scanSignature;
+  if (routedGameSlug) extraction.gameSlug = routedGameSlug;
 
   if (extraction.provider === "none" || (!extraction.cardName && !extraction.cardNumber)) {
     const decision = evaluateRecognitionDecision(extraction, [], "none");
     decision.processingTimeMs = Date.now() - startMs;
-    return attachPokemonIdentification(decision);
+    return attachCardIdentification(decision);
   }
 
-  // 3: Game-aware detection. Never default unknown cards to Pokémon.
+  // 5: Game-aware detection. Never default unknown cards to Pokémon.
   const gameSlug =
+    routedGameSlug ||
     normalizeGameSlug(extraction.gameSlug) ||
     normalizeGameSlug(input.gameHint) ||
     detectGameFromSignals({
@@ -235,7 +284,7 @@ export async function runHybridRecognitionPipeline(input: {
     decision.reviewReason =
       "Game could not be determined confidently from the card layout, text, collector number, or a game hint. Please select the game or search the catalog manually.";
     decision.processingTimeMs = Date.now() - startMs;
-    return attachPokemonIdentification(decision);
+    return attachCardIdentification(decision);
   }
   extraction.gameSlug = gameSlug;
 
@@ -268,7 +317,7 @@ export async function runHybridRecognitionPipeline(input: {
       );
       if (cachedDecision.status === "matched" && cachedDecision.bestMatch?.marketValue !== null) {
         cachedDecision.processingTimeMs = Date.now() - startMs;
-        attachPokemonIdentification(cachedDecision);
+        attachCardIdentification(cachedDecision);
         return cachedDecision;
       }
     }
@@ -462,7 +511,7 @@ export async function runHybridRecognitionPipeline(input: {
     }
   }
 
-  attachPokemonIdentification(decision);
+  attachCardIdentification(decision);
   decision.processingTimeMs = Date.now() - startMs;
   console.info(
     JSON.stringify({
@@ -471,6 +520,8 @@ export async function runHybridRecognitionPipeline(input: {
       status: decision.status,
       verificationTier: decision.verificationTier ?? null,
       gameSlug,
+      routeSource: route.source,
+      gameCrops: gameCrops.map((crop) => crop.name),
       cardName: extraction.cardName,
       cardNumber: extraction.cardNumber,
       setCode,

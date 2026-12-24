@@ -1,0 +1,73 @@
+import type { GameConfig } from "./types";
+
+export const DRAGON_BALL_SUPER_GAME_CONFIG: GameConfig = {
+  id: "dragon-ball-super",
+  slug: "dragon-ball-super",
+  displayName: "Dragon Ball Super",
+  aliases: [
+    "dragon-ball-super",
+    "dragon ball super",
+    "dbs",
+    "dragon ball super card game",
+    "dbs masters",
+    "dbs fusion world",
+  ],
+  routerLabel: "Dragon Ball Super",
+  catalogProvider: "dbs_catalog_adapter",
+  rois: [
+    {
+      name: "bottom_center_crop",
+      label: "bottom_center_crop — bottom-center card name:",
+      box: { left: 0.12, top: 0.68, width: 0.76, height: 0.22 },
+      targetWidth: 1100,
+    },
+    {
+      name: "bottom_right_crop",
+      label:
+        "bottom_right_crop — bottom-right card ID (BT24-001, FB01-001, SD18-001, P-001), rarity code, and ★ star:",
+      box: { left: 0.62, top: 0.78, width: 0.38, height: 0.22 },
+      targetWidth: 900,
+    },
+  ],
+  rarityEnum: [
+    "Common",
+    "Uncommon",
+    "Rare",
+    "Super Rare",
+    "Special Rare",
+    "Secret Rare",
+    "God Rare",
+    "Leader",
+    "Starter Rare",
+    "Promo",
+  ],
+  rarityAliases: {
+    c: "Common",
+    uc: "Uncommon",
+    r: "Rare",
+    sr: "Super Rare",
+    "super rare": "Super Rare",
+    spr: "Special Rare",
+    "special rare": "Special Rare",
+    scr: "Secret Rare",
+    "secret rare": "Secret Rare",
+    gr: "God Rare",
+    "god rare": "God Rare",
+    l: "Leader",
+    leader: "Leader",
+    st: "Starter Rare",
+    "starter rare": "Starter Rare",
+    p: "Promo",
+    promo: "Promo",
+  },
+  regexes: {
+    setCode: /^(?:BT|FB|FS|SD|EX)\d{2}$|^P$/i,
+    cardNumber: /^(?:(?:BT|FB|FS|SD|EX)\d{2}-\d{3}|P-\d{3})$/i,
+  },
+  extractionRules: [
+    "Dragon Ball Super ROI crops: bottom_center_crop (Card Name), bottom_right_crop (Card ID like BT24-001, FB01-001, SD18-001, P-001 + rarity code + ★ star).",
+    "Strict rarity enum: Common, Uncommon, Rare, Super Rare, Special Rare, Secret Rare, God Rare, Leader, Starter Rare, Promo. Map rarity codes C/UC/R/SR/SPR/SCR/GR/L/ST/P into this enum.",
+    "Tag the sub-game: Fusion World for FB/FS codes, Masters for BT/SD/EX codes. Note a ★ star in variantHints.",
+    "Read the exact printed card ID and keep it in cardNumber; put the prefix (BT24, FB01, FS01, SD18, EX01, P) in setCode.",
+  ].join("\n"),
+};

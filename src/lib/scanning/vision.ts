@@ -1,8 +1,10 @@
 import type {
   ConditionEstimate,
   PokemonObservations,
+  SportsMetadata,
   VisionExtractionResult,
 } from "@/lib/scanning/types";
+import { GAME_CONFIG_LIST, getGameConfig } from "@/config/games";
 import {
   orderGeminiModelsForAttempt,
   resolveGeminiVisionModels,
@@ -125,21 +127,58 @@ Return these extra keys in the same JSON object (null when gameSlug is not pokem
 "pokemonFinishObservation": { "artworkSheen": boolean | null, "textBoxSheen": boolean | null, "borderSheen": boolean | null, "reverseHoloPattern": boolean | null, "texturedLines": boolean | null, "fullArt": boolean | null, "specialPattern": string | null } | null,
 "pokemonConditionObservation": { "cornerWhitening": string | null, "edgeWhitening": string | null, "creases": boolean | null, "scratches": boolean | null, "heavyWear": boolean | null } | null.`;
 
+const SPORTS_METADATA_PROMPT = `SPORTS METADATA MODULE (apply when gameSlug="sports"; otherwise return sportsMetadata as null):
+Return these extra keys in the same JSON object:
+"sportsMetadata": {
+  "player_name": string | null,
+  "sport": string | null,
+  "team": string | null,
+  "brand": string | null,
+  "set_name": string | null,
+  "year": number | null,
+  "card_number": string | null,
+  "parallel_color": string | null,
+  "serial_number": string | null,
+  "is_rookie": boolean | null,
+  "is_autograph": boolean | null,
+  "is_graded": boolean | null,
+  "slab_company": string | null,
+  "slab_grade": string | null
+} | null.`;
+
 export function buildVisionExtractionPrompt(
   gameHint?: string | null,
   languageHint?: string | null
 ): string {
   const parts = [BASE_EXTRACTION_PROMPT, POKEMON_IDENTIFICATION_MODULE_PROMPT];
   const normalizedHint = normalizeGameSlug(gameHint);
-  const profile = getGameRecognitionProfile(normalizedHint);
+  const configHint = getGameConfig(gameHint ?? normalizedHint);
+  const profile = getGameRecognitionProfile(normalizedHint ?? configHint?.id);
 
   if (profile) {
     parts.push(`Active Game Adapter (${profile.displayName}):\n${profile.visionGuidance}`);
-  } else {
+  } else if (!configHint) {
     parts.push("Game-Specific Rules (apply ONLY the block matching your detected gameSlug):");
     for (const p of Object.values(GAME_RECOGNITION_PROFILES)) {
       parts.push(p.visionGuidance);
     }
+  }
+
+  if (configHint) {
+    parts.push(
+      `Active Game Config (${configHint.displayName}):\n${configHint.extractionRules}`
+    );
+  } else {
+    parts.push(
+      "Game ROI & Strict Enum Rules (apply ONLY the block matching your detected gameSlug):"
+    );
+    for (const config of GAME_CONFIG_LIST) {
+      parts.push(config.extractionRules);
+    }
+  }
+
+  if (!configHint || configHint.id === "sports") {
+    parts.push(SPORTS_METADATA_PROMPT);
   }
 
   if (gameHint) {
@@ -205,6 +244,22 @@ interface RawVisionJson {
     scratches?: boolean | null;
     heavyWear?: boolean | null;
   } | null;
+  sportsMetadata?: {
+    player_name?: string | null;
+    sport?: string | null;
+    team?: string | null;
+    brand?: string | null;
+    set_name?: string | null;
+    year?: number | string | null;
+    card_number?: string | null;
+    parallel_color?: string | null;
+    serial_number?: string | null;
+    is_rookie?: boolean | null;
+    is_autograph?: boolean | null;
+    is_graded?: boolean | null;
+    slab_company?: string | null;
+    slab_grade?: string | null;
+  } | null;
 }
 
 function parseNullableBool(value: unknown): boolean | null {
@@ -228,6 +283,32 @@ function parseSymbolCount(value: unknown): number | null {
     if (/\b(three|triple)\b/i.test(value)) return 3;
   }
   return null;
+}
+
+function parseSportsMetadata(parsed: RawVisionJson): SportsMetadata | null {
+  const raw = parsed.sportsMetadata;
+  if (!raw || typeof raw !== "object") return null;
+  const yearRaw = Number(raw.year);
+  const year =
+    Number.isInteger(yearRaw) && yearRaw >= 1900 && yearRaw <= 2035
+      ? yearRaw
+      : null;
+  return {
+    player_name: parseNullableString(raw.player_name),
+    sport: parseNullableString(raw.sport),
+    team: parseNullableString(raw.team),
+    brand: parseNullableString(raw.brand),
+    set_name: parseNullableString(raw.set_name),
+    year,
+    card_number: parseNullableString(raw.card_number),
+    parallel_color: parseNullableString(raw.parallel_color),
+    serial_number: parseNullableString(raw.serial_number),
+    is_rookie: parseNullableBool(raw.is_rookie),
+    is_autograph: parseNullableBool(raw.is_autograph),
+    is_graded: parseNullableBool(raw.is_graded),
+    slab_company: parseNullableString(raw.slab_company),
+    slab_grade: parseNullableString(raw.slab_grade),
+  };
 }
 
 function parsePokemonObservations(parsed: RawVisionJson): PokemonObservations | null {
@@ -395,7 +476,10 @@ function parseVisionJson(
   });
 
   const rawCardName =
-    parsed.cardName?.trim() || localOcr?.nameCandidate || null;
+    parsed.cardName?.trim() ||
+    parsed.sportsMetadata?.player_name?.trim() ||
+    localOcr?.nameCandidate ||
+    null;
   const resolvedCardName = rawCardName
     ? rawCardName
         .replace(/[\u2018\u2019\u2032]/g, "'")
@@ -497,6 +581,7 @@ function parseVisionJson(
       usedEnlargedCrops,
     },
     pokemonObservations: parsePokemonObservations(parsed),
+    sportsMetadata: parseSportsMetadata(parsed),
     foilCues: {
       artworkFoil:
         typeof parsed.foilRegions?.artworkFoil === "boolean"
@@ -628,11 +713,18 @@ async function callGeminiOnce(
   };
 }
 
+export interface VisionGameCrop {
+  name: string;
+  label: string;
+  base64: string;
+}
+
 interface VisionCropInput {
   headerCropBase64?: string | null;
   footerCropBase64?: string | null;
   midRightSymbolCropBase64?: string | null;
   pokemonCrops?: PokemonRoiCropImages | null;
+  gameCrops?: VisionGameCrop[] | null;
 }
 
 function buildVisionExtraCrops(
@@ -670,6 +762,14 @@ function buildVisionExtraCrops(
       mimeType: "image/jpeg",
     });
   }
+  for (const crop of input.gameCrops ?? []) {
+    if (!crop.base64) continue;
+    crops.push({
+      label: crop.label || crop.name,
+      base64: crop.base64,
+      mimeType: "image/jpeg",
+    });
+  }
   if (input.headerCropBase64) {
     crops.push({
       label: "Enlarged top title strip (card name, subtitle/version, DFC icon):",
@@ -704,6 +804,7 @@ export async function extractCardWithVision(input: {
   footerCropBase64?: string | null;
   midRightSymbolCropBase64?: string | null;
   pokemonCrops?: PokemonRoiCropImages | null;
+  gameCrops?: VisionGameCrop[] | null;
   preprocessQuality?: ImageQualityMetrics | null;
   gameHint?: string | null;
   languageHint?: string | null;

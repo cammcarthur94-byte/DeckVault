@@ -244,7 +244,8 @@ async function extractEnhancedCrop(
  * 5. PII-free diagnostics with original/recognition SHA-256 hashes
  */
 export async function preprocessCardImageForRecognition(
-  inputBuffer: Buffer
+  inputBuffer: Buffer,
+  options?: { skipGameRois?: boolean }
 ): Promise<PreprocessedCardImage> {
   const originalSha256 = sha256Hex(inputBuffer);
   const originalBytes = inputBuffer.length;
@@ -365,7 +366,10 @@ export async function preprocessCardImageForRecognition(
     ]);
 
   // 6. Pokémon-specific ROI crops from the same dewarped, upright card frame.
-  const pokemonCrops = await cropPokemonRois(recognition.data);
+  // The scan pipeline defers game-specific crops until after the Step 0 router.
+  const pokemonCrops = options?.skipGameRois
+    ? null
+    : await cropPokemonRois(recognition.data);
 
   return {
     normalizedBuffer: analysisBuffer,

@@ -18,7 +18,7 @@ import {
 } from "@/lib/scanning/session-policy";
 import { SUPPORTED_GAME_SLUGS } from "@/lib/config/games";
 import type { RecognitionDecision } from "@/lib/scanning/types";
-import { attachPokemonIdentification } from "@/lib/scanning/pokemon-recognition";
+import { attachCardIdentification } from "@/lib/scanning/game-identification";
 import { enforceRateLimit } from "@/lib/api/rate-limit-guard";
 import {
   consumeScanUsage,
@@ -440,9 +440,10 @@ export async function POST(
 
   if (tenant.user?.preferences.conditionMode === "manual_confirmation") {
     decision.conditionEstimate = "review_required";
-    attachPokemonIdentification(decision);
+    attachCardIdentification(decision);
   }
 
+  const identification = decision.cardIdentification ?? null;
   const pokemon = decision.pokemonIdentification ?? null;
 
   await persistRecognitionResult(supabase, {
@@ -461,21 +462,29 @@ export async function POST(
       candidateCount: decision.candidates.length,
       processingTimeMs: decision.processingTimeMs ?? null,
       requestId,
+      cardIdentification: identification,
       pokemonIdentification: pokemon,
-      ...(pokemon
+      ...(identification
         ? {
-            game: pokemon.game,
-            name: pokemon.name,
-            card_number: pokemon.card_number,
-            set: pokemon.set,
-            set_code: pokemon.set_code,
-            rarity: pokemon.rarity,
-            year: pokemon.year,
-            finish: pokemon.finish,
-            condition: pokemon.condition,
-            confidence_score: pokemon.confidence_score,
-            needs_manual_review: pokemon.needs_manual_review,
-            review_reason: pokemon.review_reason,
+            game: identification.game,
+            name: identification.name,
+            card_number: identification.card_number,
+            set: identification.set,
+            set_code: identification.set_code,
+            rarity: identification.rarity,
+            year: identification.year,
+            finish: identification.finish,
+            condition: identification.condition,
+            confidence_score: identification.confidence_score,
+            needs_manual_review: identification.needs_manual_review,
+            review_reason: identification.review_reason,
+            top_candidates: identification.top_candidates,
+            ...(identification.sports_metadata
+              ? { sports_metadata: identification.sports_metadata }
+              : {}),
+            ...(identification.sub_game
+              ? { sub_game: identification.sub_game }
+              : {}),
           }
         : {}),
     },

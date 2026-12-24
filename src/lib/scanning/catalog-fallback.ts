@@ -20,19 +20,28 @@ export interface CatalogFallbackResult {
   tier: CatalogFallbackTier;
 }
 
-/** Normalizes a collector number for matching: strips leading zeros and "#". */
+/**
+ * Normalizes a collector number for matching: strips punctuation differences,
+ * "#", and leading zeros in every numeric token (OGN 042/298 == OGN-042/298).
+ */
 export function normalizeCardNumberForMatch(
   value: string | null | undefined
 ): string {
-  const raw = (value ?? "")
-    .trim()
-    .toLowerCase()
-    .replace(/\s+/g, "")
-    .replace(/^#/, "");
+  const raw = (value ?? "").trim().toLowerCase().replace(/#/g, "");
   if (!raw) return "";
   return raw
     .split("/")
-    .map((part) => part.replace(/^0+(?=\d)/, ""))
+    .map((part) =>
+      part
+        .replace(/[^a-z0-9]+/g, " ")
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean)
+        .map((token) =>
+          token.replace(/\d+/g, (digits) => digits.replace(/^0+(?=\d)/, ""))
+        )
+        .join("")
+    )
     .join("/");
 }
 
@@ -184,7 +193,7 @@ export async function findTier1Cards(params: {
 }
 
 /**
- * Tier 2: match on card_name + card_number denominator across all sets.
+ * Tier 2: match on card_name + card_number (or collector denominator) across sets.
  * Fixes cases where the set symbol or set code was misread.
  */
 export async function findTier2Cards(params: {
@@ -193,33 +202,60 @@ export async function findTier2Cards(params: {
   existingCards?: CatalogCardResult[];
 }): Promise<{ cards: CatalogCardResult[]; provider: string }> {
   const { extraction, gameSlug } = params;
-  const name = extraction.cardName?.trim() || "";
+  const isSports = gameSlug === "sports";
+  const name = isSports
+    ? extraction.sportsMetadata?.player_name?.trim() ||
+      extraction.cardName?.trim() ||
+      ""
+    : extraction.cardName?.trim() || "";
+  const normalizedNumber = normalizeCardNumberForMatch(extraction.cardNumber);
   const denominator = cardNumberDenominator(extraction.cardNumber);
-  if (!name || !denominator) return { cards: [], provider: "none" };
+  if (!name || (!normalizedNumber && denominator === null)) {
+    return { cards: [], provider: "none" };
+  }
 
-  const matches = (c: CatalogCardResult) =>
-    cardNumberDenominator(c.cardNumber) === denominator &&
-    nameSimilarity(name, c.cardName) >= 0.5;
+  const matches = (c: CatalogCardResult) => {
+    const cardName = isSports
+      ? typeof c.metadata?.playerName === "string"
+        ? c.metadata.playerName
+        : c.cardName
+      : c.cardName;
+    if (nameSimilarity(name, cardName) < 0.5) return false;
+    const cardNumber = normalizeCardNumberForMatch(c.cardNumber);
+    const numberMatch =
+      Boolean(normalizedNumber) && cardNumber === normalizedNumber;
+    const denominatorMatch =
+      denominator !== null && cardNumberDenominator(c.cardNumber) === denominator;
+    return numberMatch || denominatorMatch;
+  };
 
   const found: CatalogCardResult[] = (params.existingCards ?? []).filter(matches);
   let provider = "none";
 
   if (found.length === 0) {
-    const attempts: CatalogSearchParams[] = [
-      {
+    const attempts: CatalogSearchParams[] = [];
+    if (normalizedNumber) {
+      attempts.push({
         gameSlug,
         query: name,
+        cardNumber: normalizedNumber,
         language: extraction.language ?? undefined,
         limit: 50,
-      },
-      {
-        gameSlug,
-        query: name,
-        fuzzy: true,
-        language: extraction.language ?? undefined,
-        limit: 50,
-      },
-    ];
+      });
+    }
+    attempts.push({
+      gameSlug,
+      query: name,
+      language: extraction.language ?? undefined,
+      limit: 50,
+    });
+    attempts.push({
+      gameSlug,
+      query: name,
+      fuzzy: true,
+      language: extraction.language ?? undefined,
+      limit: 50,
+    });
     for (const attempt of attempts) {
       const res = await searchCatalogByGame(attempt);
       if (res.providerStatus === "ok" && res.provider !== "none") {
@@ -232,7 +268,7 @@ export async function findTier2Cards(params: {
     }
   }
 
-  // If multiple sets share the denominator, keep the strongest name matches first.
+  // If multiple sets share the number/denominator, keep the strongest name matches first.
   const cards = dedupeCards(found)
     .sort(
       (a, b) =>
@@ -243,8 +279,8 @@ export async function findTier2Cards(params: {
 }
 
 /**
- * Tier 3: fuzzy match on card_name + HP or set_name, returning up to 3
- * candidates for one-click confirmation.
+ * Tier 3: fuzzy match on card_name + set_name, returning up to 3 candidates.
+ * Sports uses player_name + year + brand instead of TCG set names.
  */
 export async function findTier3Cards(params: {
   extraction: VisionExtractionResult;
@@ -252,10 +288,17 @@ export async function findTier3Cards(params: {
   setName: string | null;
 }): Promise<{ cards: CatalogCardResult[]; provider: string }> {
   const { extraction, gameSlug, setName } = params;
-  const name = extraction.cardName?.trim() || "";
+  const isSports = gameSlug === "sports";
+  const sportsName = extraction.sportsMetadata?.player_name?.trim() || "";
+  const name = isSports
+    ? sportsName || extraction.cardName?.trim() || ""
+    : extraction.cardName?.trim() || "";
   if (!name) return { cards: [], provider: "none" };
 
   const extractedHp = hpDigits(extraction.hp);
+  const sportsYear =
+    extraction.sportsMetadata?.year ?? extraction.copyrightYear ?? null;
+  const sportsBrand = extraction.sportsMetadata?.brand?.trim() || null;
   const attempts: CatalogSearchParams[] = [];
   if (setName?.trim()) {
     attempts.push({
@@ -290,12 +333,39 @@ export async function findTier3Cards(params: {
       provider = res.provider;
     }
     for (const c of res.cards) {
+      if (isSports) {
+        const cardPlayer =
+          typeof c.metadata?.playerName === "string"
+            ? c.metadata.playerName
+            : c.cardName;
+        const nameSim = nameSimilarity(name, cardPlayer);
+        if (nameSim < 0.34) continue;
+        const cardYear =
+          c.releaseYear ??
+          (typeof c.metadata?.year === "number" ? c.metadata.year : null);
+        const yearMatch = Boolean(
+          sportsYear && cardYear && Math.abs(sportsYear - cardYear) <= 1
+        );
+        const cardBrand =
+          typeof c.metadata?.brand === "string"
+            ? c.metadata.brand
+            : c.setName;
+        const brandSim = sportsBrand ? nameSimilarity(sportsBrand, cardBrand) : 0;
+        const composite = nameSim * 0.65 + (yearMatch ? 0.2 : 0) + brandSim * 0.15;
+        const key = `${c.externalProvider}:${c.externalId}:${c.finish ?? ""}`;
+        const previous = scored.get(key);
+        if (!previous || composite > previous.score) {
+          scored.set(key, { card: c, score: composite });
+        }
+        continue;
+      }
+
       const nameSim = nameSimilarity(name, c.cardName);
       if (nameSim < 0.34) continue;
       const cardHp = hpDigits(c.metadata?.hp);
       const hpMatch = Boolean(extractedHp && cardHp && extractedHp === cardHp);
       const setSim = setName ? nameSimilarity(setName, c.setName) : 0;
-      const composite = nameSim * 0.7 + (hpMatch ? 0.2 : 0) + setSim * 0.1;
+      const composite = nameSim * 0.6 + setSim * 0.25 + (hpMatch ? 0.15 : 0);
       const key = `${c.externalProvider}:${c.externalId}:${c.finish ?? ""}`;
       const previous = scored.get(key);
       if (!previous || composite > previous.score) {
@@ -407,7 +477,7 @@ export async function runThreeTierCatalogFallback(params: {
       extraction,
       cards: tier2.cards,
       provider,
-      reason: `Tier 2 fallback: matched card name + collector total /${denominator ?? "?"} across sets — confirm the set.`,
+      reason: `Tier 2 fallback: matched card name + collector number ${denominator ? `/${denominator}` : extraction.cardNumber ?? ""} across sets — confirm the set.`,
       conditionEstimate: params.conditionEstimate,
       maxCandidates: 3,
     });
