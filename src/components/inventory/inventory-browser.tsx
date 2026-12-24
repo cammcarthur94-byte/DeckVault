@@ -28,6 +28,7 @@ import {
   Save,
   Search,
   SlidersHorizontal,
+  Trash2,
   X,
 } from "lucide-react";
 import {
@@ -179,6 +180,7 @@ interface InventoryBrowserProps {
   onLocations: (row: InventoryRow) => void;
   onHistory: (row: InventoryRow) => void;
   onBulkEdit: () => void;
+  onBulkDelete: () => void;
   onCombine: () => void;
   onBulkMove: (locationId: string) => Promise<void> | void;
   onExportSelected: () => void;
@@ -266,6 +268,7 @@ export function InventoryBrowser({
   onLocations,
   onHistory,
   onBulkEdit,
+  onBulkDelete,
   onCombine,
   onBulkMove,
   onExportSelected,
@@ -2035,6 +2038,15 @@ export function InventoryBrowser({
                 <Button size="xs" variant="outline" onClick={onExportSelected}>
                   <Download className="mr-1 h-3 w-3" />
                   Export Selected
+                </Button>
+                <Button
+                  size="xs"
+                  variant="destructive"
+                  onClick={onBulkDelete}
+                  disabled={bulkBusy}
+                >
+                  <Trash2 className="mr-1 h-3 w-3" />
+                  Delete Inventory
                 </Button>
               </div>
             </div>

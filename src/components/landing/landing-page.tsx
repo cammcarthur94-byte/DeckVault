@@ -4,6 +4,8 @@ import { SUPPORTED_GAMES } from "@/lib/config/games";
 import { LandingNavbar } from "@/components/landing/landing-navbar";
 import { VaultSpecShowcase } from "@/components/landing/vault-spec-showcase";
 import { MarketplacesSection } from "@/components/landing/marketplaces-section";
+import { BookDemoSection } from "@/components/landing/book-demo-section";
+import { PricingSection } from "@/components/landing/pricing-section";
 import { GameIcon } from "@/components/landing/game-icon";
 
 interface LandingPageProps {
@@ -232,6 +234,12 @@ export function LandingPage({ isAuthenticated }: LandingPageProps) {
           </div>
         </section>
 
+        {/* CHAPTER 05 — BOOK A DEMO */}
+        <BookDemoSection />
+
+        {/* CHAPTER 06 — PRICING */}
+        <PricingSection isAuthenticated={isAuthenticated} />
+
         {/* CLOSING KEYNOTE FINALE */}
         <section className="relative overflow-hidden border-t border-white/[0.08] bg-black py-32 sm:py-40">
           <div
@@ -287,6 +295,12 @@ export function LandingPage({ isAuthenticated }: LandingPageProps) {
             </a>
             <a href="#marketplaces" className="transition-colors hover:text-white">
               Marketplaces
+            </a>
+            <a href="#book-demo" className="transition-colors hover:text-white">
+              Book a Demo
+            </a>
+            <a href="#pricing" className="transition-colors hover:text-white">
+              Pricing
             </a>
             <Link
               href="/privacy"

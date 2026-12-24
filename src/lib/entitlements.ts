@@ -12,6 +12,9 @@ export interface BusinessEntitlement {
   billingProvider: string | null;
   billingSubscriptionId: string | null;
   currentPeriodEnd: string | null;
+  billingInterval: string | null;
+  trialEndsAt: string | null;
+  trialExpired: boolean;
   source: "database" | "default";
   migrationPending?: boolean;
 }
@@ -25,6 +28,7 @@ export interface ScanUsageSummary {
   userUsed?: number | null;
   quota: number | null;
   remaining: number | null;
+  bonusCredits: number;
   quotaExceeded: boolean;
   plan: BusinessEntitlement;
 }
@@ -98,6 +102,9 @@ export function defaultEntitlement(
     billingProvider: null,
     billingSubscriptionId: null,
     currentPeriodEnd: null,
+    billingInterval: null,
+    trialEndsAt: null,
+    trialExpired: false,
     source: "default",
     migrationPending,
   };
@@ -138,6 +145,12 @@ export async function getBusinessEntitlement(
   }
 
   const status = String(data.status || "active");
+  const trialEndsAt = data.trial_ends_at ? String(data.trial_ends_at) : null;
+  const trialEndsMs = trialEndsAt ? new Date(trialEndsAt).getTime() : NaN;
+  const trialExpired =
+    status === "trialing" &&
+    Number.isFinite(trialEndsMs) &&
+    trialEndsMs <= Date.now();
   return {
     entitlement: {
       businessId: String(data.business_id),
@@ -159,13 +172,22 @@ export async function getBusinessEntitlement(
         ? String(data.billing_subscription_id)
         : null,
       currentPeriodEnd: data.current_period_end ? String(data.current_period_end) : null,
+      billingInterval: data.billing_interval ? String(data.billing_interval) : null,
+      trialEndsAt,
+      trialExpired,
       source: "database",
     },
   };
 }
 
 export function effectiveMonthlyScanQuota(entitlement: BusinessEntitlement): number | null {
-  if (entitlement.status === "suspended" || entitlement.status === "canceled") return 0;
+  if (
+    entitlement.status === "suspended" ||
+    entitlement.status === "canceled" ||
+    entitlement.trialExpired
+  ) {
+    return 0;
+  }
   // Only the explicit unlimited flag means unlimited. Missing quota data falls
   // back to the configured default quota so it can never unlock scans.
   if (entitlement.unlimitedScans) return null;
@@ -230,6 +252,28 @@ export async function getScanUsageSummary(
       ? userResult.count
       : null;
 
+  // Bonus scan credits: rollover top-up packs and Test Drive packs.
+  // Missing table (migration 0035 not applied yet) is treated as zero credits.
+  let bonusCredits = 0;
+  try {
+    const { data: creditRows, error: creditError } = await supabase
+      .from("scan_credit_grants")
+      .select("scans_remaining, expires_at")
+      .eq("business_id", params.businessId)
+      .gt("scans_remaining", 0);
+    if (!creditError && Array.isArray(creditRows)) {
+      const nowMs = (params.now ?? new Date()).getTime();
+      bonusCredits = creditRows.reduce((sum, row) => {
+        const expires = (row as { expires_at?: string | null }).expires_at;
+        if (expires && new Date(String(expires)).getTime() <= nowMs) return sum;
+        const remaining = Number((row as { scans_remaining?: number }).scans_remaining ?? 0);
+        return sum + (Number.isFinite(remaining) && remaining > 0 ? remaining : 0);
+      }, 0);
+    }
+  } catch {
+    bonusCredits = 0;
+  }
+
   return {
     summary: {
       businessId: params.businessId,
@@ -239,8 +283,10 @@ export async function getScanUsageSummary(
       used,
       userUsed,
       quota,
-      remaining: quota === null ? null : Math.max(0, quota - used),
-      quotaExceeded: quota !== null && used >= quota,
+      remaining:
+        quota === null ? null : Math.max(0, quota - used) + bonusCredits,
+      bonusCredits,
+      quotaExceeded: quota !== null && used >= quota && bonusCredits === 0,
       plan: { ...entitlement, migrationPending },
     },
     ...(warning ? { error: warning } : {}),
@@ -263,7 +309,9 @@ export async function checkMarketplaceConnectionAllowance(
     params.businessId
   );
   const statusLimit =
-    entitlement.status === "suspended" || entitlement.status === "canceled"
+    entitlement.status === "suspended" ||
+    entitlement.status === "canceled" ||
+    entitlement.trialExpired
       ? 0
       : entitlement.maxConnectedMarketplaces;
 

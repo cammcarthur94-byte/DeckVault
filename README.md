@@ -38,6 +38,9 @@ Set these names in `.env.local`:
 - `NEXT_PUBLIC_ENABLE_GOOGLE_AUTH` — set to `false` to hide Google sign-in
 - `NEXT_PUBLIC_ENABLE_APPLE_AUTH` — set to `false` to hide Apple sign-in
 - `NEXT_PUBLIC_SUPPORT_EMAIL` — optional support contact shown in Help & Support (default `support@deckledger.app`)
+- `NEXT_PUBLIC_DEMO_BOOKING_URL` — optional public Calendly event link for the landing page "Book a Demo" calendar (for example `https://calendly.com/your-name/deckledger-demo`). Set the event to 45–60 minutes and connect Google, Outlook, or Exchange in Calendly so only open slots show.
+- `STRIPE_SECRET_KEY` — optional Stripe secret key. Checkout, the customer portal, and plan/credit changes stay inactive until it is set.
+- `STRIPE_WEBHOOK_SECRET` — Stripe webhook signing secret for `/api/billing/webhook` (subscribe to `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, and `invoice.payment_failed`).
 
 **Catalog and scanning**
 

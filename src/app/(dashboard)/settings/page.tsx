@@ -17,6 +17,7 @@ import {
   getScanUsageSummary,
   type ScanUsageSummary,
 } from "@/lib/entitlements";
+import { isStripeCheckoutConfigured } from "@/lib/billing/stripe";
 
 export const metadata = {
   title: "Settings",
@@ -85,6 +86,7 @@ async function SettingsContent() {
               userUsed: 0,
               quota: defaultEntitlement(businessId).monthlyScanQuota,
               remaining: defaultEntitlement(businessId).monthlyScanQuota,
+              bonusCredits: 0,
               quotaExceeded: false,
               plan: defaultEntitlement(businessId),
             } satisfies ScanUsageSummary,
@@ -232,6 +234,7 @@ async function SettingsContent() {
       monthLabel={monthLabel}
       teamMembers={teamMembers}
       privacyRequests={privacyRequests}
+      billingAvailable={isStripeCheckoutConfigured()}
     />
   );
 }

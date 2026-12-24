@@ -13,6 +13,8 @@ const NAV_LINKS = [
   { label: "Vault & Pricing", href: "#vault" },
   { label: "Marketplaces", href: "#marketplaces" },
   { label: "Games", href: "#games" },
+  { label: "Pricing", href: "#pricing" },
+  { label: "Book a Demo", href: "#book-demo" },
 ] as const;
 
 export function LandingNavbar({ isAuthenticated }: LandingNavbarProps) {

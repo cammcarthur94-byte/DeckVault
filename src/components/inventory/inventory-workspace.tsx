@@ -27,6 +27,10 @@ import { CsvImportDialog } from "@/components/inventory/csv-import-dialog";
 import { CombineCardsDialog } from "@/components/inventory/combine-cards-dialog";
 import { DuplicateManagementView } from "@/components/inventory/duplicate-management-view";
 import { BulkEditDialog } from "@/components/inventory/bulk-edit-dialog";
+import {
+  DeleteInventoryDialog,
+  type DeleteInventoryResult,
+} from "@/components/inventory/delete-inventory-dialog";
 import { LocationBreakdownDialog } from "@/components/inventory/location-breakdown-dialog";
 import { ActivityHistoryDialog } from "@/components/inventory/activity-history-dialog";
 import { InventoryBrowser } from "@/components/inventory/inventory-browser";
@@ -252,6 +256,7 @@ export function InventoryWorkspace({
   const [addOpen, setAddOpen] = useState(false);
   const [editItem, setEditItem] = useState<InventoryRow | null>(null);
   const [bulkEditOpen, setBulkEditOpen] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
   const [locationDialogItem, setLocationDialogItem] = useState<InventoryRow | null>(null);
   const [historyItem, setHistoryItem] = useState<InventoryRow | null>(null);
   const [movements, setMovements] = useState<MovementRow[]>([]);
@@ -539,6 +544,31 @@ export function InventoryWorkspace({
     } finally {
       setSaving(false);
     }
+  }
+
+  async function handleBulkDelete(result: DeleteInventoryResult) {
+    setDeleteOpen(false);
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const id of result.deletedIds) next.delete(id);
+      return next;
+    });
+    const deletedText = `Deleted ${result.deletedCount} item(s) from inventory${
+      result.listingsEnded > 0
+        ? ` and took down ${result.listingsEnded} marketplace listing(s)`
+        : ""
+    }.`;
+    if (result.failed.length > 0) {
+      const failedText = result.failed
+        .map((f) => `${f.sku || "Item"}: ${f.error}`)
+        .join(" · ");
+      setInfo(`${deletedText}`);
+      setError(`Some items were not deleted. ${failedText}`);
+    } else {
+      setError(null);
+      setInfo(deletedText);
+    }
+    await fetchInventory();
   }
 
   async function handleBulkMove(targetLocationId: string) {
@@ -891,6 +921,7 @@ export function InventoryWorkspace({
         onLocations={setLocationDialogItem}
         onHistory={setHistoryItem}
         onBulkEdit={() => setBulkEditOpen(true)}
+        onBulkDelete={() => setDeleteOpen(true)}
         onCombine={() => setMergeItemIds(Array.from(selectedIds))}
         onBulkMove={(locationId) => void handleBulkMove(locationId)}
         onExportSelected={() => void handleExportCsv("selected")}
@@ -1343,6 +1374,29 @@ export function InventoryWorkspace({
           setInfo(`Updated ${count} inventory record(s).`);
           await fetchInventory();
         }}
+      />
+
+      <DeleteInventoryDialog
+        open={deleteOpen}
+        items={items
+          .filter((i) => selectedIds.has(i.id))
+          .map((i) => ({ id: i.id, sku: i.sku, card_name: i.card_name }))}
+        listedCount={
+          items.filter(
+            (i) =>
+              selectedIds.has(i.id) &&
+              ((i.marketplace_listings ?? []).some((l) =>
+                ["draft", "publishing", "active", "error"].includes(
+                  String(l.status ?? "")
+                )
+              ) ||
+                i.listing_status === "listed" ||
+                i.listing_status === "partially_listed" ||
+                i.listing_status === "draft")
+          ).length
+        }
+        onClose={() => setDeleteOpen(false)}
+        onDeleted={handleBulkDelete}
       />
 
       <LocationBreakdownDialog

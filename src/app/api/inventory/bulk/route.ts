@@ -2,8 +2,18 @@ import { revalidatePath } from "next/cache";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { getTenantContext } from "@/lib/tenant/context";
-import { canMutateOperationalData } from "@/lib/tenant/permissions";
+import {
+  canManageBusinessSettings,
+  canMutateOperationalData,
+} from "@/lib/tenant/permissions";
+import type { MarketplaceConnectionRecord } from "@/lib/marketplaces/types";
+import {
+  archiveRemoteListing,
+  hasRemoteListingReference,
+  type RemoteListingResult,
+} from "@/lib/marketplaces/listing-management";
 
 const bulkEditSchema = z.object({
   itemIds: z.array(z.string().uuid()).min(1).max(200),
@@ -26,6 +36,14 @@ const bulkEditSchema = z.object({
   confirmedIdentityChange: z.boolean().optional(),
   notes: z.string().max(200).optional(),
 });
+
+const bulkDeleteSchema = z.object({
+  itemIds: z.array(z.string().uuid()).min(1).max(200),
+});
+
+function asString(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
 
 export async function PATCH(request: Request) {
   const tenant = await getTenantContext();
@@ -241,5 +259,239 @@ export async function PATCH(request: Request) {
   return NextResponse.json({
     updatedCount: loadedItems.length,
     movedCount: hasLocationChange ? movements.length : 0,
+  });
+}
+
+export async function DELETE(request: Request) {
+  const tenant = await getTenantContext();
+  if (tenant.status !== "ready" || !tenant.activeBusiness || !tenant.user) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+  if (!canManageBusinessSettings(tenant.activeRole)) {
+    return NextResponse.json(
+      { error: "Admin or Owner role required to delete inventory." },
+      { status: 403 }
+    );
+  }
+
+  const body = await request.json().catch(() => null);
+  const parsed = bulkDeleteSchema.safeParse(body);
+  if (!parsed.success) {
+    return NextResponse.json(
+      { error: "Select at least one inventory item to delete." },
+      { status: 400 }
+    );
+  }
+
+  const supabase = await createSupabaseServerClient();
+  if (!supabase) {
+    return NextResponse.json({ error: "Supabase not configured." }, { status: 503 });
+  }
+  const admin = createSupabaseAdminClient() ?? supabase;
+  const businessId = tenant.activeBusiness.id;
+  const actorId = tenant.user.id;
+  const requestedIds = Array.from(new Set(parsed.data.itemIds));
+
+  const { data: itemRows, error: itemsErr } = await supabase
+    .from("inventory_items")
+    .select("id, sku, location_id, reserved_quantity, archived_at, merged_into_item_id")
+    .eq("business_id", businessId)
+    .in("id", requestedIds);
+  if (itemsErr) {
+    return NextResponse.json(
+      { error: itemsErr.message || "Failed to load selected items." },
+      { status: 500 }
+    );
+  }
+
+  type ItemRow = {
+    id: string;
+    sku: string;
+    location_id: string | null;
+    reserved_quantity: number | null;
+    archived_at: string | null;
+    merged_into_item_id: string | null;
+  };
+  const items = (itemRows ?? []) as ItemRow[];
+  const itemById = new Map(items.map((item) => [item.id, item]));
+
+  const { data: listingRows, error: listingsErr } = await supabase
+    .from("marketplace_listings")
+    .select("*, connection:marketplace_connections(*)")
+    .eq("business_id", businessId)
+    .in("inventory_item_id", items.map((item) => item.id))
+    .neq("status", "ended");
+  if (listingsErr) {
+    return NextResponse.json(
+      { error: listingsErr.message || "Failed to load marketplace listings." },
+      { status: 500 }
+    );
+  }
+
+  const listingsByItem = new Map<string, Array<Record<string, unknown>>>();
+  for (const listing of listingRows ?? []) {
+    const itemId = asString((listing as Record<string, unknown>).inventory_item_id);
+    if (!itemId) continue;
+    const list = listingsByItem.get(itemId) ?? [];
+    list.push(listing as Record<string, unknown>);
+    listingsByItem.set(itemId, list);
+  }
+
+  const deletedIds: string[] = [];
+  const failed: Array<{ itemId: string; sku: string; error: string }> = [];
+  let listingsEnded = 0;
+
+  for (const itemId of requestedIds) {
+    const item = itemById.get(itemId);
+    if (!item) {
+      failed.push({ itemId, sku: "", error: "Inventory item not found." });
+      continue;
+    }
+    if (item.archived_at || item.merged_into_item_id) {
+      failed.push({ itemId, sku: item.sku, error: "Item is already archived or combined." });
+      continue;
+    }
+    if (Number(item.reserved_quantity ?? 0) > 0) {
+      failed.push({
+        itemId,
+        sku: item.sku,
+        error: "Item has reserved stock for open orders. Clear the reservation first.",
+      });
+      continue;
+    }
+
+    const itemListings = listingsByItem.get(itemId) ?? [];
+    let itemError: string | null = null;
+    let itemListingsEnded = 0;
+
+    for (const listing of itemListings) {
+      const listingId = asString(listing.id);
+      if (!listingId) continue;
+      const status = asString(listing.status) || "draft";
+      if (status === "publishing") {
+        itemError = "A listing for this item is being published. Wait for it to finish, then try again.";
+        break;
+      }
+
+      const hasRemote = hasRemoteListingReference(listing);
+      if (hasRemote) {
+        const connectionRaw = listing.connection;
+        const connection = (Array.isArray(connectionRaw)
+          ? connectionRaw[0]
+          : connectionRaw) as MarketplaceConnectionRecord | null;
+        if (!connection) {
+          itemError =
+            "A marketplace connection is missing. End the listing in the marketplace, then try again.";
+          break;
+        }
+        let result: RemoteListingResult;
+        try {
+          result = await archiveRemoteListing(supabase, {
+            businessId,
+            connection,
+            listing,
+          });
+        } catch (error) {
+          result = {
+            ok: false,
+            error:
+              error instanceof Error
+                ? error.message
+                : "Marketplace listing takedown failed with an unexpected error.",
+          };
+        }
+        if (!result.ok) {
+          itemError = `${
+            connection.provider.toUpperCase()
+          } listing could not be taken down: ${
+            result.error || "the marketplace did not confirm the takedown."
+          }`;
+          break;
+        }
+      } else if (status === "active") {
+        itemError =
+          "An active listing has no marketplace reference. End it in the marketplace, then try again.";
+        break;
+      }
+
+      const nowIso = new Date().toISOString();
+      const { error: endErr } = await supabase
+        .from("marketplace_listings")
+        .update({
+          status: "ended",
+          quantity: 0,
+          ended_at: nowIso,
+          last_synced_at: nowIso,
+          last_error: null,
+        })
+        .eq("id", listingId)
+        .eq("business_id", businessId);
+      if (endErr) {
+        itemError = `Could not mark the listing as ended: ${endErr.message}`;
+        break;
+      }
+      itemListingsEnded += 1;
+    }
+
+    if (itemError) {
+      listingsEnded += itemListingsEnded;
+      failed.push({ itemId, sku: item.sku, error: itemError });
+      continue;
+    }
+
+    const nowIso = new Date().toISOString();
+    const { data: archivedRow, error: archiveErr } = await admin
+      .from("inventory_items")
+      .update({
+        archived_at: nowIso,
+        archived_by: actorId,
+        updated_at: nowIso,
+      })
+      .eq("id", itemId)
+      .eq("business_id", businessId)
+      .is("archived_at", null)
+      .select("id")
+      .maybeSingle();
+
+    if (archiveErr || !archivedRow) {
+      listingsEnded += itemListingsEnded;
+      failed.push({
+        itemId,
+        sku: item.sku,
+        error:
+          archiveErr?.message ||
+          "Listings were taken down, but the inventory item could not be deleted. Refresh and try again.",
+      });
+      continue;
+    }
+
+    await supabase.from("inventory_movements").insert({
+      business_id: businessId,
+      inventory_item_id: itemId,
+      from_location_id: item.location_id,
+      to_location_id: item.location_id,
+      quantity_delta: 0,
+      movement_type: "manual_adjustment",
+      notes:
+        itemListingsEnded > 0
+          ? `Inventory item deleted from inventory (${itemListingsEnded} marketplace listing(s) ended)`
+          : "Inventory item deleted from inventory",
+      performed_by: actorId,
+    });
+
+    deletedIds.push(itemId);
+    listingsEnded += itemListingsEnded;
+  }
+
+  revalidatePath("/inventory");
+  revalidatePath("/inventory/cleanup");
+  revalidatePath("/listings");
+  revalidatePath("/dashboard");
+
+  return NextResponse.json({
+    deletedCount: deletedIds.length,
+    deletedIds,
+    listingsEnded,
+    failed,
   });
 }

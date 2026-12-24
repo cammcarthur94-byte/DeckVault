@@ -87,6 +87,14 @@ import {
 import { SUPPORTED_GAMES } from "@/lib/config/games";
 import type { ScanUsageSummary } from "@/lib/entitlements";
 import {
+  PLAN_DEFINITIONS,
+  TEST_DRIVE_PACK,
+  TOP_UP_PACKS,
+  formatPlanPrice,
+  getPlanDefinition,
+  type BillingInterval,
+} from "@/lib/billing/plans";
+import {
   PrivacyRequestsSection,
   type ShopifyPrivacyRequestView,
 } from "@/components/settings/privacy-requests-section";
@@ -139,6 +147,7 @@ interface SettingsWorkspaceProps {
   monthLabel: string;
   teamMembers: TeamMember[];
   privacyRequests: ShopifyPrivacyRequestView[];
+  billingAvailable: boolean;
 }
 
 interface SectionMessage {
@@ -2116,14 +2125,83 @@ function BillingSection({
   connectedMarketplaces,
   monthLabel,
   memberCount,
+  billingAvailable,
+  canManageBusiness,
 }: {
   scanUsage: ScanUsageSummary;
   connectedMarketplaces: number;
   monthLabel: string;
   memberCount: number;
+  billingAvailable: boolean;
+  canManageBusiness: boolean;
 }) {
   const plan = scanUsage.plan;
   const billingConnected = Boolean(plan.billingProvider);
+  const [interval, setInterval] = useState<BillingInterval>("monthly");
+  const [checkoutBusy, setCheckoutBusy] = useState<string | null>(null);
+  const [billingError, setBillingError] = useState<string | null>(null);
+
+  async function postBilling(path: string, payload: Record<string, unknown>) {
+    setBillingError(null);
+    try {
+      const response = await fetch(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || typeof data.url !== "string") {
+        setBillingError(
+          typeof data.error === "string"
+            ? data.error
+            : "Could not start billing. Try again."
+        );
+        return null;
+      }
+      return data.url as string;
+    } catch {
+      setBillingError("Could not reach billing. Check your connection and try again.");
+      return null;
+    }
+  }
+
+  async function startCheckout(key: string, payload: Record<string, unknown>) {
+    setCheckoutBusy(key);
+    const url = await postBilling("/api/billing/checkout", payload);
+    if (url) {
+      window.location.assign(url);
+      return;
+    }
+    setCheckoutBusy(null);
+  }
+
+  async function openPortal() {
+    setCheckoutBusy("portal");
+    const url = await postBilling("/api/billing/portal", {});
+    if (url) {
+      window.location.assign(url);
+      return;
+    }
+    setCheckoutBusy(null);
+  }
+  const planDefinition = getPlanDefinition(plan.planKey);
+  const priceLabel = planDefinition
+    ? formatPlanPrice(
+        planDefinition,
+        (plan.billingInterval === "annual" ? "annual" : "monthly") as BillingInterval
+      )
+    : billingConnected
+      ? "Set by billing provider"
+      : "Not configured";
+  const trialEndsLabel =
+    plan.status === "trialing" && plan.trialEndsAt
+      ? new Date(plan.trialEndsAt).toLocaleDateString("en-US", {
+          month: "short",
+          day: "numeric",
+          year: "numeric",
+          timeZone: "UTC",
+        })
+      : null;
   const resetsLabel = (() => {
     const date = new Date(scanUsage.resetsAt);
     if (Number.isNaN(date.getTime())) return "Next month";
@@ -2148,6 +2226,33 @@ function BillingSection({
     : billingConnected
       ? "Managed by billing provider"
       : "No paid subscription";
+  const billingRows: Array<[string, string]> = [
+    ["Monthly Price", priceLabel],
+    ["Monthly AI Scan Allowance", formatQuotaValue(scanUsage.quota)],
+    [
+      "Bonus Scan Credits",
+      scanUsage.bonusCredits > 0
+        ? scanUsage.bonusCredits.toLocaleString()
+        : "None",
+    ],
+    ["Scans Remaining", formatQuotaValue(scanUsage.remaining)],
+    [
+      "Connected Marketplace Allowance",
+      plan.maxConnectedMarketplaces === null
+        ? "Unlimited"
+        : `${connectedMarketplaces.toLocaleString()} / ${plan.maxConnectedMarketplaces.toLocaleString()}`,
+    ],
+    ...(trialEndsLabel ? [["Trial Ends", trialEndsLabel] as [string, string]] : []),
+    ["Subscription Renewal Date", renewalLabel],
+    [
+      "Billing Status",
+      billingConnected
+        ? plan.status.replace(/_/g, " ")
+        : plan.status === "trialing"
+          ? "7-day trial"
+          : "Not connected",
+    ],
+  ];
 
   return (
     <div className="space-y-3">
@@ -2158,9 +2263,11 @@ function BillingSection({
             {billingConnected ? "Plan and usage" : "Billing is not connected"}
           </CardTitle>
           <CardDescription className="text-[11px]">
-            {billingConnected
-              ? "Usage limits are enforced on the server for this workspace plan. Contact billing support to change plans."
-              : "This workspace is not connected to a paid billing provider. Scan usage is still tracked and limited by the workspace plan configuration."}
+            {billingAvailable
+              ? "Choose a plan or add scan credits below. Use Manage billing to change or cancel a subscription."
+              : billingConnected
+                ? "Usage limits are enforced on the server for this workspace plan. Contact billing support to change plans."
+                : "This workspace is not connected to a paid billing provider. Scan usage is still tracked and limited by the workspace plan configuration."}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3 px-4 pb-4 pt-0">
@@ -2184,6 +2291,9 @@ function BillingSection({
                 {typeof scanUsage.userUsed === "number"
                   ? ` · ${scanUsage.userUsed.toLocaleString()} by you`
                   : ""}
+                {scanUsage.bonusCredits > 0
+                  ? ` · +${scanUsage.bonusCredits.toLocaleString()} bonus`
+                  : ""}
               </p>
             </div>
             <div className="rounded-md border p-2.5">
@@ -2205,19 +2315,7 @@ function BillingSection({
           </div>
 
           <div className="grid gap-x-6 gap-y-2 border-t pt-3 text-[11px] sm:grid-cols-2">
-            {[
-              ["Monthly Price", billingConnected ? "Set by billing provider" : "Not configured"],
-              ["Monthly AI Scan Allowance", formatQuotaValue(scanUsage.quota)],
-              ["Scans Remaining", formatQuotaValue(scanUsage.remaining)],
-              [
-                "Connected Marketplace Allowance",
-                plan.maxConnectedMarketplaces === null
-                  ? "Unlimited"
-                  : `${connectedMarketplaces.toLocaleString()} / ${plan.maxConnectedMarketplaces.toLocaleString()}`,
-              ],
-              ["Subscription Renewal Date", renewalLabel],
-              ["Billing Status", billingConnected ? plan.status.replace(/_/g, " ") : "Not connected"],
-            ].map(([label, value]) => (
+            {billingRows.map(([label, value]) => (
               <div
                 key={label}
                 className="flex items-center justify-between gap-3 border-b pb-1.5"
@@ -2256,6 +2354,170 @@ function BillingSection({
                 : "Plan selection, subscription management, billing history, and payment methods are unavailable until a billing provider is configured. No charges can be created from DeckLedger."}
             </AlertDescription>
           </Alert>
+
+          <div className="border-t pt-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-[11px] font-medium">Available Plans</p>
+              {billingAvailable && canManageBusiness && (billingConnected || plan.status === "trialing") ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={checkoutBusy !== null}
+                  onClick={openPortal}
+                >
+                  {checkoutBusy === "portal" ? (
+                    <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                  ) : null}
+                  Manage billing
+                </Button>
+              ) : null}
+            </div>
+
+            {billingAvailable && canManageBusiness ? (
+              <div className="mt-2 inline-flex items-center gap-1 rounded-full border p-0.5 text-[11px]">
+                {(["monthly", "annual"] as const).map((option) => (
+                  <button
+                    key={option}
+                    type="button"
+                    onClick={() => setInterval(option)}
+                    className={
+                      interval === option
+                        ? "rounded-full bg-primary px-3 py-1 font-medium text-primary-foreground"
+                        : "rounded-full px-3 py-1 text-muted-foreground hover:text-foreground"
+                    }
+                  >
+                    {option === "monthly" ? "Monthly" : "Annual (save 20%)"}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+
+            {billingError ? (
+              <Alert className="mt-2 border-amber-300 py-2">
+                <AlertTriangle className="h-4 w-4" />
+                <AlertDescription className="text-[11px]">
+                  {billingError}
+                </AlertDescription>
+              </Alert>
+            ) : null}
+
+            <div className="mt-2 grid gap-2 sm:grid-cols-3">
+              {PLAN_DEFINITIONS.map((definition) => {
+                const current = definition.key === plan.planKey;
+                return (
+                  <div
+                    key={definition.key}
+                    className={
+                      current
+                        ? "rounded-md border border-primary/60 bg-primary/5 p-3"
+                        : "rounded-md border p-3"
+                    }
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-semibold">{definition.name}</p>
+                      {current ? (
+                        <Badge variant="secondary" className="text-[10px]">
+                          Current
+                        </Badge>
+                      ) : null}
+                    </div>
+                    <p className="mt-1 text-[11px] font-medium">
+                      ${definition.monthlyPrice}/mo
+                    </p>
+                    <p className="text-[10px] text-muted-foreground">
+                      ${definition.annualMonthlyPrice.toFixed(2)}/mo billed annually
+                    </p>
+                    <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">
+                      {definition.monthlyScanQuota.toLocaleString()} scans/mo ·{" "}
+                      {definition.inventoryLimit === null
+                        ? "Unlimited inventory"
+                        : `${definition.inventoryLimit.toLocaleString()} cards`}{" "}
+                      ·{" "}
+                      {definition.marketplaceLimit === null
+                        ? "Unlimited marketplaces"
+                        : `${definition.marketplaceLimit} marketplace${definition.marketplaceLimit === 1 ? "" : "s"}`}{" "}
+                      · {definition.seatLimit} seat
+                      {definition.seatLimit === 1 ? "" : "s"}
+                    </p>
+                    {billingAvailable && canManageBusiness ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        className="mt-3 w-full"
+                        variant={definition.popular ? "default" : "outline"}
+                        disabled={checkoutBusy !== null}
+                        onClick={() =>
+                          startCheckout(`plan:${definition.key}`, {
+                            kind: "subscription",
+                            planKey: definition.key,
+                            interval,
+                          })
+                        }
+                      >
+                        {checkoutBusy === `plan:${definition.key}` ? (
+                          <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                        ) : null}
+                        {current ? "Switch plan" : "Start 7-Day Trial"}
+                      </Button>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+
+            {billingAvailable && canManageBusiness ? (
+              <div className="mt-3 rounded-md border p-3">
+                <p className="text-[11px] font-medium">Extra Scans</p>
+                <p className="mt-0.5 text-[10px] text-muted-foreground">
+                  Top-up packs roll over while your paid plan is active.
+                </p>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={checkoutBusy !== null}
+                    onClick={() =>
+                      startCheckout("test_drive", { kind: "test_drive" })
+                    }
+                  >
+                    {checkoutBusy === "test_drive" ? (
+                      <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                    ) : null}
+                    ${TEST_DRIVE_PACK.price} Test Drive Pack ({TEST_DRIVE_PACK.scans} scans, {TEST_DRIVE_PACK.durationDays} days)
+                  </Button>
+                  {TOP_UP_PACKS.map((pack) => (
+                    <Button
+                      key={pack.key}
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={checkoutBusy !== null}
+                      onClick={() =>
+                        startCheckout(`topup:${pack.key}`, {
+                          kind: "topup",
+                          packKey: pack.key,
+                        })
+                      }
+                    >
+                      {checkoutBusy === `topup:${pack.key}` ? (
+                        <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                      ) : null}
+                      ${pack.price} · {pack.scans.toLocaleString()} scans
+                    </Button>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
+            <p className="mt-2 text-[10px] leading-relaxed text-muted-foreground">
+              Every subscription starts with a 7-day trial (50 high-accuracy
+              scans included).{billingAvailable
+                ? ""
+                : " Add STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET to enable checkout, the customer portal, and top-up purchases."}
+            </p>
+          </div>
         </CardContent>
       </Card>
     </div>
@@ -2276,6 +2538,7 @@ export function SettingsWorkspace({
   monthLabel,
   teamMembers,
   privacyRequests,
+  billingAvailable,
 }: SettingsWorkspaceProps) {
   const [section, setSection] = useState<SettingsSection>("profile");
   const [dirtyMap, setDirtyMap] = useState<Record<string, boolean>>({});
@@ -2538,6 +2801,8 @@ export function SettingsWorkspace({
               connectedMarketplaces={connectedMarketplaces}
               monthLabel={monthLabel}
               memberCount={teamMembers.length}
+              billingAvailable={billingAvailable}
+              canManageBusiness={canManageBusiness}
             />
           )}
           {section === "privacy" && canManageBusiness && (
