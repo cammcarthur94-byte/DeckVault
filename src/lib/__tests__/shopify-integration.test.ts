@@ -47,6 +47,20 @@ describe("Shopify Marketplace Integration", () => {
     expect(verifyShopifyOAuthHmac(params, secret)).toBe(false);
   });
 
+  it("verifies Shopify OAuth HMAC over percent-encoded values such as host", () => {
+    const secret = "shpss_test_secret_12345";
+    const encodedHost =
+      "dmlzaWJseS10ZXN0LXN0b3JlLm15c2hvcGlmeS5jb20vYWRtaW4%3D";
+    const query = `code=auth_code_abc&host=${encodedHost}&shop=visibly-test-store.myshopify.com&state=nonce_xyz&timestamp=1797853378`;
+    const validHmac = createHmac("sha256", secret)
+      .update(query, "utf8")
+      .digest("hex");
+    const params = new URLSearchParams(`${query}&hmac=${validHmac}`);
+
+    expect(params.get("host")).toContain("=");
+    expect(verifyShopifyOAuthHmac(params, secret)).toBe(true);
+  });
+
   it("verifies Shopify webhook X-Shopify-Hmac-Sha256 headers accurately", () => {
     const secret = "shpss_webhook_secret";
     const rawBody = JSON.stringify({ id: 123456, name: "#1001" });

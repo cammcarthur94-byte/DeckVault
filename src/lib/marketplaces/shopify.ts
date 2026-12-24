@@ -258,17 +258,14 @@ export function verifyShopifyOAuthHmac(
   const receivedHmac = searchParams.get("hmac");
   if (!receivedHmac || !clientSecret) return false;
 
-  const pairs: string[] = [];
-  const keys = Array.from(new Set(Array.from(searchParams.keys())))
-    .filter((k) => k !== "hmac" && k !== "signature")
-    .sort();
-
-  for (const key of keys) {
-    const val = searchParams.get(key) ?? "";
-    pairs.push(`${key}=${val}`);
-  }
-
-  const message = pairs.join("&");
+  // Shopify signs percent-encoded query values (for example, the base64
+  // `host` parameter ends in `%3D`, and spaces use `%20`). Rebuild the signed
+  // message from the encoded parameters, not the decoded values.
+  const signedParams = new URLSearchParams(searchParams);
+  signedParams.delete("hmac");
+  signedParams.delete("signature");
+  signedParams.sort();
+  const message = signedParams.toString().replaceAll("+", "%20");
   const expectedHex = createHmac("sha256", clientSecret)
     .update(message, "utf8")
     .digest("hex");
