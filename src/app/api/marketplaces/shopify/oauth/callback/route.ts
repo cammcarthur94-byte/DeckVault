@@ -125,9 +125,8 @@ export async function GET(request: Request) {
       encodedMessageTail: encodedMessage.slice(-24),
       decodedMessageTail: decodedMessage.slice(-24),
     };
-    const d = Buffer.from(JSON.stringify(debug), "utf8").toString("base64url");
     return NextResponse.redirect(
-      `${origin}/marketplaces?error=shopify_hmac_invalid&d=${d}`
+      `${origin}/marketplaces?error=shopify_hmac_invalid&detail=${encodeURIComponent(JSON.stringify(debug))}`
     );
   }
 
