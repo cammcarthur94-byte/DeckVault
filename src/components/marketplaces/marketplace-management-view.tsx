@@ -101,7 +101,7 @@ type TabId = "products" | "activity" | "settings";
 const TABS: Array<{ id: TabId; label: string }> = [
   { id: "products", label: "Products" },
   { id: "activity", label: "Sync Activity" },
-  { id: "settings", label: "Settings" },
+  { id: "settings", label: "Connection" },
 ];
 
 const SYNC_STATUS_STYLES: Record<MarketplaceProductSyncStatus, string> = {
@@ -748,7 +748,7 @@ export function MarketplaceManagementView({
                 isCsvOnly
                   ? "CSV-only channel: use Export CSV to sync listings."
                   : !isConnected
-                    ? "Reconnect this account from Settings before syncing."
+                    ? "Reconnect this account from Connection before syncing."
                     : undefined
               }
             >
@@ -765,7 +765,7 @@ export function MarketplaceManagementView({
               onClick={() => setTab("settings")}
             >
               <Settings2 className="h-4 w-4" />
-              Settings
+              Connection
             </Button>
           </div>
         </div>

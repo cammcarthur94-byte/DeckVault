@@ -539,9 +539,13 @@ export function ShopifySettingsPanel({
       label: `Inventory Locations (${locations.length})`,
       icon: MapPin,
     },
-    { id: "sync", label: "Synchronization", icon: RefreshCw },
-    { id: "settings", label: "Settings", icon: Settings2 },
+    { id: "sync", label: "Sync & Health", icon: RefreshCw },
+    { id: "settings", label: "Preferences", icon: Settings2 },
   ];
+  const reconnectHref =
+    shopifyOAuthReady && shopDomain
+      ? `/api/marketplaces/shopify/oauth/start?shop=${encodeURIComponent(shopDomain)}&connectionId=${liveConn.id}`
+      : null;
 
   return (
     <div className="space-y-5">
@@ -576,6 +580,82 @@ export function ShopifySettingsPanel({
         onDisconnect={() => setConfirmDisconnectOpen(true)}
         onRemove={() => setConfirmRemoveOpen(true)}
       />
+
+      {/* Connection health: keep the two key actions in one place. */}
+      <Card className="shadow-xs">
+        <CardContent className="flex flex-col gap-3 p-4 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs">
+            <div className="flex items-center gap-2">
+              <span className="font-medium text-foreground">OAuth scopes</span>
+              <Badge
+                variant="outline"
+                className={cn(
+                  "text-[10px]",
+                  scopesHealthy
+                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                    : "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300"
+                )}
+              >
+                {scopesHealthy
+                  ? "All granted"
+                  : scopeMissing.length > 0
+                    ? `${scopeMissing.length} missing`
+                    : "Needs check"}
+              </Badge>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="font-medium text-foreground">Webhooks</span>
+              <Badge
+                variant="outline"
+                className={cn(
+                  "text-[10px]",
+                  webhooksHealthy
+                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                    : "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300"
+                )}
+              >
+                {webhooksHealthy ? "Verified" : "Needs check"}
+              </Badge>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {reconnectHref && (
+              <Button
+                type="button"
+                size="sm"
+                variant={scopesHealthy ? "outline" : "default"}
+                nativeButton={false}
+                render={<a href={reconnectHref} />}
+              >
+                <ExternalLink className="mr-1.5 h-3.5 w-3.5" />
+                Reconnect OAuth
+              </Button>
+            )}
+            <Button
+              type="button"
+              size="sm"
+              variant={webhooksHealthy ? "outline" : "default"}
+              disabled={busyAction !== null}
+              onClick={() => runWebhookAction("verify")}
+            >
+              {busyAction === "verify" ? (
+                <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <CheckCircle2 className="mr-1.5 h-3.5 w-3.5" />
+              )}
+              Verify with Shopify
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              onClick={() => setTab("sync")}
+            >
+              Details
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
 
       {/* Alerts */}
       {(liveConn.auth_error || error) && (
@@ -1372,7 +1452,7 @@ export function ShopifySettingsPanel({
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div>
                       <CardTitle className="text-sm">
-                        Shopify Webhooks &amp; OAuth Scopes
+                        Webhook &amp; OAuth Details
                       </CardTitle>
                       <CardDescription className="text-xs">
                         HMAC-SHA256 verified receiver. Health comes from live
