@@ -17,28 +17,28 @@ interface LandingPageProps {
 const HERO_SPECS = [
   { value: "< 0.8s", label: "Optical OCR + Vision Match" },
   { value: "40+ / min", label: "QR-Paired Mobile Scan Rate" },
-  { value: "9 Channels", label: "Direct API & Seller CSV Sync" },
+  { value: "9 Channels", label: "Direct API + Cardmarket CSV" },
   { value: "12 Games", label: "TCG & Sports Card Catalogs" },
 ] as const;
 
 const SCAN_SIFT_PILLARS = [
   {
     index: "01",
-    title: "Choose File Upload, Gallery, or Mobile QR",
+    title: "Start from Computer, Phone QR, or Scan & Sift",
     description:
-      "Pick your intake mode—drop folders on desktop, batch-upload from your phone gallery, or pair a smartphone camera via QR code—then review live scan details and results in one focused view.",
+      "Upload card images or entire folders from your computer, capture directly from your phone via QR code, or jump straight into Scan & Sift rules from one workspace.",
   },
   {
     index: "02",
-    title: "Clean Per-Batch Sessions",
+    title: "Resume Any Scan Session",
     description:
-      "End finished batches and launch fresh sessions in one click, with dashboard session tracking showing exactly how many cards need action or still await inventory import.",
+      "Recent Scan Sessions show card counts and how many cards still need review. Open an active or completed batch in one click, or start a fresh session.",
   },
   {
     index: "03",
-    title: "Smart Sequential Locations & Sift",
+    title: "Review, Set Price, and Push to Inventory",
     description:
-      "Add all verified cards to inventory with automatic next-box suggestions (e.g. Box A 01 → Box A 02) and automated Scan & Sift routing rules.",
+      "Verify matches, set a manual price on any card, and push verified cards to inventory with automatic next-box location suggestions.",
   },
 ] as const;
 
@@ -75,8 +75,8 @@ export function LandingPage({
 
               <p className="mx-auto mt-6 max-w-2xl text-base font-normal leading-relaxed text-zinc-400 sm:text-xl sm:leading-relaxed">
                 Scan thousands of singles with AI, sift them automatically by
-                value, index every vault bin, and sync live across nine
-                marketplaces—from one obsidian-grade command center.
+                value, protect prices with guardrails and manual overrides,
+                and sync across nine marketplaces—including Cardmarket CSV.
               </p>
 
               <div className="mt-9 flex flex-col items-center justify-center gap-4 sm:flex-row">
@@ -108,7 +108,7 @@ export function LandingPage({
                   {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img
                     src="/landing/app-dashboard.png"
-                    alt="DeckLedger live dashboard showing inventory KPIs, action center, and recent scanning activity"
+                    alt="DeckLedger live dashboard showing inventory value, active listings, revenue, open orders, priority actions, and marketplace status"
                     className="block w-full h-auto"
                   />
                 </div>
@@ -158,7 +158,7 @@ export function LandingPage({
                   {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img
                     src="/landing/app-scanning.png"
-                    alt="DeckLedger Card Scanning workspace with Desktop Card Upload and live Mobile QR Scanner"
+                    alt="DeckLedger Card Scanning workspace with Upload from Computer, Mobile Upload QR code, Scan & Sift, and Recent Scan Sessions"
                     className="block w-full h-auto"
                   />
                 </div>

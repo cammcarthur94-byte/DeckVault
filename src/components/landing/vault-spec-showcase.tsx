@@ -16,7 +16,7 @@ const VAULT_SPECS: readonly {
     id: "locations",
     label: "Inventory & Locations",
     headline: "Every card mapped to the exact slot.",
-    copy: "Mirror your physical shop floor in software—warehouses, shelves, 5-row monster boxes, and vault binders—with full SKU audit ledgers and CSV import/export.",
+    copy: "Mirror your physical shop floor in software—warehouses, shelves, 5-row monster boxes, and vault binders—with full SKU audit ledgers, CSV import/export, and manual price controls on every card.",
     telemetry: [
       { key: "PATH FORMAT", value: "WH-A › SHELF 04 › BOX 12 › ROW 2" },
       { key: "SKU TRACEABILITY", value: "100% BIN-INDEXED" },
@@ -27,7 +27,7 @@ const VAULT_SPECS: readonly {
     id: "picklists",
     label: "Batch Pick Lists",
     headline: "Fulfill fifty orders in a single pass.",
-    copy: "Incoming orders from eBay, Shopify, Whatnot, and Square automatically reserve stock and compile into location-ordered pick sheets for zero wasted steps.",
+    copy: "Incoming orders from eBay, Shopify, Wix, Whatnot, and Square reserve stock and flow through All Orders, Ready to Pick, Picking, and Completed batches with printable pick lists.",
     telemetry: [
       { key: "ORDER ROUTING", value: "AUTO-ALLOCATE ON SALE" },
       { key: "SORT ORDER", value: "WAREHOUSE › BOX › ROW SEQUENCE" },
@@ -38,11 +38,11 @@ const VAULT_SPECS: readonly {
     id: "repricing",
     label: "Price Guardrails",
     headline: "Move with the market. Never below your floor.",
-    copy: "Automated pricing rules track market shifts across channels while hard margin floors, ceiling caps, and approval queues protect your high-end singles.",
+    copy: "Pricing rules track market shifts across channels while hard margin floors, ceiling caps, and a manual approval queue protect your high-end singles. Set a manual price to lock any card, and unpriced items stay protected from zero-dollar listings.",
     telemetry: [
       { key: "MARGIN FLOOR", value: "CONFIGURABLE % OR COST FLOOR" },
-      { key: "HIGH-VALUE HOLD", value: "MANUAL APPROVAL QUEUE" },
-      { key: "CHANNEL SYNC", value: "PUSH LIVE ACROSS API CHANNELS" },
+      { key: "MANUAL OVERRIDE", value: "LOCK ANY CARD PRICE" },
+      { key: "APPROVAL QUEUE", value: "NOTHING REPRICES WITHOUT YOUR OKAY" },
     ],
   },
 ];
@@ -65,14 +65,14 @@ export function VaultSpecShowcase() {
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img
                   src="/landing/app-inventory.png"
-                  alt="DeckLedger live Inventory workspace showing SKU records, card thumbnails, market pricing, and listing status"
+                  alt="DeckLedger live Inventory workspace showing SKU records, card thumbnails, market prices with manual override controls, and listing status"
                   className="block w-full h-auto"
                 />
               </div>
             </div>
             <div className="mt-4 flex items-center justify-between font-mono text-[11px] tracking-wider text-zinc-500">
               <span>LIVE INVENTORY LEDGER</span>
-              <span>SKU · CONDITION · MARKET</span>
+              <span>SKU · MANUAL PRICE · MARKET</span>
             </div>
           </div>
 
@@ -136,6 +136,77 @@ export function VaultSpecShowcase() {
                 </div>
               ))}
             </dl>
+          </div>
+        </div>
+
+        {/* Order Process Gallery */}
+        <div className="mt-24 border-t border-white/[0.08] pt-16">
+          <div className="flex flex-col justify-between gap-6 lg:flex-row lg:items-end">
+            <div className="max-w-2xl">
+              <p className="font-mono text-xs uppercase tracking-[0.22em] text-sky-400">
+                Order Workflow
+              </p>
+              <h3 className="mt-4 bg-gradient-to-b from-white to-zinc-400 bg-clip-text text-3xl font-semibold tracking-[-0.03em] text-transparent sm:text-4xl">
+                From order to picked, step by step.
+              </h3>
+            </div>
+            <p className="max-w-md text-sm leading-relaxed text-zinc-400">
+              Review every order, group ready orders into pick batches, and
+              mark items picked as you walk the vault.
+            </p>
+          </div>
+
+          <figure className="mx-auto mt-10 max-w-6xl">
+            <div className="overflow-hidden rounded-2xl border border-white/[0.14] bg-[#0B0D12] p-1.5 shadow-[0_32px_90px_-20px_rgba(0,0,0,0.9)] sm:rounded-[24px] sm:p-2">
+              <div className="overflow-hidden rounded-xl border border-white/[0.08] sm:rounded-[18px]">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src="/landing/app-orders.png"
+                  alt="DeckLedger Order Management screen showing order tabs, filters, and the All Orders table"
+                  className="block w-full h-auto"
+                />
+              </div>
+            </div>
+            <figcaption className="mt-4 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tracking-wider text-zinc-500">
+              <span className="text-zinc-300">01 / ALL ORDERS</span>
+              <span>SEARCH · FILTER · SELECT ORDERS ACROSS MARKETPLACES</span>
+            </figcaption>
+          </figure>
+
+          <div className="mx-auto mt-10 grid max-w-6xl gap-6 md:grid-cols-2">
+            <figure>
+              <div className="overflow-hidden rounded-2xl border border-white/[0.14] bg-[#0B0D12] p-1.5 shadow-[0_32px_90px_-20px_rgba(0,0,0,0.9)] sm:rounded-[24px] sm:p-2">
+                <div className="overflow-hidden rounded-xl border border-white/[0.08] sm:rounded-[18px]">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src="/landing/app-orders-ready.png"
+                    alt="DeckLedger Ready to Pick tab showing ready orders and a pick batch with Print Pick List and Start Picking actions"
+                    className="block w-full h-auto"
+                  />
+                </div>
+              </div>
+              <figcaption className="mt-4 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tracking-wider text-zinc-500">
+                <span className="text-zinc-300">02 / READY TO PICK</span>
+                <span>GROUP ORDERS · PRINT PICK LISTS</span>
+              </figcaption>
+            </figure>
+
+            <figure>
+              <div className="overflow-hidden rounded-2xl border border-white/[0.14] bg-[#0B0D12] p-1.5 shadow-[0_32px_90px_-20px_rgba(0,0,0,0.9)] sm:rounded-[24px] sm:p-2">
+                <div className="overflow-hidden rounded-xl border border-white/[0.08] sm:rounded-[18px]">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src="/landing/app-orders-picking.png"
+                    alt="DeckLedger Picking tab showing an active pick batch with Mark Picked and Reprint Pick List actions"
+                    className="block w-full h-auto"
+                  />
+                </div>
+              </div>
+              <figcaption className="mt-4 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tracking-wider text-zinc-500">
+                <span className="text-zinc-300">03 / PICKING</span>
+                <span>WORK EACH BATCH · MARK ITEMS PICKED</span>
+              </figcaption>
+            </figure>
           </div>
         </div>
       </div>

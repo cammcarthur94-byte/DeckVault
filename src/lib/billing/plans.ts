@@ -55,10 +55,10 @@ export const PLAN_DEFINITIONS: readonly PlanDefinition[] = [
       "3,000 high-accuracy AI scans / month",
       "All 12 TCGs & sports cards included (Pokémon, MTG, Yu-Gi-Oh!, Lorcana, One Piece, Sports & more)",
       "Up to 25,000 cards in inventory",
-      "1 synced marketplace + ready-to-upload CSV exports (eBay, TCGplayer)",
+      "1 synced marketplace + ready-to-upload CSV exports (eBay, TCGplayer, Cardmarket)",
       "Mobile photo & QR live phone scanning",
       "Basic sifting rules (flag by value or foil) & bin/box locations",
-      "Live market price lookups",
+      "Live market prices with manual overrides & safe pricing guardrails",
     ],
   },
   {

@@ -114,7 +114,7 @@ describe("Pricing page: prices and annual math", () => {
     expect(starter.features).toContain("3,000 high-accuracy AI scans / month");
     expect(starter.features).toContain("Up to 25,000 cards in inventory");
     expect(starter.features).toContain(
-      "1 synced marketplace + ready-to-upload CSV exports (eBay, TCGplayer)"
+      "1 synced marketplace + ready-to-upload CSV exports (eBay, TCGplayer, Cardmarket)"
     );
 
     const pro = getPlanDefinition("pro_seller")!;

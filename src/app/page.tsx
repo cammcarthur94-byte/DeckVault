@@ -9,7 +9,7 @@ import { LandingPage } from "@/components/landing/landing-page";
 export const metadata: Metadata = {
   title: "DeckLedger — The Operating System for Modern TCG Businesses",
   description:
-    "Scan thousands of trading cards with AI, sift automatically by value, track bin-level warehouse locations, reprice with margin guardrails, and sync across 9 marketplaces.",
+    "Scan thousands of trading cards with AI, sift automatically by value, track bin-level locations, protect prices with guardrails and manual overrides, and sync across 9 marketplaces including Cardmarket CSV.",
 };
 
 async function AuthAwareLandingPage() {
