@@ -7,8 +7,12 @@ import {
   applyPendingRepricingLog,
   loadRepricingPreview,
   logRepricingRecommendations,
-  recommendationLogRow,
 } from "@/lib/repricing/service";
+import { requireManualApprovalForRecommendations } from "@/lib/repricing/approval";
+import {
+  checkBusinessFeature,
+  featureGatePayload,
+} from "@/lib/billing/features";
 
 const approveSchema = z.object({
   logId: z.string().uuid(),
@@ -44,6 +48,15 @@ export async function GET() {
   const supabase = await createSupabaseServerClient();
   if (!supabase) {
     return NextResponse.json({ error: "Supabase not configured." }, { status: 503 });
+  }
+
+  const gate = await checkBusinessFeature(
+    supabase,
+    tenant.activeBusiness.id,
+    "rule_based_repricing"
+  );
+  if (!gate.allowed) {
+    return NextResponse.json(featureGatePayload(gate), { status: 403 });
   }
 
   try {
@@ -83,7 +96,25 @@ export async function POST(request: Request) {
   }
 
   const businessId = tenant.activeBusiness.id;
-  const userId = tenant.user.id;
+
+  const gate = await checkBusinessFeature(
+    supabase,
+    businessId,
+    "rule_based_repricing"
+  );
+  if (!gate.allowed) {
+    return NextResponse.json(featureGatePayload(gate), { status: 403 });
+  }
+  if (parsed.data.action === "propose") {
+    const bulkGate = await checkBusinessFeature(
+      supabase,
+      businessId,
+      "bulk_repricing"
+    );
+    if (!bulkGate.allowed) {
+      return NextResponse.json(featureGatePayload(bulkGate), { status: 403 });
+    }
+  }
 
   try {
     const preview = await loadRepricingPreview(supabase, businessId, {
@@ -92,7 +123,6 @@ export async function POST(request: Request) {
       proposeOnly: parsed.data.action === "propose",
     });
 
-    const listingById = new Map(preview.listings.map((l) => [l.listingId, l]));
     const existingPending = new Set<string>();
     for (const log of preview.logs) {
       if (log.status === "pending_approval") {
@@ -102,53 +132,24 @@ export async function POST(request: Request) {
       }
     }
 
-    let autoApplied = 0;
-    let queuedApproval = 0;
-    let blockedCount = 0;
-    let failedCount = 0;
-
-    // 1. Manual approvals, blocked safeguards, and unchanged records are logged in bulk.
-    const nonAuto = preview.recommendations.filter(
-      (rec) => rec.status !== "ready_auto_apply"
+    // Every recommendation waits for explicit user approval. Automatic-rule
+    // recommendations are queued as pending_approval and never pushed here.
+    const recommendations = requireManualApprovalForRecommendations(
+      preview.recommendations
     );
     const logged = await logRepricingRecommendations(
       supabase,
       businessId,
-      nonAuto,
+      recommendations,
       preview.listings,
       { existingPending }
     );
-    queuedApproval += logged.pendingLogged;
-    blockedCount += nonAuto.filter((r) => r.status === "blocked_safeguard").length;
-
-    // 2. Automatic rules: create a pending log row, then atomically claim and push.
-    for (const rec of preview.recommendations) {
-      if (rec.status !== "ready_auto_apply" || !rec.ruleId || !rec.listingId) continue;
-      const listing = listingById.get(rec.listingId) ?? null;
-      if (!listing) continue;
-
-      const { data: pendingRow, error: insertError } = await supabase
-        .from("repricing_logs")
-        .insert(
-          recommendationLogRow(businessId, rec, listing, "pending_approval")
-        )
-        .select("*")
-        .single();
-
-      if (insertError || !pendingRow) {
-        failedCount += 1;
-        continue;
-      }
-
-      const result = await applyPendingRepricingLog(supabase, {
-        businessId,
-        userId,
-        log: pendingRow as Record<string, unknown>,
-        auto: true,
-      });
-      if (result.ok) autoApplied += 1;
-      else failedCount += 1;
-    }
+    const queuedApproval = logged.pendingLogged;
+    const blockedCount = recommendations.filter(
+      (r) => r.status === "blocked_safeguard"
+    ).length;
+    const autoApplied = 0;
+    const failedCount = 0;
 
     // 3. Audit unchanged rows only when a specifically selected rule/listing set ran.
     if (parsed.data.listingIds?.length || parsed.data.ruleId) {
@@ -200,6 +201,15 @@ export async function PATCH(request: Request) {
   }
   const businessId = tenant.activeBusiness.id;
   const userId = tenant.user.id;
+
+  const gate = await checkBusinessFeature(
+    supabase,
+    businessId,
+    "rule_based_repricing"
+  );
+  if (!gate.allowed) {
+    return NextResponse.json(featureGatePayload(gate), { status: 403 });
+  }
 
   const { data: log } = await supabase
     .from("repricing_logs")

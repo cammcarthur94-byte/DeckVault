@@ -3,6 +3,10 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import { repricingRuleSchema, validateRule } from "@/app/api/repricing/rules/route";
+import {
+  checkBusinessFeature,
+  featureGatePayload,
+} from "@/lib/billing/features";
 
 export async function PATCH(
   request: Request,
@@ -29,6 +33,15 @@ export async function PATCH(
   const supabase = await createSupabaseServerClient();
   if (!supabase) {
     return NextResponse.json({ error: "Supabase not configured." }, { status: 503 });
+  }
+
+  const gate = await checkBusinessFeature(
+    supabase,
+    tenant.activeBusiness.id,
+    "rule_based_repricing"
+  );
+  if (!gate.allowed) {
+    return NextResponse.json(featureGatePayload(gate), { status: 403 });
   }
 
   const { data: existing, error: existingError } = await supabase
@@ -84,6 +97,15 @@ export async function DELETE(
   const supabase = await createSupabaseServerClient();
   if (!supabase) {
     return NextResponse.json({ error: "Supabase not configured." }, { status: 503 });
+  }
+
+  const gate = await checkBusinessFeature(
+    supabase,
+    tenant.activeBusiness.id,
+    "rule_based_repricing"
+  );
+  if (!gate.allowed) {
+    return NextResponse.json(featureGatePayload(gate), { status: 403 });
   }
 
   const { error } = await supabase

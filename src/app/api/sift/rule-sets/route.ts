@@ -4,6 +4,10 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import {
+  checkBusinessFeature,
+  featureGatePayload,
+} from "@/lib/billing/features";
+import {
   SIFT_RULE_SETS_METADATA_KEY,
   buildRuleSetsMetadata,
   extractRuleSetsFromMetadata,
@@ -70,6 +74,15 @@ export async function PUT(request: Request) {
   const supabase = await createSupabaseServerClient();
   if (!supabase) {
     return NextResponse.json({ error: "Supabase not configured." }, { status: 503 });
+  }
+
+  const gate = await checkBusinessFeature(
+    supabase,
+    tenant.activeBusiness.id,
+    "custom_sifting_rules"
+  );
+  if (!gate.allowed) {
+    return NextResponse.json(featureGatePayload(gate), { status: 403 });
   }
 
   const { ids, error } = await loadRuleIds(supabase, tenant.activeBusiness.id);

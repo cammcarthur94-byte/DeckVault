@@ -10,6 +10,8 @@ import { GameIcon } from "@/components/landing/game-icon";
 
 interface LandingPageProps {
   isAuthenticated: boolean;
+  currentPlanKey?: string | null;
+  planStatus?: string | null;
 }
 
 const HERO_SPECS = [
@@ -40,7 +42,11 @@ const SCAN_SIFT_PILLARS = [
   },
 ] as const;
 
-export function LandingPage({ isAuthenticated }: LandingPageProps) {
+export function LandingPage({
+  isAuthenticated,
+  currentPlanKey = null,
+  planStatus = null,
+}: LandingPageProps) {
   const primaryHref = isAuthenticated ? "/dashboard" : "/signup";
   const primaryLabel = isAuthenticated ? "Open Dashboard" : "Start Free Workspace";
 
@@ -238,7 +244,11 @@ export function LandingPage({ isAuthenticated }: LandingPageProps) {
         <BookDemoSection />
 
         {/* CHAPTER 06 — PRICING */}
-        <PricingSection isAuthenticated={isAuthenticated} />
+        <PricingSection
+          isAuthenticated={isAuthenticated}
+          currentPlanKey={currentPlanKey}
+          planStatus={planStatus}
+        />
 
         {/* CLOSING KEYNOTE FINALE */}
         <section className="relative overflow-hidden border-t border-white/[0.08] bg-black py-32 sm:py-40">

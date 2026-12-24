@@ -599,5 +599,5 @@ export function scanQuotaExceededMessage(result: {
       });
   const quotaLabel =
     result.quota === null ? "the plan limit" : result.quota.toLocaleString();
-  return `Monthly scan quota reached (${quotaLabel} scans). The quota resets on ${label} UTC.`;
+  return `Monthly scan quota reached (${quotaLabel} scans). The quota resets on ${label} UTC. Upgrade your plan or add a top-up scan pack to keep scanning.`;
 }

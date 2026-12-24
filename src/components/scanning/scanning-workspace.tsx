@@ -516,6 +516,7 @@ export function ScanningWorkspace({
     file: File;
     batchIndex: number;
     gameHintValue: string;
+    uploadSource?: "folder";
   }): Promise<
     | { ok: true; scanItemId: string; duplicate: boolean; savedBytes: number }
     | { ok: false; reason: string }
@@ -541,6 +542,7 @@ export function ScanningWorkspace({
       const fd = new FormData();
       fd.append("front", optimized.file);
       fd.append("sourceType", "desktop_upload");
+      if (params.uploadSource) fd.append("uploadSource", params.uploadSource);
       fd.append("batchIndex", String(params.batchIndex));
       if (params.gameHintValue !== "auto") {
         fd.append("gameHint", params.gameHintValue);
@@ -581,7 +583,10 @@ export function ScanningWorkspace({
     }
   }
 
-  async function uploadFiles(fileList: FileList | File[]) {
+  async function uploadFiles(
+    fileList: FileList | File[],
+    options?: { fromFolder?: boolean }
+  ) {
     if (!activeSessionId) {
       setBannerError("Create or select a scanning session first.");
       return;
@@ -681,6 +686,7 @@ export function ScanningWorkspace({
           file: entry.file,
           batchIndex: entry.batchIndex,
           gameHintValue: gameHint,
+          uploadSource: options?.fromFolder ? "folder" : undefined,
         });
 
         if (result.ok) {
@@ -1574,7 +1580,9 @@ export function ScanningWorkspace({
                       webkitdirectory=""
                       className="hidden"
                       onChange={(e) => {
-                        if (e.target.files?.length) uploadFiles(e.target.files);
+                        if (e.target.files?.length) {
+                          uploadFiles(e.target.files, { fromFolder: true });
+                        }
                         e.target.value = "";
                       }}
                     />

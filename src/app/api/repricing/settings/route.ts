@@ -4,6 +4,10 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import { getRepricingSettings } from "@/lib/repricing/service";
+import {
+  checkBusinessFeature,
+  featureGatePayload,
+} from "@/lib/billing/features";
 
 const settingsSchema = z.object({
   auto_repricing_paused: z.boolean().optional(),
@@ -25,6 +29,14 @@ export async function GET() {
   const supabase = await createSupabaseServerClient();
   if (!supabase) {
     return NextResponse.json({ error: "Supabase not configured." }, { status: 503 });
+  }
+  const gate = await checkBusinessFeature(
+    supabase,
+    tenant.activeBusiness.id,
+    "rule_based_repricing"
+  );
+  if (!gate.allowed) {
+    return NextResponse.json(featureGatePayload(gate), { status: 403 });
   }
   const settings = await getRepricingSettings(supabase, tenant.activeBusiness.id);
   return NextResponse.json({ settings });
@@ -54,6 +66,14 @@ export async function PATCH(request: Request) {
   }
 
   const businessId = tenant.activeBusiness.id;
+  const gate = await checkBusinessFeature(
+    supabase,
+    businessId,
+    "rule_based_repricing"
+  );
+  if (!gate.allowed) {
+    return NextResponse.json(featureGatePayload(gate), { status: 403 });
+  }
   const current = await getRepricingSettings(supabase, businessId);
   const now = new Date().toISOString();
   const { data, error } = await supabase

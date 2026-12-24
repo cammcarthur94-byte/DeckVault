@@ -4,6 +4,10 @@ import { getTenantContext } from "@/lib/tenant/context";
 import { repricingRuleSchema, validateRule } from "@/app/api/repricing/rules/route";
 import { loadRepricingPreview } from "@/lib/repricing/service";
 import type { RepricingRuleRecord } from "@/lib/repricing/engine";
+import {
+  checkBusinessFeature,
+  featureGatePayload,
+} from "@/lib/billing/features";
 
 /** Unsaved-rule preview for the guided builder. Never writes to the database. */
 export async function POST(request: Request) {
@@ -28,6 +32,15 @@ export async function POST(request: Request) {
   const supabase = await createSupabaseServerClient();
   if (!supabase) {
     return NextResponse.json({ error: "Supabase not configured." }, { status: 503 });
+  }
+
+  const gate = await checkBusinessFeature(
+    supabase,
+    tenant.activeBusiness.id,
+    "rule_based_repricing"
+  );
+  if (!gate.allowed) {
+    return NextResponse.json(featureGatePayload(gate), { status: 403 });
   }
 
   const draftRule: RepricingRuleRecord = {

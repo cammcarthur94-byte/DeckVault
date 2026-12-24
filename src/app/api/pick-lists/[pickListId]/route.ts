@@ -4,6 +4,10 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import { transitionPickList } from "@/lib/orders/picking";
+import {
+  checkBusinessFeature,
+  featureGatePayload,
+} from "@/lib/billing/features";
 
 const actionSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("start_picking") }),
@@ -43,6 +47,11 @@ export async function PATCH(
     return NextResponse.json({ error: "Supabase not configured." }, { status: 503 });
   }
   const businessId = tenant.activeBusiness.id;
+
+  const gate = await checkBusinessFeature(supabase, businessId, "pick_lists");
+  if (!gate.allowed) {
+    return NextResponse.json(featureGatePayload(gate), { status: 403 });
+  }
 
   const actionParsed = actionSchema.safeParse(body);
   if (actionParsed.success) {

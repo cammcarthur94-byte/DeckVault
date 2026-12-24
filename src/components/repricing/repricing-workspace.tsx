@@ -434,7 +434,7 @@ export function RepricingWorkspace({
       flash(
         action === "propose"
           ? `Queued ${json.queuedApproval ?? 0} proposal(s) for manual approval; ${json.blockedCount ?? 0} blocked by safeguards.`
-          : `Run complete: ${json.autoApplied ?? 0} auto-applied, ${json.queuedApproval ?? 0} queued for approval, ${json.blockedCount ?? 0} blocked${json.failedCount ? `, ${json.failedCount} failed` : ""}.`
+          : `Run complete: ${json.queuedApproval ?? 0} queued for approval, ${json.blockedCount ?? 0} blocked. Approve each proposal before any price is pushed.`
       );
     } catch {
       setError("Repricing run failed.");

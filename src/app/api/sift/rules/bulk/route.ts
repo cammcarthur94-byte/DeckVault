@@ -4,6 +4,9 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import { detectRuleConflicts } from "@/lib/sift/engine";
+import { validateSiftRulesForPlan } from "@/lib/sift/plan-gate";
+import { getBusinessEntitlement } from "@/lib/entitlements";
+import { requiredPlanForFeature } from "@/lib/billing/features";
 import { siftRuleDraftSchema } from "@/lib/sift/validation";
 import { nextPriority } from "@/lib/sift/rule-sets";
 import type { SiftRuleRecord } from "@/lib/sift/types";
@@ -50,9 +53,56 @@ export async function POST(request: Request) {
   }
   const existing = (existingData as SiftRuleRecord[] | null) ?? [];
   const existingById = new Map(existing.map((r) => [r.id, r]));
+  const deletedIds = new Set(parsed.data.deletedIds);
+
+  // Enforce the sifting plan limits on the rule list after this save.
+  const incomingIds = new Set(
+    parsed.data.rules
+      .map((draft) => draft.id)
+      .filter((id): id is string => Boolean(id))
+  );
+  const proposedRules: Array<
+    Pick<
+      SiftRuleRecord,
+      "is_active" | "logic_operator" | "conditions" | "actions"
+    >
+  > = [
+    ...existing
+      .filter((rule) => !deletedIds.has(rule.id) && !incomingIds.has(rule.id))
+      .map((rule) => ({
+        is_active: rule.is_active,
+        logic_operator: rule.logic_operator,
+        conditions: rule.conditions,
+        actions: rule.actions,
+      })),
+    ...parsed.data.rules.map((draft) => ({
+      is_active: draft.is_active,
+      logic_operator: draft.logic_operator,
+      conditions: draft.conditions,
+      actions: draft.actions,
+    })),
+  ];
+  const { entitlement } = await getBusinessEntitlement(
+    supabase,
+    tenant.activeBusiness.id
+  );
+  const planError = validateSiftRulesForPlan(
+    entitlement.planKey,
+    proposedRules
+  );
+  if (planError) {
+    return NextResponse.json(
+      {
+        error: planError,
+        code: "PLAN_FEATURE_REQUIRED",
+        feature: "custom_sifting_rules",
+        requiredPlan: requiredPlanForFeature("custom_sifting_rules"),
+      },
+      { status: 403 }
+    );
+  }
 
   const saved: SiftRuleRecord[] = [];
-  const deletedIds = new Set(parsed.data.deletedIds);
 
   for (let index = 0; index < parsed.data.rules.length; index += 1) {
     const draft = parsed.data.rules[index];

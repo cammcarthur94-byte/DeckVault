@@ -4,6 +4,10 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import { REPRICING_STRATEGIES } from "@/lib/repricing/engine";
+import {
+  checkBusinessFeature,
+  featureGatePayload,
+} from "@/lib/billing/features";
 
 const nullableText = z.string().trim().max(200).nullable().optional();
 const nullableNumber = z.number().min(0).max(1000000).nullable().optional();
@@ -102,6 +106,15 @@ export async function GET() {
     return NextResponse.json({ error: "Supabase not configured." }, { status: 503 });
   }
 
+  const gate = await checkBusinessFeature(
+    supabase,
+    tenant.activeBusiness.id,
+    "rule_based_repricing"
+  );
+  if (!gate.allowed) {
+    return NextResponse.json(featureGatePayload(gate), { status: 403 });
+  }
+
   const { data, error } = await supabase
     .from("repricing_rules")
     .select("*")
@@ -142,6 +155,15 @@ export async function POST(request: Request) {
   const supabase = await createSupabaseServerClient();
   if (!supabase) {
     return NextResponse.json({ error: "Supabase not configured." }, { status: 503 });
+  }
+
+  const gate = await checkBusinessFeature(
+    supabase,
+    tenant.activeBusiness.id,
+    "rule_based_repricing"
+  );
+  if (!gate.allowed) {
+    return NextResponse.json(featureGatePayload(gate), { status: 403 });
   }
 
   // New rules default to manual approval unless explicitly automatic, and require

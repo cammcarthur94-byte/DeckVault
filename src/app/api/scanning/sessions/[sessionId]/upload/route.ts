@@ -25,6 +25,10 @@ import {
   scanQuotaExceededMessage,
 } from "@/lib/entitlements";
 import {
+  checkBusinessFeature,
+  featureGatePayload,
+} from "@/lib/billing/features";
+import {
   recordBackgroundJobFailure,
   recordOperationalError,
 } from "@/lib/monitoring/logger";
@@ -101,6 +105,20 @@ export async function POST(
     parsedBatchIndex <= 1_000_000
       ? parsedBatchIndex
       : null;
+
+  // Desktop folder uploads are a Pro Seller feature. Single, gallery, and
+  // mobile scans stay available on every plan.
+  const uploadSourceRaw = String(formData.get("uploadSource") || "").trim();
+  if (uploadSourceRaw === "folder") {
+    const gate = await checkBusinessFeature(
+      supabase,
+      businessId,
+      "desktop_folder_upload"
+    );
+    if (!gate.allowed) {
+      return NextResponse.json(featureGatePayload(gate), { status: 403 });
+    }
+  }
 
   if (!(frontFile instanceof File)) {
     return NextResponse.json(

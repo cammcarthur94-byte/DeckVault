@@ -4,6 +4,9 @@ import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import { siftRulePayloadSchema } from "@/app/api/sift/rules/route";
 import { detectRuleConflicts } from "@/lib/sift/engine";
+import { validateSiftRulesForPlan } from "@/lib/sift/plan-gate";
+import { getBusinessEntitlement } from "@/lib/entitlements";
+import { requiredPlanForFeature } from "@/lib/billing/features";
 import type { SiftRuleRecord } from "@/lib/sift/types";
 
 export async function PATCH(
@@ -43,8 +46,32 @@ export async function PATCH(
   }
 
   const merged: SiftRuleRecord = { ...current, ...parsed.data };
+  const allRuleRecords = (allRules as SiftRuleRecord[] | null) ?? [];
+  const { entitlement } = await getBusinessEntitlement(
+    supabase,
+    tenant.activeBusiness.id
+  );
+  const proposedRules = allRuleRecords.map((r) =>
+    r.id === ruleId ? merged : r
+  );
+  const planError = validateSiftRulesForPlan(
+    entitlement.planKey,
+    proposedRules
+  );
+  if (planError) {
+    return NextResponse.json(
+      {
+        error: planError,
+        code: "PLAN_FEATURE_REQUIRED",
+        feature: "custom_sifting_rules",
+        requiredPlan: requiredPlanForFeature("custom_sifting_rules"),
+      },
+      { status: 403 }
+    );
+  }
+
   if (merged.is_active) {
-    const others = ((allRules as SiftRuleRecord[] | null) ?? []).filter(
+    const others = allRuleRecords.filter(
       (r) => r.id !== ruleId && r.is_active
     );
     const conflicts = detectRuleConflicts([...others, merged]).filter(

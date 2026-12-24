@@ -3,6 +3,9 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import { detectRuleConflicts } from "@/lib/sift/engine";
+import { validateSiftRulesForPlan } from "@/lib/sift/plan-gate";
+import { getBusinessEntitlement } from "@/lib/entitlements";
+import { requiredPlanForFeature } from "@/lib/billing/features";
 import { siftRulePayloadSchema } from "@/lib/sift/validation";
 import type { SiftRuleRecord } from "@/lib/sift/types";
 
@@ -59,28 +62,47 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Supabase not configured." }, { status: 503 });
   }
 
+  const businessId = tenant.activeBusiness.id;
+  const { data: existingData } = await supabase
+    .from("sift_rules")
+    .select("*")
+    .eq("business_id", businessId);
+  const existingRules = (existingData as SiftRuleRecord[] | null) ?? [];
+
+  const candidateRule: SiftRuleRecord = {
+    id: "new-rule",
+    name: parsed.data.name,
+    description: parsed.data.description ?? null,
+    is_active: parsed.data.is_active,
+    is_template: parsed.data.is_template,
+    priority: parsed.data.priority,
+    logic_operator: parsed.data.logic_operator,
+    conditions: parsed.data.conditions,
+    actions: parsed.data.actions,
+  };
+
+  const { entitlement } = await getBusinessEntitlement(supabase, businessId);
+  const planError = validateSiftRulesForPlan(entitlement.planKey, [
+    ...existingRules,
+    candidateRule,
+  ]);
+  if (planError) {
+    return NextResponse.json(
+      {
+        error: planError,
+        code: "PLAN_FEATURE_REQUIRED",
+        feature: "custom_sifting_rules",
+        requiredPlan: requiredPlanForFeature("custom_sifting_rules"),
+      },
+      { status: 403 }
+    );
+  }
+
   // Conflict prevention check against existing active rules
   if (parsed.data.is_active) {
-    const { data: existing } = await supabase
-      .from("sift_rules")
-      .select("*")
-      .eq("business_id", tenant.activeBusiness.id)
-      .eq("is_active", true);
-
-    const candidateRule: SiftRuleRecord = {
-      id: "new-rule",
-      name: parsed.data.name,
-      description: parsed.data.description ?? null,
-      is_active: true,
-      is_template: parsed.data.is_template,
-      priority: parsed.data.priority,
-      logic_operator: parsed.data.logic_operator,
-      conditions: parsed.data.conditions,
-      actions: parsed.data.actions,
-    };
-
+    const activeExisting = existingRules.filter((rule) => rule.is_active);
     const conflicts = detectRuleConflicts([
-      ...((existing as SiftRuleRecord[] | null) ?? []),
+      ...activeExisting,
       candidateRule,
     ]).filter((c) => c.ruleAId === "new-rule" || c.ruleBId === "new-rule");
 
