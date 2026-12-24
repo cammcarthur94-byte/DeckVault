@@ -11,6 +11,7 @@ import {
   ClipboardList,
   Loader2,
   MoreHorizontal,
+  Pencil,
   Play,
   Plus,
   Printer,
@@ -44,6 +45,8 @@ import type { PickListAction, PickListRecord } from "@/lib/orders/picking";
 import { PageHeader } from "@/components/shared/page-header";
 import { TableEmptyRow } from "@/components/shared/table-empty-row";
 import { PickBatchCard } from "@/components/orders/pick-batch-card";
+import { MarketplaceIcon } from "@/components/marketplaces/marketplace-icon";
+import type { MarketplaceProvider } from "@/lib/marketplaces/types";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
@@ -155,6 +158,39 @@ const FULFILLMENT_OPTIONS = [
 function formatMarketplace(value?: string | null): string {
   if (!value) return "—";
   return value.replace(/_/g, " ").replace(/\b\w/g, (char) => char.toUpperCase());
+}
+
+const MARKETPLACE_PROVIDERS = new Set<string>([
+  "ebay",
+  "shopify",
+  "square",
+  "wix",
+  "woocommerce",
+  "tcgplayer",
+  "whatnot",
+  "mana_pool",
+  "misprint",
+]);
+
+function MarketplaceMark({ value }: { value: string }) {
+  const key = value.trim().toLowerCase();
+  if (MARKETPLACE_PROVIDERS.has(key)) {
+    return (
+      <MarketplaceIcon
+        provider={key as MarketplaceProvider}
+        size="sm"
+        className="h-5 w-5 rounded-md"
+      />
+    );
+  }
+  return (
+    <span
+      className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground ring-1 ring-border"
+      title={formatMarketplace(value)}
+    >
+      <Pencil className="h-3 w-3" aria-hidden="true" />
+    </span>
+  );
 }
 
 function formatMoney(value: number | string | null | undefined, currency: string): string {
@@ -1232,12 +1268,15 @@ export function OrdersWorkspace({
                           />
                         </td>
                         <td className="px-2 py-2 align-middle">
-                          <Badge
-                            variant="outline"
-                            className="text-[10px] font-semibold uppercase tracking-wide"
-                          >
-                            {formatMarketplace(order.marketplace)}
-                          </Badge>
+                          <div className="flex items-center gap-1.5">
+                            <MarketplaceMark value={order.marketplace} />
+                            <Badge
+                              variant="outline"
+                              className="text-[10px] font-semibold uppercase tracking-wide"
+                            >
+                              {formatMarketplace(order.marketplace)}
+                            </Badge>
+                          </div>
                         </td>
                         <td className="px-2 py-2 align-middle">
                           <p
