@@ -9,12 +9,12 @@ interface LandingNavbarProps {
 }
 
 const NAV_LINKS = [
-  { label: "Scan & Sift", href: "#scan-sift" },
-  { label: "Vault & Pricing", href: "#vault" },
+  { label: "Product Tour", href: "#tour" },
+  { label: "Pricing & Cleanup", href: "#vault" },
   { label: "Marketplaces", href: "#marketplaces" },
   { label: "Games", href: "#games" },
-  { label: "Pricing", href: "#pricing" },
   { label: "Book a Demo", href: "#book-demo" },
+  { label: "Pricing", href: "#pricing" },
 ] as const;
 
 export function LandingNavbar({ isAuthenticated }: LandingNavbarProps) {
