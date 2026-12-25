@@ -232,11 +232,14 @@ export async function routeScanGame(input: {
   if (hint) {
     return finishRoute({ gameSlug: hint, source: "filter" }, "skipped", 0);
   }
+  // A provided game hint always skips the extra Gemini image-router call,
+  // even if the hint text itself cannot be mapped.
+  const hasProvidedGameHint = Boolean(input.gameHint?.trim());
 
   let routerApiCalls = 0;
   let routerInputTokens: number | null = null;
   let routerOutputTokens: number | null = null;
-  if (input.classifyImage !== false && input.imageBase64) {
+  if (!hasProvidedGameHint && input.classifyImage !== false && input.imageBase64) {
     const imageResult = await classifyGameFromImageWithGemini({
       imageBase64: input.imageBase64,
       mimeType: input.mimeType || "image/jpeg",

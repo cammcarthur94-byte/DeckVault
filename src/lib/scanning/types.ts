@@ -200,6 +200,13 @@ export interface VisionExtractionResult {
   apiCalls?: number;
   error?: string;
   diagnosticReason?: string;
+  retryable?: boolean;
+  rateLimitTelemetry?: {
+    http429Count: number;
+    retryCount: number;
+    quotaExhausted: boolean;
+    fallbackProvider: string | null;
+  };
 }
 
 export interface ConfidenceBreakdown {
@@ -225,6 +232,7 @@ export interface RankedCandidate {
 
 export interface RecognitionDecision {
   status: "matched" | "needs_review" | "failed";
+  retryable?: boolean;
   verificationTier?: VerificationTier;
   confidenceScore: number | null;
   confidenceBreakdown?: ConfidenceBreakdown;

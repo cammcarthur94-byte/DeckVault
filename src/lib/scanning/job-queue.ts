@@ -209,6 +209,17 @@ export async function processQueuedScanJobs(
           attachCardIdentification(decision);
         }
 
+        // Retryable vision failures (for example hard Gemini quota exhaustion)
+        // are thrown so the job queue backs off and retries instead of marking
+        // the scan permanently completed as failed.
+        if (decision.status === "failed" && decision.retryable) {
+          const retryError = new Error(
+            decision.diagnosticReason || "Retryable vision failure"
+          ) as Error & { diagnosticReason?: string };
+          retryError.diagnosticReason = decision.diagnosticReason;
+          throw retryError;
+        }
+
         await persistRecognitionResult(supabase, {
           businessId: params.businessId,
           sessionId: payload.sessionId,
@@ -224,6 +235,12 @@ export async function processQueuedScanJobs(
         processed += 1;
       } catch (err) {
         const msg = err instanceof Error ? err.message : "Job processing error";
+        const diagnosticCode =
+          err &&
+          typeof err === "object" &&
+          typeof (err as { diagnosticReason?: unknown }).diagnosticReason === "string"
+            ? (err as { diagnosticReason: string }).diagnosticReason
+            : null;
         const attempts = (job.attempts ?? 0) + 1;
         const maxAttempts = job.max_attempts ?? 3;
         const shouldRetry = attempts < maxAttempts;
@@ -258,11 +275,21 @@ export async function processQueuedScanJobs(
               status: "failed",
               error_message: msg,
               review_reason: msg,
-              diagnostic_reason: msg,
+              diagnostic_reason: diagnosticCode ?? msg,
             })
             .eq("id", payload.scanItemId)
             .eq("business_id", params.businessId);
           await recomputeSessionCounters(supabase, payload.sessionId);
+        } else if (diagnosticCode === "gemini_quota_exhausted") {
+          await supabase
+            .from("scan_items")
+            .update({
+              status: "queued",
+              error_message: msg,
+              diagnostic_reason: diagnosticCode,
+            })
+            .eq("id", payload.scanItemId)
+            .eq("business_id", params.businessId);
         }
 
         logStructuredEvent("error", "scan_job_failed", {

@@ -312,7 +312,7 @@ describe("Gemini retry failures", () => {
     await vi.runAllTimersAsync();
     const extraction = await pending;
 
-    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
     expect(extraction.diagnosticReason).toBe("Rate limited (429)");
     const decision = evaluateRecognitionDecision(extraction, [], "none");
     expect(decision.status).toBe("failed");

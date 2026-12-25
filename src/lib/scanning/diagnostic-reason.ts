@@ -52,16 +52,32 @@ export class VisionDiagnosticError extends Error {
   diagnosticReason: string;
   status?: number;
   retryable: boolean;
+  errorCode?: string;
+  rateLimitKind?: "burst" | "quota_exhausted";
+  retryAfterMs?: number | null;
+  quotaExhausted?: boolean;
 
   constructor(
     message: string,
-    options: { diagnosticReason: string; status?: number; retryable?: boolean }
+    options: {
+      diagnosticReason: string;
+      status?: number;
+      retryable?: boolean;
+      errorCode?: string;
+      rateLimitKind?: "burst" | "quota_exhausted";
+      retryAfterMs?: number | null;
+      quotaExhausted?: boolean;
+    }
   ) {
     super(message);
     this.name = "VisionDiagnosticError";
     this.diagnosticReason = options.diagnosticReason;
     this.status = options.status;
     this.retryable = options.retryable ?? false;
+    this.errorCode = options.errorCode;
+    this.rateLimitKind = options.rateLimitKind;
+    this.retryAfterMs = options.retryAfterMs;
+    this.quotaExhausted = options.quotaExhausted;
   }
 }
 

@@ -304,6 +304,12 @@ export async function runHybridRecognitionPipeline(input: {
         preprocessQuality: preprocessed?.quality ?? null,
         gameHint: routedGameSlug ?? input.gameHint,
         languageHint: input.languageHint,
+        telemetry: {
+          supabase: input.supabase ?? null,
+          sessionId: input.sessionId,
+          scanItemId: input.scanItemId,
+          devicePlatform: input.devicePlatform,
+        },
       }),
     (result) => ({
       apiCalls: result.provider === "none" ? 0 : result.apiCalls ?? 1,
@@ -312,11 +318,20 @@ export async function runHybridRecognitionPipeline(input: {
       detectedGame: result.gameSlug ?? routedGameSlug,
       outcome:
         result.provider === "none" ? "skipped" : result.error ? "error" : "ok",
-      errorCode: result.error ? "vision_error" : null,
+      errorCode: result.error
+        ? result.diagnosticReason === "gemini_quota_exhausted"
+          ? "gemini_quota_exhausted"
+          : "vision_error"
+        : null,
       meta: {
         provider: result.provider,
         finishHint: result.finishHint ?? "unknown",
         ocrAvailable: Boolean(result.ocrAvailable),
+        http429Count: result.rateLimitTelemetry?.http429Count ?? 0,
+        geminiRetries: result.rateLimitTelemetry?.retryCount ?? 0,
+        geminiQuotaExhausted:
+          result.rateLimitTelemetry?.quotaExhausted ?? false,
+        fallbackProvider: result.rateLimitTelemetry?.fallbackProvider ?? null,
       },
     })
   );

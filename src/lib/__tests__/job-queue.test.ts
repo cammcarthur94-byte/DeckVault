@@ -213,4 +213,24 @@ describe("Background scan job claiming and recovery", () => {
     expect(fake.tables.scan_items[0].error_message).toContain("Object not found");
     expect(mocks.recompute).toHaveBeenCalledWith(fake.client, SESSION_ID);
   });
+
+  it("requeues the item with gemini_quota_exhausted when a failed decision is retryable", async () => {
+    const fake = makeFake();
+    mocks.pipeline.mockResolvedValue({
+      status: "failed",
+      diagnosticReason: "gemini_quota_exhausted",
+      retryable: true,
+    });
+
+    const result = await run(fake);
+
+    expect(result).toEqual({ processed: 0, failed: 1, remaining: 1 });
+    expect(mocks.persist).not.toHaveBeenCalled();
+    expect(fake.tables.background_jobs[0].status).toBe("queued");
+    expect(fake.tables.scan_items[0]).toMatchObject({
+      status: "queued",
+      diagnostic_reason: "gemini_quota_exhausted",
+      error_message: "gemini_quota_exhausted",
+    });
+  });
 });

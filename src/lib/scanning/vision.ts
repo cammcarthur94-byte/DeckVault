@@ -1,3 +1,4 @@
+import type { SupabaseClient } from "@supabase/supabase-js";
 import type {
   ConditionEstimate,
   PokemonObservations,
@@ -54,6 +55,11 @@ import {
   GEMINI_VISION_RETRY_DELAYS_MS,
   withGeminiConcurrency,
 } from "@/lib/scanning/gemini-concurrency";
+import {
+  parseGemini429Error,
+  redactGeminiSecrets,
+} from "@/lib/scanning/gemini-rate-limit";
+import { recordScanTelemetry } from "@/lib/scanning/telemetry";
 
 export {
   GEMINI_VISION_MAX_CONCURRENT,
@@ -1068,18 +1074,40 @@ async function callGeminiOnce(
 
   if (!res.ok) {
     const errBody = await res.text().catch(() => "");
+    if (res.status === 429) {
+      const parsed = parseGemini429Error(errBody, res.headers);
+      const quotaExhausted = parsed.classification === "quota_exhausted";
+      throw new VisionDiagnosticError(
+        `Gemini Vision HTTP 429: ${redactGeminiSecrets(
+          parsed.message.slice(0, 180),
+          apiKey
+        )}`,
+        {
+          diagnosticReason: quotaExhausted
+            ? "gemini_quota_exhausted"
+            : "Rate limited (429)",
+          status: 429,
+          retryable: true,
+          errorCode: "HTTP_429",
+          rateLimitKind: parsed.classification,
+          retryAfterMs: parsed.retryDelayMs,
+          quotaExhausted,
+        }
+      );
+    }
     const diagnosticReason =
-      res.status === 429
-        ? "Rate limited (429)"
-        : res.status === 408
-          ? "Vision timeout"
-          : `Vision HTTP ${res.status}`;
+      res.status === 408
+        ? "Vision timeout"
+        : `Vision HTTP ${res.status}`;
     throw new VisionDiagnosticError(
-      `Gemini Vision HTTP ${res.status}: ${errBody.slice(0, 180)}`,
+      `Gemini Vision HTTP ${res.status}: ${redactGeminiSecrets(
+        errBody.slice(0, 180),
+        apiKey
+      )}`,
       {
         diagnosticReason,
         status: res.status,
-        retryable: res.status === 429 || res.status === 408 || res.status >= 500,
+        retryable: res.status === 408 || res.status >= 500,
       }
     );
   }
@@ -1225,6 +1253,12 @@ export async function extractCardWithVision(input: {
   preprocessQuality?: ImageQualityMetrics | null;
   gameHint?: string | null;
   languageHint?: string | null;
+  telemetry?: {
+    supabase?: SupabaseClient | null;
+    sessionId?: string | null;
+    scanItemId?: string | null;
+    devicePlatform?: string | null;
+  };
 }): Promise<VisionExtractionResult> {
   const provider = getConfiguredVisionProvider();
   const hasBackImage = Boolean(input.backImageBase64);
@@ -1266,6 +1300,31 @@ export async function extractCardWithVision(input: {
 
   const geminiKey = process.env.GEMINI_API_KEY?.trim() || null;
   const openAiKey = process.env.OPENAI_API_KEY?.trim() || null;
+  const visionStartedAt = performance.now();
+  const telemetryContext = input.telemetry ?? null;
+  let visionHttp429Count = 0;
+  let visionRetryCount = 0;
+  let visionQuotaExhausted = false;
+  let visionFallbackProvider: string | null = null;
+  const emitVisionTelemetry = (event: {
+    outcome: "ok" | "skipped" | "retry" | "error";
+    apiCalls?: number;
+    errorCode?: string | null;
+    meta?: Record<string, string | number | boolean | null>;
+  }) => {
+    if (!telemetryContext) return;
+    void recordScanTelemetry(telemetryContext.supabase ?? null, {
+      sessionId: telemetryContext.sessionId,
+      scanItemId: telemetryContext.scanItemId,
+      stage: "card_extraction",
+      outcome: event.outcome,
+      durationMs: performance.now() - visionStartedAt,
+      apiCalls: event.apiCalls ?? 0,
+      devicePlatform: telemetryContext.devicePlatform,
+      errorCode: event.errorCode ?? null,
+      meta: event.meta ?? {},
+    });
+  };
 
   try {
     if (provider === "gemini" && geminiKey) {
@@ -1339,57 +1398,162 @@ export async function extractCardWithVision(input: {
 
       let parsedResult: VisionExtractionResult | null = null;
       let lastErr: unknown = null;
-      const maxAttempts = 1 + GEMINI_VISION_RETRY_DELAYS_MS.length;
+      const maxModelAttempts = 1 + GEMINI_VISION_RETRY_DELAYS_MS.length;
+      const MAX_BURST_RETRIES = 3;
+      let burstRetries = 0;
+      let stopGemini = false;
 
-      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      for (
+        let modelAttempt = 0;
+        modelAttempt < maxModelAttempts && !stopGemini;
+        modelAttempt += 1
+      ) {
         const model =
-          fallbackModels[Math.min(attempt, fallbackModels.length - 1)];
+          fallbackModels[Math.min(modelAttempt, fallbackModels.length - 1)];
         if (!model) break;
-        try {
-          const text = await runWithModel(model);
-          const localOcr = await localOcrPromise;
-          // Parse inside the attempt loop so malformed JSON falls back to the
-          // next Gemini model instead of failing the whole extraction.
-          parsedResult = parseVisionJson(
-            text,
-            "gemini",
-            hasBackImage,
-            input.gameHint,
-            localOcr,
-            input.languageHint,
-            input.preprocessQuality,
-            model,
-            extraCrops.length > 0
-          );
-          break;
-        } catch (err) {
-          lastErr = err;
-          const status = (err as { status?: number })?.status;
-          console.warn(
-            JSON.stringify({
-              event: "gemini_vision_model_fallback",
+        let skipModelDelay = false;
+
+        while (!stopGemini) {
+          try {
+            const text = await runWithModel(model);
+            const localOcr = await localOcrPromise;
+            // Parse inside the attempt loop so malformed JSON falls back to the
+            // next Gemini model instead of failing the whole extraction.
+            parsedResult = parseVisionJson(
+              text,
+              "gemini",
+              hasBackImage,
+              input.gameHint,
+              localOcr,
+              input.languageHint,
+              input.preprocessQuality,
               model,
-              attempt: attempt + 1,
-              status:
-                status ??
-                (err instanceof VisionDiagnosticError
-                  ? err.diagnosticReason
-                  : "timeout_or_network"),
-              error: err instanceof Error ? err.message.slice(0, 160) : String(err),
-            })
-          );
-          if (status === 429) {
-            geminiModelCooldownUntil.set(model, Date.now() + QUOTA_COOLDOWN_MS);
+              extraCrops.length > 0
+            );
+            break;
+          } catch (err) {
+            lastErr = err;
+            const status = (err as { status?: number })?.status;
+            const visionErr =
+              err instanceof VisionDiagnosticError ? err : null;
+            const rateLimitKind = visionErr?.rateLimitKind;
+            const is429 = status === 429;
+            const isQuota429 =
+              is429 &&
+              (rateLimitKind === "quota_exhausted" ||
+                visionErr?.quotaExhausted === true);
+            const isBurst429 = is429 && !isQuota429;
+            const retryAfterMs =
+              typeof visionErr?.retryAfterMs === "number"
+                ? visionErr.retryAfterMs
+                : null;
+
+            if (is429) {
+              visionHttp429Count += 1;
+              geminiModelCooldownUntil.set(model, Date.now() + QUOTA_COOLDOWN_MS);
+            }
+
+            console.warn(
+              JSON.stringify({
+                event: "gemini_vision_model_fallback",
+                model,
+                attempt: modelAttempt + 1,
+                status:
+                  status ??
+                  (err instanceof VisionDiagnosticError
+                    ? err.diagnosticReason
+                    : "timeout_or_network"),
+                rateLimitKind: rateLimitKind ?? null,
+                error: redactGeminiSecrets(
+                  err instanceof Error ? err.message.slice(0, 160) : String(err),
+                  apiKey
+                ),
+              })
+            );
+
+            if (isQuota429) {
+              // Hard quota/billing exhaustion: fail fast without retry loops.
+              visionQuotaExhausted = true;
+              stopGemini = true;
+              emitVisionTelemetry({
+                outcome: "error",
+                apiCalls: geminiCalls,
+                errorCode: "HTTP_429",
+                meta: {
+                  event: "gemini_429",
+                  model,
+                  rateLimitKind: "quota_exhausted",
+                  retries: 0,
+                  fallbackConfigured: Boolean(openAiKey),
+                },
+              });
+              break;
+            }
+
+            if (isBurst429) {
+              if (burstRetries >= MAX_BURST_RETRIES) {
+                stopGemini = true;
+                emitVisionTelemetry({
+                  outcome: "error",
+                  apiCalls: geminiCalls,
+                  errorCode: "HTTP_429",
+                  meta: {
+                    event: "gemini_429_retries_exhausted",
+                    model,
+                    rateLimitKind: "burst",
+                    retries: burstRetries,
+                    fallbackConfigured: Boolean(openAiKey),
+                  },
+                });
+                break;
+              }
+              burstRetries += 1;
+              visionRetryCount += 1;
+              const exponentialDelay = 1000 * 2 ** (burstRetries - 1);
+              const jitter = Math.floor(Math.random() * 250);
+              const retryDelayMs =
+                retryAfterMs !== null
+                  ? retryAfterMs
+                  : exponentialDelay + jitter;
+              emitVisionTelemetry({
+                outcome: "retry",
+                apiCalls: geminiCalls,
+                errorCode: "HTTP_429",
+                meta: {
+                  event: "gemini_429_retry",
+                  model,
+                  rateLimitKind: "burst",
+                  retryAttempt: burstRetries,
+                  retryDelayMs,
+                  usedRetryAfter: retryAfterMs !== null,
+                },
+              });
+              await sleep(retryDelayMs);
+              continue;
+            }
+
+            const retryable =
+              err instanceof VisionDiagnosticError
+                ? err.retryable
+                : !status || status === 408 || status >= 500;
+            if (status === 404) {
+              skipModelDelay = true;
+              break;
+            }
+            if (!retryable) {
+              stopGemini = true;
+              break;
+            }
+            break;
           }
-          const retryable =
-            err instanceof VisionDiagnosticError
-              ? err.retryable
-              : !status || status === 429 || status === 408 || status >= 500;
-          if (status === 404) continue;
-          if (!retryable) break;
-          if (attempt < GEMINI_VISION_RETRY_DELAYS_MS.length) {
-            await sleep(GEMINI_VISION_RETRY_DELAYS_MS[attempt]);
-          }
+        }
+        if (parsedResult) break;
+        if (
+          !stopGemini &&
+          !skipModelDelay &&
+          modelAttempt < GEMINI_VISION_RETRY_DELAYS_MS.length
+        ) {
+          await sleep(GEMINI_VISION_RETRY_DELAYS_MS[modelAttempt]);
         }
       }
 
@@ -1403,23 +1567,72 @@ export async function extractCardWithVision(input: {
                 outputTokens: geminiOutputTokens,
               }
             : null,
+          rateLimitTelemetry: {
+            http429Count: visionHttp429Count,
+            retryCount: visionRetryCount,
+            quotaExhausted: visionQuotaExhausted,
+            fallbackProvider: null,
+          },
         };
       }
 
       const geminiError =
         lastErr ?? new Error("Gemini Vision failed across all models.");
-      if (!openAiKey) throw geminiError;
+      if (!openAiKey) {
+        const diagnosticReason = getVisionDiagnosticReason(geminiError);
+        emitVisionTelemetry({
+          outcome: "error",
+          apiCalls: geminiCalls,
+          errorCode:
+            geminiError instanceof VisionDiagnosticError &&
+            geminiError.status === 429
+              ? "HTTP_429"
+              : "vision_error",
+          meta: {
+            event: "gemini_failed_no_fallback",
+            diagnosticReason,
+            quotaExhausted: visionQuotaExhausted,
+            http429Count: visionHttp429Count,
+            retries: visionRetryCount,
+          },
+        });
+        throw geminiError;
+      }
+      visionFallbackProvider = "openai";
+      const geminiDiagnosticReason = getVisionDiagnosticReason(geminiError);
       console.warn(
         JSON.stringify({
           event: "vision_provider_fallback",
           from: "gemini",
           to: "openai",
-          error:
+          diagnosticReason: geminiDiagnosticReason,
+          quotaExhausted: visionQuotaExhausted,
+          error: redactGeminiSecrets(
             geminiError instanceof Error
               ? geminiError.message.slice(0, 160)
               : String(geminiError),
+            apiKey
+          ),
         })
       );
+      emitVisionTelemetry({
+        outcome: "retry",
+        apiCalls: geminiCalls,
+        errorCode:
+          geminiError instanceof VisionDiagnosticError &&
+          geminiError.status === 429
+            ? "HTTP_429"
+            : null,
+        meta: {
+          event: "vision_provider_fallback",
+          from: "gemini",
+          to: "openai",
+          diagnosticReason: geminiDiagnosticReason,
+          quotaExhausted: visionQuotaExhausted,
+          http429Count: visionHttp429Count,
+          retries: visionRetryCount,
+        },
+      });
     }
 
     // OpenAI Vision (primary when configured, or failover after Gemini errors)
@@ -1523,8 +1736,15 @@ export async function extractCardWithVision(input: {
       ...parsedOpenAi,
       apiCalls: openAiCalls,
       usage: openAiResult.usage,
+      rateLimitTelemetry: {
+        http429Count: visionHttp429Count,
+        retryCount: visionRetryCount,
+        quotaExhausted: visionQuotaExhausted,
+        fallbackProvider: visionFallbackProvider,
+      },
     };
   } catch (err) {
+    const diagnosticReason = getVisionDiagnosticReason(err);
     return {
       provider,
       gameSlug: input.gameHint ?? null,
@@ -1544,8 +1764,22 @@ export async function extractCardWithVision(input: {
         hasBackImage,
         notes: ["Vision extraction failed — manual review required"],
       },
-      error: err instanceof Error ? err.message : "Vision extraction failed",
-      diagnosticReason: getVisionDiagnosticReason(err),
+      error: redactGeminiSecrets(
+        err instanceof Error ? err.message : "Vision extraction failed",
+        geminiKey ?? openAiKey
+      ),
+      diagnosticReason,
+      retryable:
+        err instanceof VisionDiagnosticError
+          ? err.retryable
+          : diagnosticReason === "gemini_quota_exhausted",
+      rateLimitTelemetry: {
+        http429Count: visionHttp429Count,
+        retryCount: visionRetryCount,
+        quotaExhausted:
+          visionQuotaExhausted || diagnosticReason === "gemini_quota_exhausted",
+        fallbackProvider: visionFallbackProvider,
+      },
     };
   }
 }

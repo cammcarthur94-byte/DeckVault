@@ -832,8 +832,14 @@ export function evaluateRecognitionDecision(
   }
 
   if (extraction.error && !extraction.cardName) {
+    const failedDiagnosticReason =
+      extraction.diagnosticReason ??
+      getVisionDiagnosticReason(new Error(extraction.error));
     return {
       status: "failed",
+      retryable:
+        extraction.retryable === true ||
+        failedDiagnosticReason === "gemini_quota_exhausted",
       verificationTier: "unidentified",
       confidenceScore: null,
       bestMatch: null,
@@ -844,9 +850,7 @@ export function evaluateRecognitionDecision(
       uncertainFields: ["cardName", "cardNumber", "set", "rarity"],
       extraction,
       catalogProvider,
-      diagnosticReason:
-        extraction.diagnosticReason ??
-        getVisionDiagnosticReason(new Error(extraction.error)),
+      diagnosticReason: failedDiagnosticReason,
     };
   }
 
