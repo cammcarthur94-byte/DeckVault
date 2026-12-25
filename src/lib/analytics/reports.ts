@@ -316,13 +316,16 @@ export function computeBusinessAnalytics(input: {
       );
       cursor.setUTCMonth(cursor.getUTCMonth() + 1);
     }
-    while (filledKeys.length < 3) {
-      const pad = new Date(
-        Date.UTC(firstYear, firstMonth - 1 - (3 - filledKeys.length), 1)
-      );
-      filledKeys.unshift(
-        `${pad.getUTCFullYear()}-${String(pad.getUTCMonth() + 1).padStart(2, "0")}`
-      );
+    const padCount = Math.max(0, 3 - filledKeys.length);
+    if (padCount > 0) {
+      const padded: string[] = [];
+      for (let offset = padCount; offset >= 1; offset -= 1) {
+        const pad = new Date(Date.UTC(firstYear, firstMonth - 1 - offset, 1));
+        padded.push(
+          `${pad.getUTCFullYear()}-${String(pad.getUTCMonth() + 1).padStart(2, "0")}`
+        );
+      }
+      filledKeys.unshift(...padded);
     }
   }
   const revenueTrend: RevenueTrendPoint[] = filledKeys.map((key) => {

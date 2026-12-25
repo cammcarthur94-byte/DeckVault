@@ -7,6 +7,7 @@ import { resolveRequestId } from "@/lib/monitoring/request-id";
 const AUTH_ROUTES = ["/login", "/signup"];
 const PROTECTED_PREFIXES = [
   "/dashboard",
+  "/action-center",
   "/scanning",
   "/scan-history",
   "/sift",

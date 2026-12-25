@@ -77,6 +77,7 @@ describe("Phase 1: Supported Games & Navigation Registry", () => {
     const labels = SIDEBAR_NAVIGATION.map((n) => n.label);
     expect(labels).toEqual([
       "Dashboard",
+      "Action Center",
       "Analytics",
       "Scanning",
       "Scan & Sift",

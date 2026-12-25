@@ -390,8 +390,16 @@ describe("analytics accuracy", () => {
       totalRevenue: 150,
       averageOrderValue: 75,
     });
-    expect(report.revenueTrend).toHaveLength(1);
-    expect(report.revenueTrend[0]).toMatchObject({
+    // The trend pads up to three months so a single active month still reads as a trend.
+    expect(report.revenueTrend).toHaveLength(3);
+    expect(report.revenueTrend.map((point) => point.key)).toEqual([
+      "2026-10",
+      "2026-11",
+      "2026-12",
+    ]);
+    expect(report.revenueTrend[0]).toMatchObject({ revenue: 0, orders: 0 });
+    expect(report.revenueTrend[1]).toMatchObject({ revenue: 0, orders: 0 });
+    expect(report.revenueTrend[2]).toMatchObject({
       key: "2026-12",
       revenue: 150,
       orders: 2,
