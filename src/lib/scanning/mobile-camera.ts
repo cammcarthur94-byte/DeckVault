@@ -36,8 +36,10 @@ interface TrackLike {
 
 /**
  * Resolution tiers, highest quality first. Each tier prefers the rear camera.
- * A 4:3 preview (2560x1920) is more useful for portrait cards than 16:9 because
- * it gives more vertical pixels; 4K is attempted first for detail.
+ * TCG cards are 4:3-ish, and the live viewfinder is a 3:4 portrait box, so 4:3
+ * streams are requested before 16:9. A 16:9 stream letterboxes in the viewfinder
+ * and usually caps at 1080p, which makes continuous scans much softer than
+ * native single-photo capture.
  */
 export function buildRearCameraConstraints(
   options: CameraStreamOptions = {}
@@ -46,29 +48,34 @@ export function buildRearCameraConstraints(
   const tiers: MediaStreamConstraints[] = [];
 
   if (highRes) {
-    tiers.push({
-      video: {
-        facingMode: { exact: "environment" },
-        width: { ideal: 3840, min: 1920 },
-        height: { ideal: 2160, min: 1080 },
+    tiers.push(
+      {
+        video: {
+          facingMode: { exact: "environment" },
+          width: { ideal: 4032, min: 2560 },
+          height: { ideal: 3024, min: 1920 },
+          aspectRatio: { ideal: 4 / 3 },
+        },
+        audio: false,
       },
-      audio: false,
-    });
+      {
+        video: {
+          facingMode: { exact: "environment" },
+          width: { ideal: 2560, min: 1920 },
+          height: { ideal: 1920, min: 1440 },
+          aspectRatio: { ideal: 4 / 3 },
+        },
+        audio: false,
+      }
+    );
   }
   tiers.push(
     {
       video: {
         facingMode: { exact: "environment" },
-        width: { ideal: 2560, min: 1280 },
-        height: { ideal: 1920, min: 720 },
-      },
-      audio: false,
-    },
-    {
-      video: {
-        facingMode: { exact: "environment" },
-        width: { ideal: 1920 },
-        height: { ideal: 1080 },
+        width: { ideal: 1920, min: 1280 },
+        height: { ideal: 1440, min: 960 },
+        aspectRatio: { ideal: 4 / 3 },
       },
       audio: false,
     },
@@ -77,6 +84,7 @@ export function buildRearCameraConstraints(
         facingMode: { ideal: "environment" },
         width: { ideal: 2560, min: 1280 },
         height: { ideal: 1920, min: 720 },
+        aspectRatio: { ideal: 4 / 3 },
       },
       audio: false,
     },
@@ -84,7 +92,7 @@ export function buildRearCameraConstraints(
       video: {
         facingMode: { ideal: "environment" },
         width: { ideal: 1920 },
-        height: { ideal: 1080 },
+        height: { ideal: 1440 },
       },
       audio: false,
     },
@@ -176,13 +184,15 @@ export async function applyOptimalCameraSettings(
 
 /**
  * If the granted preview stream is lower resolution than the camera reports it
- * can deliver, ask for a higher stream size up to the requested cap.
+ * can deliver, ask for a higher stream size up to the requested cap. The target
+ * is 2560px by default so the live viewfinder and canvas fallback capture stay
+ * close to the single-photo path.
  */
 export async function upgradeLowResolutionTrack(
   track: TrackLike | null | undefined,
   capsInput?: Record<string, unknown>,
-  minLongEdge = 1920,
-  maxLongEdge = 3840
+  minLongEdge = 2560,
+  maxLongEdge = 4096
 ): Promise<void> {
   if (!track || typeof track.applyConstraints !== "function") return;
   const caps = capsInput ?? readCameraCapabilities(track);
@@ -192,9 +202,14 @@ export async function upgradeLowResolutionTrack(
   if (actualLong === 0 || actualLong >= minLongEdge) return;
   const widthCaps = caps.width as { max?: number } | undefined;
   const heightCaps = caps.height as { max?: number } | undefined;
-  const maxW = widthCaps?.max;
-  const maxH = heightCaps?.max;
-  if (typeof maxW !== "number" || typeof maxH !== "number") return;
+  const maxW =
+    typeof widthCaps?.max === "number" && widthCaps.max > 0
+      ? widthCaps.max
+      : maxLongEdge;
+  const maxH =
+    typeof heightCaps?.max === "number" && heightCaps.max > 0
+      ? heightCaps.max
+      : Math.round(maxLongEdge * 0.75);
   try {
     await track.applyConstraints({
       width: { ideal: Math.min(maxW, maxLongEdge) },

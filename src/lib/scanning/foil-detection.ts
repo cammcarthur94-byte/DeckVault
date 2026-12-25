@@ -610,11 +610,21 @@ export function classifyCardFinish(input: {
             regionalAnalysis.background.foilScore >= 0.42)))
     ) {
       detectedType = "reverse_holo";
-      const cvAgrees =
-        regionalAnalysis && regionalAnalysis.artworkVsBodyContrast <= -0.08;
+      const cvAgrees = Boolean(
+        regionalAnalysis && regionalAnalysis.artworkVsBodyContrast <= -0.08
+      );
       const visionAgrees =
         visionCues?.bodyOrTextBoxFoil === true || hintType === "reverse_holo";
-      confidence = cvAgrees && visionAgrees ? 0.88 : 0.72;
+      const cvShowsArtworkFoil = Boolean(
+        regionalAnalysis &&
+          regionalAnalysis.artworkVsBodyContrast >= 0.14 &&
+          regionalAnalysis.illustration.foilScore >= 0.45
+      );
+      if (visionAgrees) {
+        confidence = cvAgrees ? 0.88 : cvShowsArtworkFoil ? 0.72 : 0.86;
+      } else {
+        confidence = 0.86;
+      }
       if (visionAgrees) evidence.push("Foil sheen observed outside illustration (body/text box)");
       if (cvAgrees) evidence.push("Regional analysis confirms higher reflectivity in body/text box than artwork");
     } else if (
@@ -632,14 +642,24 @@ export function classifyCardFinish(input: {
         : hintType === "textured_foil"
           ? "textured_foil"
           : "holo";
-      const cvAgrees =
-        regionalAnalysis && regionalAnalysis.illustration.foilScore >= 0.38;
+      const cvAgrees = Boolean(
+        regionalAnalysis && regionalAnalysis.illustration.foilScore >= 0.38
+      );
       const visionAgrees =
         visionCues?.artworkFoil === true ||
         visionCues?.fullCardFoil === true ||
         hintType === "holo" ||
         hintType === "textured_foil";
-      confidence = cvAgrees && visionAgrees ? 0.86 : 0.7;
+      const cvShowsBodyFoil = Boolean(
+        regionalAnalysis &&
+          regionalAnalysis.artworkVsBodyContrast <= -0.14 &&
+          regionalAnalysis.textBox.foilScore >= 0.42
+      );
+      if (visionAgrees) {
+        confidence = cvAgrees ? 0.88 : cvShowsBodyFoil ? 0.7 : 0.86;
+      } else {
+        confidence = 0.86;
+      }
       if (visionAgrees) evidence.push("Holographic foil cue observed in artwork/card surface");
       if (cvAgrees) evidence.push("Regional analysis confirms specular chromatic dispersion in illustration");
     } else if (
@@ -648,14 +668,29 @@ export function classifyCardFinish(input: {
       visionCues?.artworkFoil !== true &&
       visionCues?.bodyOrTextBoxFoil !== true &&
       (!regionalAnalysis ||
-        (regionalAnalysis.illustration.foilScore < 0.32 &&
-          regionalAnalysis.textBox.foilScore < 0.32))
+        (regionalAnalysis.illustration.foilScore < 0.55 &&
+          regionalAnalysis.textBox.foilScore < 0.5 &&
+          regionalAnalysis.artworkVsBodyContrast < 0.14 &&
+          regionalAnalysis.artworkVsBodyContrast > -0.14))
     ) {
       detectedType = "non_holo";
-      // Single-image non-holo on a card that also has a reverse-holo/foil variant
-      // stays "likely" (needs confirmation) rather than blindly "verified" unless multi-angle confirms.
-      confidence = isSingleImage && availableFinishes.length > 1 ? 0.68 : 0.86;
+      // Vision explicitly reads a matte/non-holo card. When regional CV shows no
+      // directional foil signal, verify it instead of forcing every multi-finish
+      // single-image card into review. Missing CV analysis still stays in review.
+      const cvAgrees = Boolean(
+        regionalAnalysis &&
+          regionalAnalysis.illustration.foilScore < 0.32 &&
+          regionalAnalysis.textBox.foilScore < 0.32
+      );
+      if (!regionalAnalysis) {
+        confidence = isSingleImage && availableFinishes.length > 1 ? 0.68 : 0.86;
+      } else {
+        confidence = cvAgrees ? 0.88 : 0.86;
+      }
       evidence.push("No holographic reflection detected across card regions");
+      if (cvAgrees) {
+        evidence.push("Regional analysis confirms matte surface across artwork and text box");
+      }
     }
   }
 

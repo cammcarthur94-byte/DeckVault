@@ -465,7 +465,8 @@ async function warpQuadToCard(
  * can never be cut off.
  */
 async function detectAnalysisTrimBox(
-  raw: RawImage
+  raw: RawImage,
+  options?: { allowLandscape?: boolean }
 ): Promise<{ left: number; top: number; width: number; height: number } | null> {
   try {
     const trimmed = await sharp(raw.data, rawOptions(raw))
@@ -485,7 +486,10 @@ async function detectAnalysisTrimBox(
     // Standard TCG card aspect ratio is ~1.39 (63x88mm) to ~1.45 (59x86mm).
     // Accept trimmed bounds only if they look like a card and remove meaningful margin.
     const removedMeaningfulMargin = areaRatio < 0.94 && areaRatio >= 0.2;
-    const plausibleCardAspect = aspect >= 1.15 && aspect <= 1.75;
+    const plausibleCardAspect = options?.allowLandscape
+      ? (aspect >= 1.15 && aspect <= 1.75) ||
+        (aspect >= 1 / 1.75 && aspect <= 1 / 1.15)
+      : aspect >= 1.15 && aspect <= 1.75;
 
     if (removedMeaningfulMargin && plausibleCardAspect && tw >= 220 && th >= 300) {
       const left = Math.max(0, -(info.trimOffsetLeft ?? 0));
@@ -517,6 +521,14 @@ async function extractEnhancedCrop(
   } catch {
     return null;
   }
+}
+
+/**
+ * Perspective warp is opt-in because the colour-difference quad can include
+ * hands, shadows, or glare and crop the card. Default: keep the full frame.
+ */
+function isAutoPerspectiveWarpEnabled(): boolean {
+  return process.env.ENABLE_AUTO_PERSPECTIVE_WARP === "true";
 }
 
 /**
@@ -553,12 +565,13 @@ export async function preprocessCardImageForRecognition(
   };
   let wasRotatedUpright = false;
 
-  // Only rotate a landscape image when the card itself looks sideways. A
-  // portrait card inside a landscape phone video frame must stay upright.
+  // Only rotate a landscape image when the trim box gives strong evidence the
+  // card itself is sideways. When trimming fails, keep the frame unchanged.
   if (raw.width > raw.height * 1.18) {
-    const preTrim = await detectAnalysisTrimBox(raw);
-    const cardLooksSideways =
-      !preTrim || preTrim.width > preTrim.height * 1.08;
+    const preTrim = await detectAnalysisTrimBox(raw, { allowLandscape: true });
+    const cardLooksSideways = Boolean(
+      preTrim && preTrim.width > preTrim.height * 1.08
+    );
     if (cardLooksSideways) {
       const rotated = await sharp(raw.data, rawOptions(raw))
         .rotate(90)
@@ -574,15 +587,15 @@ export async function preprocessCardImageForRecognition(
     }
   }
 
-  // 2. Card boundary and perspective check. Correct perspective only when the
-  // card edges are clearly visible and strongly skewed; otherwise keep full
+  // 2. Card boundary and perspective check. Quad metrics are always recorded
+  // for diagnostics, but warping is opt-in. By default keep the full upright
   // frame so card edges are never cut off. The original upload stays stored.
   const quad = await detectCardQuad(raw);
   const perspectiveSkew = Number((quad?.skew ?? 0).toFixed(4));
   const boundaryDetected = Boolean(quad);
   let perspectiveCorrected = false;
   let recognition: { data: Buffer; info: { width: number; height: number } } | null = null;
-  if (quad && quad.skew >= 0.055) {
+  if (isAutoPerspectiveWarpEnabled() && quad && quad.skew >= 0.055) {
     const warped = await warpQuadToCard(raw, quad);
     if (warped) {
       recognition = {

@@ -15,6 +15,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { SUPPORTED_GAMES } from "@/lib/config/games";
+import { getGameFinishOptions } from "@/lib/scanning/finish-options";
 import type { CatalogCardResult } from "@/lib/scanning/types";
 import {
   formatConditionLabel,
@@ -57,17 +58,6 @@ const CONDITIONS = [
   { value: "moderately_played", label: "Moderately Played" },
   { value: "heavily_played", label: "Heavily Played" },
   { value: "damaged", label: "Damaged" },
-];
-
-const FINISH_OPTIONS = [
-  { value: "all", label: "Any Finish" },
-  { value: "normal", label: "Normal / Non-Foil" },
-  { value: "holofoil", label: "Holofoil / Foil" },
-  { value: "reverseHolofoil", label: "Reverse Holofoil" },
-  { value: "1stEditionHolofoil", label: "1st Edition Holofoil" },
-  { value: "1stEditionNormal", label: "1st Edition Normal" },
-  { value: "unlimitedHolofoil", label: "Unlimited Holofoil" },
-  { value: "etched", label: "Etched Foil" },
 ];
 
 const PRINTING_OPTIONS = [
@@ -274,11 +264,11 @@ function resolveInitialPrinting(raw: string | null | undefined): string {
 function formatFinishLabel(raw: string | null | undefined): string {
   if (!raw) return "Standard";
   const map: Record<string, string> = {
-    normal: "Normal",
-    "non-foil": "Non-Foil",
-    nonfoil: "Non-Foil",
-    holofoil: "Holofoil",
-    holo: "Holofoil",
+    normal: "Non-Holo",
+    "non-foil": "Non-Holo",
+    nonfoil: "Non-Holo",
+    holofoil: "Holo",
+    holo: "Holo",
     foil: "Foil",
     reverseHolofoil: "Reverse Holo",
     "reverse-holo": "Reverse Holo",
@@ -406,8 +396,12 @@ export function ReviewItemDialog({
     SUPPORTED_GAMES.find((g) => g.slug === searchGame)?.name ?? searchGame;
   const activeRarityLabel =
     rarityOptions.find((r) => r.value === searchRarity)?.label ?? searchRarity;
+  const finishOptions = [
+    { value: "all", label: "Any Finish" },
+    ...getGameFinishOptions(searchGame, [searchFinish]),
+  ];
   const activeFinishLabel =
-    FINISH_OPTIONS.find((f) => f.value === searchFinish)?.label ?? searchFinish;
+    finishOptions.find((f) => f.value === searchFinish)?.label ?? searchFinish;
   const activePrintingLabel =
     PRINTING_OPTIONS.find((p) => p.value === searchPrinting)?.label ??
     searchPrinting;
@@ -1091,6 +1085,7 @@ export function ReviewItemDialog({
                         if (v) {
                           setSearchGame(v);
                           setSearchRarity("all");
+                          setSearchFinish("all");
                         }
                       }}
                     >
@@ -1183,7 +1178,7 @@ export function ReviewItemDialog({
                         <SelectValue>{activeFinishLabel}</SelectValue>
                       </SelectTrigger>
                       <SelectContent>
-                        {FINISH_OPTIONS.map((f) => (
+                        {finishOptions.map((f) => (
                           <SelectItem key={f.value} value={f.value}>
                             {f.label}
                           </SelectItem>

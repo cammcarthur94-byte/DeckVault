@@ -155,6 +155,10 @@ export function formatConditionLabel(condition: string | undefined | null): stri
 
 export function formatFinishLabel(finish: string | undefined | null): string {
   if (!finish) return "Unconfirmed";
+  const norm = finish.toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (norm === "normal" || norm === "nonfoil" || norm === "nonholo") {
+    return "Non-Holo";
+  }
   return finish
     .replace(/[_-]/g, " ")
     .replace(/([a-z])([A-Z])/g, "$1 $2")

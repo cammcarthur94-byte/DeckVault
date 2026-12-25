@@ -383,11 +383,11 @@ export function formatConditionLabel(value: string | null | undefined): string {
 }
 
 const FINISH_LABELS: Record<string, string> = {
-  normal: "Normal",
-  "non-foil": "Non-Foil",
-  nonfoil: "Non-Foil",
-  holo: "Holofoil",
-  holofoil: "Holofoil",
+  normal: "Non-Holo",
+  "non-foil": "Non-Holo",
+  nonfoil: "Non-Holo",
+  holo: "Holo",
+  holofoil: "Holo",
   foil: "Foil",
   reverseholofoil: "Reverse Holo",
   reverseholo: "Reverse Holo",

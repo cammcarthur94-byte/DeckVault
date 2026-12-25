@@ -357,6 +357,7 @@ export function MobileScanner({
     Map<string, { timestamp: number; scanItemId: string; title: string | null }>
   >(new Map());
   const allowDuplicateScanIdsRef = useRef<Set<string>>(new Set());
+  const duplicatePendingIdsRef = useRef<Set<string>>(new Set());
   const undoneScanIdsRef = useRef<Set<string>>(new Set());
   const audioContextRef = useRef<AudioContext | null>(null);
   const feedbackEnabledRef = useRef(true);
@@ -732,6 +733,10 @@ export function MobileScanner({
       allowDuplicateScanIdsRef.current.has(scanItemId);
     const variantKey = meta?.variantKey ?? null;
 
+    if (!allowDuplicate && duplicatePendingIdsRef.current.has(scanItemId)) {
+      return "duplicate_prompt";
+    }
+
     if (!allowDuplicate && variantKey) {
       const prior = savedVariantsRef.current.get(variantKey);
       if (
@@ -740,6 +745,7 @@ export function MobileScanner({
         Date.now() - prior.timestamp < DUPLICATE_CONFIRM_WINDOW_MS
       ) {
         autoSaveAttemptedRef.current.add(scanItemId);
+        duplicatePendingIdsRef.current.add(scanItemId);
         setDuplicatePrompt({
           scanItemId,
           cardName: meta?.cardName ?? null,
@@ -763,6 +769,7 @@ export function MobileScanner({
 
     if (options?.allowDuplicateInSession) {
       allowDuplicateScanIdsRef.current.add(scanItemId);
+      duplicatePendingIdsRef.current.delete(scanItemId);
     }
     saveInFlightRef.current.add(scanItemId);
     setRecent((prev) =>
@@ -797,6 +804,7 @@ export function MobileScanner({
       if (res.status === 409 && json.code === "DUPLICATE_IN_SESSION") {
         saveInFlightRef.current.delete(scanItemId);
         autoSaveAttemptedRef.current.add(scanItemId);
+        duplicatePendingIdsRef.current.add(scanItemId);
         setDuplicatePrompt({
           scanItemId,
           cardName: meta?.cardName ?? null,
@@ -1924,6 +1932,7 @@ export function MobileScanner({
     const prompt = duplicatePrompt;
     if (!prompt) return;
     setDuplicatePrompt(null);
+    duplicatePendingIdsRef.current.delete(prompt.scanItemId);
     try {
       const res = await fetch(`/api/scanning/mobile/${token}/save`, {
         method: "POST",

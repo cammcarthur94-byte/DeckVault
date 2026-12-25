@@ -25,6 +25,7 @@ import {
   X,
 } from "lucide-react";
 import { SUPPORTED_GAMES } from "@/lib/config/games";
+import { getGameFinishOptions } from "@/lib/scanning/finish-options";
 import { getUnconfiguredAdapterNotice } from "@/lib/scanning/game-registry";
 import {
   buildScanResultsCsv,
@@ -1778,20 +1779,13 @@ export function ScanResultsTable({
                     const cellSelectClass =
                       "h-7 w-full rounded border border-transparent bg-transparent px-1 text-xs text-foreground transition-colors hover:border-border/80 focus:border-primary focus:bg-background focus:outline-none focus:ring-1 focus:ring-primary/30 cursor-pointer";
 
-                    const finishOptions = Array.from(
-                      new Set([
-                        ...(fields.finish ? [fields.finish] : []),
-                        ...((item.vision_raw?.foilDetection?.available_finishes
-                          ?.length ?? 0) > 0
-                          ? item.vision_raw!.foilDetection!.available_finishes
-                          : [
-                              "normal",
-                              "holofoil",
-                              "reverseHolofoil",
-                              "etched",
-                              "foil",
-                            ]),
-                      ])
+                    const finishOptions = getGameFinishOptions(
+                      fields.gameSlug,
+                      [
+                        fields.finish,
+                        ...(item.vision_raw?.foilDetection?.available_finishes ??
+                          []),
+                      ]
                     );
 
                     const thumbSrc =
@@ -2083,8 +2077,8 @@ export function ScanResultsTable({
                                 <option value="">Select finish...</option>
                               )}
                               {finishOptions.map((fin) => (
-                                <option key={fin} value={fin}>
-                                  {formatFinishLabel(fin)}
+                                <option key={fin.value} value={fin.value}>
+                                  {fin.label}
                                 </option>
                               ))}
                               <option value="__unlisted__">

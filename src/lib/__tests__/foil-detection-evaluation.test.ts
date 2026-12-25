@@ -129,6 +129,43 @@ describe("Phase 10: Advanced Foil & Finish Detection Evaluation", () => {
     expect(glareResult.finish_type).toBe("unknown");
   });
 
+  it("keeps non-holo in review when regional CV is missing, and verifies a clear vision non-holo with agreeing CV", async () => {
+    const matteBuf = await renderSyntheticCard({
+      artworkMode: "matte",
+      bodyMode: "matte",
+    });
+    const matteReg = await analyzeCardRegionsForFoil(matteBuf, "pokemon");
+
+    const noCv = classifyCardFinish({
+      gameSlug: "pokemon",
+      catalogCard: makeCard({}),
+      visionCues: { finishHint: "non-foil" },
+      isSingleImage: true,
+    });
+    expect(noCv.finish_type).toBe("non_holo");
+    expect(noCv.verification_status).toBe("needs_review");
+
+    const withCv = classifyCardFinish({
+      gameSlug: "pokemon",
+      catalogCard: makeCard({}),
+      regionalAnalysis: matteReg,
+      visionCues: { finishHint: "non-foil" },
+      isSingleImage: true,
+    });
+    expect(withCv.finish_type).toBe("non_holo");
+    expect(withCv.catalog_finish_label).toBe("normal");
+    expect(withCv.verification_status).toBe("verified");
+
+    const reverseVisionOnly = classifyCardFinish({
+      gameSlug: "pokemon",
+      catalogCard: makeCard({}),
+      visionCues: { finishHint: "reverse_holo", bodyOrTextBoxFoil: true },
+      isSingleImage: true,
+    });
+    expect(reverseVisionOnly.finish_type).toBe("reverse_holo");
+    expect(reverseVisionOnly.verification_status).toBe("verified");
+  });
+
   it("verifies Reverse Holo, Holo, and Non-Holo from multi-angle mobile tilt frames with zero extra Gemini calls", async () => {
     const reverseFrames = await Promise.all([
       renderSyntheticCard({ artworkMode: "matte", bodyMode: "matte", shiftPhase: 0 }),
@@ -223,9 +260,8 @@ describe("Phase 10: Advanced Foil & Finish Detection Evaluation", () => {
         },
       },
       {
-        id: "poke-pikachu-nonholo-ambiguous",
+        id: "poke-pikachu-nonholo-verified",
         expectedType: "non_holo",
-        expectReviewOrUnknown: true,
         input: {
           gameSlug: "pokemon",
           catalogCard: makeCard({}),

@@ -94,39 +94,45 @@ async function classifyGameFromImageWithGemini(input: {
   let hasUsage = false;
 
   for (const model of models.slice(0, 2)) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 6000);
     try {
       apiCalls += 1;
-      const res = await withGeminiConcurrency(() =>
-        fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            signal: controller.signal,
-            body: JSON.stringify({
-              contents: [
-                {
-                  parts: [
-                    { text: GAME_ROUTER_PROMPT },
-                    {
-                      inlineData: {
-                        mimeType: input.mimeType,
-                        data: input.imageBase64,
+      // Start the abort timer inside the concurrency callback so queued calls
+      // never time out while waiting for a slot.
+      const res = await withGeminiConcurrency(async () => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 10_000);
+        try {
+          return await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              signal: controller.signal,
+              body: JSON.stringify({
+                contents: [
+                  {
+                    parts: [
+                      { text: GAME_ROUTER_PROMPT },
+                      {
+                        inlineData: {
+                          mimeType: input.mimeType,
+                          data: input.imageBase64,
+                        },
                       },
-                    },
-                  ],
+                    ],
+                  },
+                ],
+                generationConfig: {
+                  responseMimeType: "application/json",
+                  temperature: 0,
                 },
-              ],
-              generationConfig: {
-                responseMimeType: "application/json",
-                temperature: 0,
-              },
-            }),
-          }
-        )
-      );
+              }),
+            }
+          );
+        } finally {
+          clearTimeout(timer);
+        }
+      });
       if (!res.ok) continue;
       const data = (await res.json()) as {
         candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
@@ -167,8 +173,6 @@ async function classifyGameFromImageWithGemini(input: {
       }
     } catch {
       // Fast router failures fall through to deterministic signals.
-    } finally {
-      clearTimeout(timer);
     }
   }
   return {

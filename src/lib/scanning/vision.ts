@@ -400,7 +400,7 @@ function parseVisionJson(
   } catch {
     throw new VisionDiagnosticError("Invalid JSON response from Vision", {
       diagnosticReason: "Invalid JSON",
-      retryable: false,
+      retryable: true,
     });
   }
 
@@ -657,6 +657,14 @@ function parseVisionJson(
 // so batch scans don't burn 1-2s per card retrying an exhausted model bucket.
 const geminiModelCooldownUntil = new Map<string, number>();
 const QUOTA_COOLDOWN_MS = 5 * 60 * 1000;
+const DEFAULT_GEMINI_VISION_TIMEOUT_MS = 22_000;
+
+function getGeminiVisionTimeoutMs(): number {
+  const configured = Number(process.env.GEMINI_VISION_TIMEOUT_MS);
+  return Number.isFinite(configured) && configured > 0
+    ? configured
+    : DEFAULT_GEMINI_VISION_TIMEOUT_MS;
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -734,30 +742,40 @@ async function callGeminiOnce(
     });
   }
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 12_000);
   let res: Response;
+  let abortedByTimeout = false;
   try {
-    res = await withGeminiConcurrency(() =>
-      fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          signal: controller.signal,
-          body: JSON.stringify({
-            contents: [{ parts }],
-            generationConfig: {
-              responseMimeType: "application/json",
-              temperature: 0.1,
-            },
-          }),
-        }
-      )
-    );
+    // Start the abort timer only after a concurrency slot is granted, so queued
+    // requests do not burn their timeout while waiting behind other calls.
+    res = await withGeminiConcurrency(async () => {
+      const requestController = new AbortController();
+      const timeout = setTimeout(() => {
+        abortedByTimeout = true;
+        requestController.abort();
+      }, getGeminiVisionTimeoutMs());
+      try {
+        return await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            signal: requestController.signal,
+            body: JSON.stringify({
+              contents: [{ parts }],
+              generationConfig: {
+                responseMimeType: "application/json",
+                temperature: 0.1,
+              },
+            }),
+          }
+        );
+      } finally {
+        clearTimeout(timeout);
+      }
+    });
   } catch (err) {
     const isAbort =
-      controller.signal.aborted ||
+      abortedByTimeout ||
       (err instanceof Error &&
         (err.name === "AbortError" || err.name === "TimeoutError"));
     if (isAbort) {
@@ -770,8 +788,6 @@ async function callGeminiOnce(
       `Gemini Vision network error: ${err instanceof Error ? err.message : String(err)}`,
       { diagnosticReason: "Vision network error", retryable: true }
     );
-  } finally {
-    clearTimeout(timeout);
   }
 
   if (!res.ok) {
@@ -795,7 +811,7 @@ async function callGeminiOnce(
   let data: {
     candidates?: Array<{
       finishReason?: string;
-      content?: { parts?: Array<{ text?: string }> };
+      content?: { parts?: Array<{ text?: string; thought?: boolean }> };
     }>;
     usageMetadata?: {
       promptTokenCount?: number;
@@ -807,13 +823,21 @@ async function callGeminiOnce(
   } catch {
     throw new VisionDiagnosticError("Invalid JSON response envelope from Gemini Vision", {
       diagnosticReason: "Invalid JSON",
-      retryable: false,
+      retryable: true,
     });
   }
   const candidate = data.candidates?.[0];
   const usageMetadata = data.usageMetadata;
+  // Gemini thinking models can return reasoning parts before the answer. Use
+  // the first non-thought text part instead of assuming parts[0].
+  const answerPart = candidate?.content?.parts?.find(
+    (part) =>
+      !part.thought &&
+      typeof part.text === "string" &&
+      part.text.trim().length > 0
+  );
   return {
-    text: candidate?.content?.parts?.[0]?.text ?? null,
+    text: answerPart?.text ?? null,
     finishReason: candidate?.finishReason ?? null,
     usage: usageMetadata
       ? {
@@ -964,9 +988,12 @@ export async function extractCardWithVision(input: {
     new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500)),
   ]);
 
+  const geminiKey = process.env.GEMINI_API_KEY?.trim() || null;
+  const openAiKey = process.env.OPENAI_API_KEY?.trim() || null;
+
   try {
-    if (provider === "gemini") {
-      const apiKey = process.env.GEMINI_API_KEY!.trim();
+    if (provider === "gemini" && geminiKey) {
+      const apiKey = geminiKey;
       const allModels = resolveGeminiVisionModels(
         process.env.GEMINI_VISION_MODEL
       );
@@ -1034,8 +1061,7 @@ export async function extractCardWithVision(input: {
         );
       };
 
-      let text: string | null = null;
-      let usedModel: string | null = null;
+      let parsedResult: VisionExtractionResult | null = null;
       let lastErr: unknown = null;
       const maxAttempts = 1 + GEMINI_VISION_RETRY_DELAYS_MS.length;
 
@@ -1044,8 +1070,21 @@ export async function extractCardWithVision(input: {
           fallbackModels[Math.min(attempt, fallbackModels.length - 1)];
         if (!model) break;
         try {
-          text = await runWithModel(model);
-          usedModel = model;
+          const text = await runWithModel(model);
+          const localOcr = await localOcrPromise;
+          // Parse inside the attempt loop so malformed JSON falls back to the
+          // next Gemini model instead of failing the whole extraction.
+          parsedResult = parseVisionJson(
+            text,
+            "gemini",
+            hasBackImage,
+            input.gameHint,
+            localOcr,
+            input.languageHint,
+            input.preprocessQuality,
+            model,
+            extraCrops.length > 0
+          );
           break;
         } catch (err) {
           lastErr = err;
@@ -1055,7 +1094,11 @@ export async function extractCardWithVision(input: {
               event: "gemini_vision_model_fallback",
               model,
               attempt: attempt + 1,
-              status: status ?? "timeout_or_network",
+              status:
+                status ??
+                (err instanceof VisionDiagnosticError
+                  ? err.diagnosticReason
+                  : "timeout_or_network"),
               error: err instanceof Error ? err.message.slice(0, 160) : String(err),
             })
           );
@@ -1074,36 +1117,42 @@ export async function extractCardWithVision(input: {
         }
       }
 
-      if (!text) {
-        throw lastErr ?? new Error("Gemini Vision failed across all models.");
+      if (parsedResult) {
+        return {
+          ...parsedResult,
+          apiCalls: geminiCalls,
+          usage: geminiHasUsage
+            ? {
+                inputTokens: geminiInputTokens,
+                outputTokens: geminiOutputTokens,
+              }
+            : null,
+        };
       }
 
-      const localOcr = await localOcrPromise;
-      const parsed = parseVisionJson(
-        text,
-        "gemini",
-        hasBackImage,
-        input.gameHint,
-        localOcr,
-        input.languageHint,
-        input.preprocessQuality,
-        usedModel,
-        extraCrops.length > 0
+      const geminiError =
+        lastErr ?? new Error("Gemini Vision failed across all models.");
+      if (!openAiKey) throw geminiError;
+      console.warn(
+        JSON.stringify({
+          event: "vision_provider_fallback",
+          from: "gemini",
+          to: "openai",
+          error:
+            geminiError instanceof Error
+              ? geminiError.message.slice(0, 160)
+              : String(geminiError),
+        })
       );
-      return {
-        ...parsed,
-        apiCalls: geminiCalls,
-        usage: geminiHasUsage
-          ? {
-              inputTokens: geminiInputTokens,
-              outputTokens: geminiOutputTokens,
-            }
-          : null,
-      };
     }
 
-    // OpenAI Vision fallback
-    const apiKey = process.env.OPENAI_API_KEY!.trim();
+    // OpenAI Vision (primary when configured, or failover after Gemini errors)
+    if (!openAiKey) {
+      throw new Error(
+        "No AI Vision provider key configured (GEMINI_API_KEY or OPENAI_API_KEY)."
+      );
+    }
+    const apiKey = openAiKey;
     const content: Array<Record<string, unknown>> = [
       {
         type: "text",

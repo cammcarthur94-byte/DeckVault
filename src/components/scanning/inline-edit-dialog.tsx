@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { Loader2, Pencil, RotateCcw } from "lucide-react";
 import { SUPPORTED_GAMES } from "@/lib/config/games";
+import { getGameFinishOptions } from "@/lib/scanning/finish-options";
 import {
   resolveEffectiveCardFields,
   type ScanItemRecord,
@@ -45,17 +46,6 @@ const CONDITION_OPTIONS = [
   { value: "moderately_played", label: "Moderately Played" },
   { value: "heavily_played", label: "Heavily Played" },
   { value: "damaged", label: "Damaged" },
-];
-
-const FINISH_OPTIONS = [
-  { value: "normal", label: "Normal / Non-Foil" },
-  { value: "holofoil", label: "Holofoil" },
-  { value: "reverseHolofoil", label: "Reverse Holofoil" },
-  { value: "foil", label: "Foil" },
-  { value: "etched", label: "Etched Foil" },
-  { value: "1stEditionHolofoil", label: "1st Edition Holofoil" },
-  { value: "1stEditionNormal", label: "1st Edition Normal" },
-  { value: "unlimitedHolofoil", label: "Unlimited Holofoil" },
 ];
 
 const RARITY_OPTIONS_BY_GAME: Record<string, string[]> = {
@@ -188,10 +178,7 @@ export function InlineEditDialog({
   const matchedRarityValue =
     rarityList.find((r) => r.toLowerCase() === rarity.toLowerCase()) ?? "";
 
-  const finishList =
-    finish && !FINISH_OPTIONS.some((f) => f.value === finish)
-      ? [{ value: finish, label: finish }, ...FINISH_OPTIONS]
-      : FINISH_OPTIONS;
+  const finishList = getGameFinishOptions(gameSlug, [finish]);
 
   const activeGameLabel =
     SUPPORTED_GAMES.find((g) => g.slug === gameSlug)?.name ?? gameSlug;
