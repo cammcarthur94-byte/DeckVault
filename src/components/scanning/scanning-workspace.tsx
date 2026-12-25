@@ -42,6 +42,7 @@ import {
   mergeScanItemsWithLocal,
   sortScanItemsByBatchOrder,
 } from "@/lib/scanning/batch-order";
+import { resolveInitialSessionState } from "@/lib/scanning/session-selection";
 import type {
   ScanItemRecord,
   ScanSessionRecord,
@@ -128,20 +129,19 @@ export function ScanningWorkspace({
 }: ScanningWorkspaceProps) {
   const orderedGames = orderGamesByPreference(preferences.preferredGames);
   const [sessions, setSessions] = useState<ScanSessionRecord[]>(initialSessions);
-  const resolvedInitial =
-    (initialSessionId &&
-      initialSessions.find((s) => s.id === initialSessionId)) ||
-    initialSessions[0] ||
-    null;
+  const initialSessionState = resolveInitialSessionState(
+    initialSessionId,
+    initialSessions
+  );
   const [activeSessionId, setActiveSessionId] = useState<string | null>(
-    initialSessionId ? (resolvedInitial?.id ?? null) : null
+    initialSessionState.activeSessionId
   );
   const [activeSession, setActiveSession] = useState<ScanSessionRecord | null>(
-    initialSessionId ? resolvedInitial : null
+    initialSessionState.activeSession
   );
   // Step 1: 3-option launcher ("choose") -> clicking Computer or Mobile starts a brand-new blank session.
-  const [intakeMode, setIntakeMode] = useState<"choose" | "upload" | "qr">(() =>
-    initialSessionId && resolvedInitial ? "upload" : "choose"
+  const [intakeMode, setIntakeMode] = useState<"choose" | "upload" | "qr">(
+    initialSessionState.intakeMode
   );
   const [endingAndStarting, setEndingAndStarting] = useState(false);
   const [items, setItems] = useState<ScanItemRecord[]>([]);
@@ -154,7 +154,9 @@ export function ScanningWorkspace({
   const [realtimeStatus, setRealtimeStatus] = useState<
     "connected" | "reconnecting" | "polling" | "offline"
   >("polling");
-  const [loadingSession, setLoadingSession] = useState(false);
+  const [loadingSession, setLoadingSession] = useState(
+    Boolean(initialSessionState.activeSessionId)
+  );
 
   // Create session
   const [newSessionName, setNewSessionName] = useState("");
@@ -256,9 +258,12 @@ export function ScanningWorkspace({
       setQrError(json.qrError ?? null);
       setQrStatus(json.qrStatus ?? null);
       setQrGuidance(Array.isArray(json.qrGuidance) ? json.qrGuidance : []);
-      setSessions((prev) =>
-        prev.map((s) => (s.id === json.session.id ? json.session : s))
-      );
+      setSessions((prev) => {
+        const exists = prev.some((s) => s.id === json.session.id);
+        return exists
+          ? prev.map((s) => (s.id === json.session.id ? json.session : s))
+          : [json.session, ...prev];
+      });
     } catch {
       if (seq === loadSeqRef.current) {
         setBannerError("Network error while loading scanning session.");
@@ -270,47 +275,41 @@ export function ScanningWorkspace({
 
   useEffect(() => {
     if (!activeSessionId) return;
-    let cancelled = false;
-    fetch(`/api/scanning/sessions/${activeSessionId}`)
-      .then((res) => res.json().then((json) => ({ ok: res.ok, json })))
-      .then(({ ok, json }) => {
-        if (cancelled) return;
-        if (!ok) {
-          setBannerError(json.error || "Failed to load scanning session.");
-          return;
-        }
-        setActiveSession(json.session);
-        const initialItems: ScanItemRecord[] = Array.from(
-          new Map<string, ScanItemRecord>(
-            (json.items ?? []).map(
-              (item: ScanItemRecord) =>
-                [item.id, item] as [string, ScanItemRecord]
-            )
-          ).values()
-        );
-        syncBatchIndexFloor(initialItems);
-        openPendingReviewItem(initialItems);
-        setItems((prev) =>
-          mergeScanItemsWithLocal(initialItems, prev, activeSessionId)
-        );
-        setQrDataUrl(json.qrDataUrl ?? null);
-        setMobileUrl(json.mobileUrl ?? null);
-        setQrError(json.qrError ?? null);
-        setQrStatus(json.qrStatus ?? null);
-        setQrGuidance(Array.isArray(json.qrGuidance) ? json.qrGuidance : []);
-        setSessions((prev) =>
-          prev.map((s) => (s.id === json.session.id ? json.session : s))
-        );
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setBannerError("Network error while loading scanning session.");
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeSessionId, syncBatchIndexFloor, openPendingReviewItem]);
+    void loadSessionDetail(activeSessionId);
+  }, [activeSessionId, loadSessionDetail]);
+
+  // Keep state in sync when the URL requests another session (back/forward or link navigation).
+  useEffect(() => {
+    if (!initialSessionId) return;
+    const matched =
+      initialSessions.find((session) => session.id === initialSessionId) ?? null;
+    setActiveSessionId((prev) =>
+      prev === initialSessionId ? prev : initialSessionId
+    );
+    setActiveSession((prev) =>
+      prev?.id === initialSessionId ? prev : matched
+    );
+    setIntakeMode((prev) => (prev === "choose" ? "upload" : prev));
+  }, [initialSessionId, initialSessions]);
+
+  // Reflect the selected session in the URL so refreshes and shared links reopen it.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (window.location.pathname !== "/scanning") return;
+    const url = new URL(window.location.href);
+    if (activeSessionId) {
+      if (url.searchParams.get("session") === activeSessionId) return;
+      url.searchParams.set("session", activeSessionId);
+    } else {
+      if (!url.searchParams.has("session")) return;
+      url.searchParams.delete("session");
+    }
+    window.history.replaceState(
+      window.history.state,
+      "",
+      `${url.pathname}${url.search}${url.hash}`
+    );
+  }, [activeSessionId]);
 
   // Realtime with reconnect, polling fallback, focus refresh, and deduplicated reloads.
   useEffect(() => {
@@ -468,6 +467,7 @@ export function ScanningWorkspace({
       setSessions((prev) => [json.session, ...prev]);
       setActiveSessionId(json.session.id);
       setActiveSession(json.session);
+      setIntakeMode("upload");
       setQrDataUrl(json.qrDataUrl ?? null);
       setMobileUrl(json.mobileUrl ?? null);
       setQrError(json.qrError ?? null);
@@ -1014,7 +1014,7 @@ export function ScanningWorkspace({
       for (const url of previewUrlsRef.current) URL.revokeObjectURL(url);
       previewUrlsRef.current = [];
       setNewSessionName("");
-      setIntakeMode("choose");
+      setIntakeMode("upload");
       setBannerInfo(
         `Previous session completed. Started fresh session "${created.name}".`
       );
@@ -1274,6 +1274,11 @@ export function ScanningWorkspace({
               onValueChange={(v) => {
                 if (v) {
                   setActiveSessionId(v);
+                  setActiveSession(
+                    sessions.find((session) => session.id === v) ?? null
+                  );
+                  setIntakeMode("upload");
+                  setItems([]);
                 }
               }}
             >
@@ -1377,7 +1382,50 @@ export function ScanningWorkspace({
       )}
 
       {/* Step 1: 3-Option Launcher vs Step 2: Blank Session + Focused Intake + Scan Details + Table */}
-      {intakeMode === "choose" || !activeSession ? (
+      {activeSessionId && !activeSession ? (
+        <Card className="shadow-xs">
+          <CardContent className="flex flex-col items-center justify-center gap-2 py-12 text-center">
+            {loadingSession || !bannerError ? (
+              <>
+                <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+                <p className="text-sm font-medium">Loading scan session...</p>
+                <p className="text-xs text-muted-foreground">
+                  Fetching the scanned items for this batch.
+                </p>
+              </>
+            ) : (
+              <>
+                <AlertTriangle className="h-6 w-6 text-destructive" />
+                <p className="text-sm font-medium">
+                  Could not open this scan session
+                </p>
+                <p className="max-w-md text-xs text-muted-foreground">
+                  {bannerError}
+                </p>
+                <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      if (activeSessionId) void loadSessionDetail(activeSessionId);
+                    }}
+                  >
+                    Try again
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    nativeButton={false}
+                    render={<Link href="/scan-history" />}
+                  >
+                    Back to Scan History
+                  </Button>
+                </div>
+              </>
+            )}
+          </CardContent>
+        </Card>
+      ) : intakeMode === "choose" || !activeSession ? (
         <div className="space-y-6">
           <div className="grid gap-4 md:grid-cols-3">
             {/* Option 1: Upload from Computer (drag-and-drop zone) */}

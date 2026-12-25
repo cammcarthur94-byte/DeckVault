@@ -10,6 +10,18 @@ import {
   resolveGeminiVisionModels,
 } from "@/lib/scanning/gemini-models";
 import type { PokemonRoiCropImages } from "@/lib/scanning/pokemon-roi";
+import {
+  normalizeFoilLocation,
+  normalizeFoilPatternSubtype,
+  normalizeMtgFoilPatternSubtype,
+  normalizeMtgFoilSurfaceType,
+} from "@/lib/scanning/foil-detection";
+import {
+  getAllExpandedGameFoilPrompts,
+  getExpandedGameFoilPrompt,
+  isExpandedGameSlug,
+  normalizeGameFoilPattern,
+} from "@/lib/scanning/game-foil-taxonomy";
 import type { ImageQualityMetrics } from "@/lib/scanning/image-preprocess";
 import { runLocalOcr, type LocalOcrResult } from "@/lib/scanning/local-ocr";
 import {
@@ -136,7 +148,25 @@ FINISH OBSERVATION (pokemonFinishObservation): inspect the artwork box, card bor
 - texturedLines: etched/embossed/textured surface lines.
 - fullArt: full-art/borderless artwork layout.
 - specialPattern: name any visible pattern (e.g. "Poké Ball", "Master Ball", "Cosmos", "Etched"), else null.
-Do NOT treat flat white lamp glare as foil.
+
+POKÉMON FOIL CLASSIFICATION (pokemonFoilClassification; return null unless gameSlug="pokemon"):
+Classify BOTH foil location (foilLocation) and pattern geometry (patternSubtype), plus secondary visual flags.
+- foilLocation (enum): "art_window" | "card_body" | "full_card" | "pokemon_subject" | "none" | "uncertain".
+- patternSubtype (enum): "starlight_galaxy_star" | "cosmos_galaxy" | "tinsel" | "sheen" | "water_web" | "cracked_ice" | "crosshatch" | "confetti_sequin" | "lc_fireworks" | "ereader_flat_body" | "ex_energy_symbol" | "ex_pinwheel" | "ex_pokeball" | "ex_stamped_art" | "plain_reverse" | "type_symbol_reverse" | "sm_left_type_reverse" | "swsh_tile_reverse" | "sv_tile_reverse" | "textured_full_art" | "none" | "uncertain".
+- hasSwirl: true if a spiral swirl is visible; metadata only, NOT a separate catalog finish.
+- hasSetLogoStamp: true if a bottom-right artwork set-logo stamp is visible (EX-era reverse holo marker).
+- hasInvertedSetBox: true if the black-on-white inverted set code/symbol indicator is visible (Scarlet & Violet reverse holo marker).
+- hasRaisedTexture: true if raised/embossed texture ridges are visible.
+- status: "verified" or "uncertain".
+
+FOIL DISAMBIGUATION RULES:
+- Starlight/Galaxy Star (early WOTC): small star bursts or sparkles inside the art window.
+- Cosmos/Galaxy (Base Set 2 through EX and promos): dots, circles or orbs, optionally with a spiral swirl.
+- Tinsel (Black & White): fine, tight modern sheen. Sheen (XY): smooth diagonal light band. Water Web (Sun & Moon): wavy, flowing pattern in the art window.
+- Cracked Ice: large angular shattered-glass shards. Crosshatch: grid/checker pattern.
+- Reverse holos: foil is primarily on the card body/text box, except EX-era art-window reverses with set-logo stamps, Legendary Collection fireworks across the body, Sun & Moon large left-side type symbols, and Sword & Shield / Scarlet & Violet tiled type or Poké Ball patterns.
+- Scarlet & Violet: explicitly check the bottom set code/symbol area for the inverted black-on-white box. It distinguishes reverse holo from normal even when lighting or glare hides the foil.
+- Do NOT confuse flat sleeve glare or overhead reflection with foil. Set status="verified" ONLY when pattern geometry or unambiguous era markers support it (for example inverted SV box, set-logo stamp, fireworks, tiled symbols, or raised texture). Otherwise set status="uncertain" so the card routes safely to review.
 
 CONDITION OBSERVATION (pokemonConditionObservation): inspect all 4 corners and edges for whitening, creases, scratches, and heavy wear. Rate cornerWhitening and edgeWhitening as "none" | "minor" | "moderate" | "heavy"; set creases, scratches, heavyWear booleans.
 
@@ -144,7 +174,39 @@ Return these extra keys in the same JSON object (null when gameSlug is not pokem
 "pokemonSetCodeBoxDetected": boolean | null,
 "pokemonRarityObservation": { "crop": string | null, "shape": string | null, "count": number | null, "fill": string | null, "color": string | null, "outline": string | null, "mappedRarity": string | null } | null,
 "pokemonFinishObservation": { "artworkSheen": boolean | null, "textBoxSheen": boolean | null, "borderSheen": boolean | null, "reverseHoloPattern": boolean | null, "texturedLines": boolean | null, "fullArt": boolean | null, "specialPattern": string | null } | null,
+"pokemonFoilClassification": { "foilLocation": "art_window" | "card_body" | "full_card" | "pokemon_subject" | "none" | "uncertain" | null, "patternSubtype": string | null, "hasSwirl": boolean | null, "hasSetLogoStamp": boolean | null, "hasInvertedSetBox": boolean | null, "hasRaisedTexture": boolean | null, "status": "verified" | "uncertain" | null } | null,
 "pokemonConditionObservation": { "cornerWhitening": string | null, "edgeWhitening": string | null, "creases": boolean | null, "scratches": boolean | null, "heavyWear": boolean | null } | null.`;
+
+const MTG_FOIL_CLASSIFICATION_PROMPT = `MAGIC: THE GATHERING FOIL CLASSIFICATION (mtgFoilClassification; return null unless gameSlug="mtg"):
+Classify the foil surface type, pattern subtype, and secondary visual flags.
+- surfaceType (enum): "none" | "laminate_full" | "etched_grainy" | "raised_embossed" | "overlay_pattern" | "uncertain".
+- patternSubtype (enum): "pre_modern" | "traditional" | "from_the_vault" | "rainbow" | "double_rainbow" | "foil_etched" | "gold_foil_etched" | "textured" | "gilded" | "raised" | "oil_slick_raised" | "step_and_compleat" | "ampersand" | "silverscreen" | "neon_ink" | "galaxy" | "surge" | "halo" | "confetti" | "invisible_ink" | "ripple" | "fracture" | "mana" | "first_place" | "none" | "uncertain".
+- has_shooting_star: true if the lower-left corner shooting star indicator is visible (Pre-Modern foils, Urza's Legacy through Scourge).
+- has_raised_texture: true if etched lines, embossed gold frames, or raised stamps are visible.
+- has_overlay_symbol: true if a glossy "&" ampersand, repeating Phyrexian symbol, or margin invisible-ink text is visible.
+- has_dark_oil_sheen: true if the card has the dark oily sheen of Oil Slick Raised foil.
+- is_serialized: true if a serialized collector number/stamp is visible (helps flag Double-Rainbow schematic promos).
+- is_retro_frame_no_art_foil: true for retro-frame foil-etched cards where only the frame/border sparkles and the art box stays flat.
+- status: "verified" or "uncertain".
+
+MTG FOIL DISAMBIGUATION RULES:
+- Pre-Modern foil: look for the shooting star in the lower-left corner; do NOT call it non-foil just because glare is mild.
+- Traditional vs Foil-Etched: traditional foil uses a smooth full-card rainbow laminate. Foil-etched looks grainy/sparkly on frame and borders without full rainbow sheen, especially on retro frames where the art box stays flat.
+- Galaxy: star/orb dots scattered across a space-like field.
+- Surge vs Halo: Surge has rippling wave-like streaks; Halo has a swirling liquid-like halo sheen.
+- Confetti: dense tiny shimmering sparkles across the surface.
+- Step-and-Compleat: repeating Phyrexian symbol pattern.
+- Ampersand: glossy "&" watermark over traditional foil.
+- Gilded / Raised: 3D hot-stamped or elevated gold frame/border accents.
+- Silverscreen: monochrome/silver substrate with glossy varnish.
+- Neon ink: high-contrast fluorescent color pop.
+- Invisible ink: faint handwritten margin notes visible only at an angle.
+- Double Rainbow: multiple rainbow bands; use is_serialized when a schematic promo serial stamp is visible.
+- Do NOT confuse flat sleeve glare or overhead lighting with foil. Only set status="verified" when distinct foil geometry, metallic sheen contrast, or unambiguous markers (shooting star, etched grain, raised embossing, overlay symbol, galaxy dots, surge ripples) support it. Otherwise set status="uncertain" so the card routes safely to review.
+- For borderless, monochrome, or high-glare sleeves, prefer status="uncertain" rather than defaulting to nonfoil.
+
+Return these extra keys in the same JSON object (null when gameSlug is not mtg):
+"mtgFoilClassification": { "surfaceType": "none" | "laminate_full" | "etched_grainy" | "raised_embossed" | "overlay_pattern" | "uncertain" | null, "patternSubtype": string | null, "has_shooting_star": boolean | null, "has_raised_texture": boolean | null, "has_overlay_symbol": boolean | null, "has_dark_oil_sheen": boolean | null, "is_serialized": boolean | null, "is_retro_frame_no_art_foil": boolean | null, "status": "verified" | "uncertain" | null } | null.`;
 
 const SPORTS_METADATA_PROMPT = `SPORTS METADATA MODULE (apply when gameSlug="sports"; otherwise return sportsMetadata as null):
 Return these extra keys in the same JSON object:
@@ -194,6 +256,22 @@ export function buildVisionExtractionPrompt(
     for (const config of GAME_CONFIG_LIST) {
       parts.push(config.extractionRules);
     }
+  }
+
+  if (!configHint || configHint.id === "mtg") {
+    parts.push(MTG_FOIL_CLASSIFICATION_PROMPT);
+  }
+
+  const expandedFoilPrompt = getExpandedGameFoilPrompt(
+    normalizedHint ?? configHint?.id
+  );
+  if (expandedFoilPrompt) {
+    parts.push(expandedFoilPrompt);
+  } else if (!configHint) {
+    parts.push(
+      "Game-Specific Rarity & Foil Modules (apply ONLY the block matching your detected gameSlug):"
+    );
+    parts.push(...getAllExpandedGameFoilPrompts());
   }
 
   if (!configHint || configHint.id === "sports") {
@@ -256,6 +334,15 @@ interface RawVisionJson {
     fullArt?: boolean | null;
     specialPattern?: string | null;
   } | null;
+  pokemonFoilClassification?: {
+    foilLocation?: string | null;
+    patternSubtype?: string | null;
+    hasSwirl?: boolean | null;
+    hasSetLogoStamp?: boolean | null;
+    hasInvertedSetBox?: boolean | null;
+    hasRaisedTexture?: boolean | null;
+    status?: string | null;
+  } | null;
   pokemonConditionObservation?: {
     cornerWhitening?: string | null;
     edgeWhitening?: string | null;
@@ -263,6 +350,18 @@ interface RawVisionJson {
     scratches?: boolean | null;
     heavyWear?: boolean | null;
   } | null;
+  mtgFoilClassification?: {
+    surfaceType?: string | null;
+    patternSubtype?: string | null;
+    has_shooting_star?: boolean | null;
+    has_raised_texture?: boolean | null;
+    has_overlay_symbol?: boolean | null;
+    has_dark_oil_sheen?: boolean | null;
+    is_serialized?: boolean | null;
+    is_retro_frame_no_art_foil?: boolean | null;
+    status?: string | null;
+  } | null;
+  gameFoilClassification?: Record<string, unknown> | null;
   sportsMetadata?: {
     player_name?: string | null;
     sport?: string | null;
@@ -287,6 +386,15 @@ function parseNullableBool(value: unknown): boolean | null {
 
 function parseNullableString(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function parseAutographValue(value: unknown): boolean | string | null {
+  if (typeof value === "boolean") return value;
+  if (typeof value !== "string" || !value.trim()) return null;
+  const token = value.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (token === "true" || token === "yes") return true;
+  if (token === "false" || token === "no") return false;
+  return token;
 }
 
 function parseSymbolCount(value: unknown): number | null {
@@ -567,6 +675,51 @@ function parseVisionJson(
     ])
   );
 
+  const sportsMetadataValue = parseSportsMetadata(parsed);
+  const gameFoilRaw: Record<string, unknown> =
+    parsed.gameFoilClassification &&
+    typeof parsed.gameFoilClassification === "object"
+      ? parsed.gameFoilClassification
+      : {};
+  const gameFoilField = (...keys: string[]): unknown => {
+    for (const key of keys) {
+      const value = gameFoilRaw[key];
+      if (value !== undefined && value !== null) return value;
+    }
+    return null;
+  };
+  const gameFoilStatusRaw = gameFoilField(
+    "status",
+    "classificationStatus",
+    "classification_status"
+  );
+  const gameFoilStatus =
+    gameFoilStatusRaw === "verified" || gameFoilStatusRaw === "uncertain"
+      ? gameFoilStatusRaw
+      : null;
+  const gameFoilPatternRaw =
+    gameFoilField("patternSubtype", "pattern_subtype") ??
+    parsed.foilRegions?.specialFoilPattern ??
+    null;
+  const gameParallelColor =
+    parseNullableString(gameFoilField("parallelColor", "parallel_color")) ??
+    sportsMetadataValue?.parallel_color ??
+    null;
+  const gameSerialNumberText =
+    parseNullableString(
+      gameFoilField(
+        "serialNumberText",
+        "serial_number_text",
+        "serialNumber",
+        "serial_number"
+      )
+    ) ??
+    sportsMetadataValue?.serial_number ??
+    null;
+  const gameAutograph =
+    parseAutographValue(gameFoilField("hasAutograph", "has_autograph")) ??
+    (sportsMetadataValue?.is_autograph === true ? true : null);
+
   const mergedQualityNotes = Array.from(
     new Set([
       ...(Array.isArray(parsed.qualityNotes)
@@ -617,7 +770,7 @@ function parseVisionJson(
       usedEnlargedCrops,
     },
     pokemonObservations: parsePokemonObservations(parsed),
-    sportsMetadata: parseSportsMetadata(parsed),
+    sportsMetadata: sportsMetadataValue,
     foilCues: {
       artworkFoil:
         typeof parsed.foilRegions?.artworkFoil === "boolean"
@@ -637,6 +790,129 @@ function parseVisionJson(
           : null,
       specialFoilPattern: parsed.foilRegions?.specialFoilPattern?.trim() || null,
       finishHint: parsed.finishHint?.trim() || null,
+      foilLocation: normalizeFoilLocation(
+        parsed.pokemonFoilClassification?.foilLocation
+      ),
+      surfaceType: normalizeMtgFoilSurfaceType(
+        parsed.mtgFoilClassification?.surfaceType
+      ),
+      patternSubtype:
+        resolvedGame === "pokemon"
+          ? normalizeFoilPatternSubtype(
+              parsed.pokemonFoilClassification?.patternSubtype
+            )
+          : resolvedGame === "mtg"
+            ? normalizeMtgFoilPatternSubtype(
+                parsed.mtgFoilClassification?.patternSubtype
+              )
+            : isExpandedGameSlug(resolvedGame)
+              ? normalizeGameFoilPattern(
+                  resolvedGame,
+                  gameFoilPatternRaw
+                )
+              : null,
+      rarityMarker:
+        parseNullableString(
+          gameFoilField(
+            "rarityMarker",
+            "rarity_marker",
+            "raritySymbol",
+            "rarity_symbol"
+          )
+        ) ?? (isExpandedGameSlug(resolvedGame) ? finalRaritySymbol : null),
+      raritySymbol:
+        parseNullableString(
+          gameFoilField(
+            "raritySymbol",
+            "rarity_symbol",
+            "rarityMarker",
+            "rarity_marker"
+          )
+        ) ?? null,
+      hasSwirl: parseNullableBool(
+        parsed.pokemonFoilClassification?.hasSwirl
+      ),
+      hasSetLogoStamp: parseNullableBool(
+        parsed.pokemonFoilClassification?.hasSetLogoStamp
+      ),
+      hasInvertedSetBox: parseNullableBool(
+        parsed.pokemonFoilClassification?.hasInvertedSetBox
+      ),
+      hasRaisedTexture:
+        parseNullableBool(
+          parsed.mtgFoilClassification?.has_raised_texture
+        ) ??
+        parseNullableBool(
+          parsed.pokemonFoilClassification?.hasRaisedTexture
+        ) ??
+        parseNullableBool(
+          gameFoilField("hasRaisedTexture", "has_raised_texture")
+        ),
+      hasShootingStar: parseNullableBool(
+        parsed.mtgFoilClassification?.has_shooting_star
+      ),
+      hasOverlaySymbol: parseNullableBool(
+        parsed.mtgFoilClassification?.has_overlay_symbol
+      ),
+      hasDarkOilSheen: parseNullableBool(
+        parsed.mtgFoilClassification?.has_dark_oil_sheen
+      ),
+      isSerialized:
+        parseNullableBool(
+          gameFoilField("isSerialized", "is_serialized")
+        ) ??
+        parseNullableBool(parsed.mtgFoilClassification?.is_serialized),
+      isRetroFrameNoArtFoil: parseNullableBool(
+        parsed.mtgFoilClassification?.is_retro_frame_no_art_foil
+      ),
+      hasArtistFoilSignature: parseNullableBool(
+        gameFoilField(
+          "hasArtistFoilSignature",
+          "has_artist_foil_signature"
+        )
+      ),
+      isOvernumbered: parseNullableBool(
+        gameFoilField("isOvernumbered", "is_overnumbered")
+      ),
+      hasSpotUvTexture: parseNullableBool(
+        gameFoilField("hasSpotUvTexture", "has_spot_uv_texture")
+      ),
+      isBorderless: parseNullableBool(
+        gameFoilField("isBorderless", "is_borderless")
+      ),
+      has3dHotStamp: parseNullableBool(
+        gameFoilField("has3dHotStamp", "has_3d_hot_stamp")
+      ),
+      hasAltArtStar: parseNullableBool(
+        gameFoilField("hasAltArtStar", "has_alt_art_star")
+      ),
+      foilChromaticity: parseNullableString(
+        gameFoilField("foilChromaticity", "foil_chromaticity")
+      ),
+      parallelColor: gameParallelColor,
+      hasSerialNumber:
+        parseNullableBool(
+          gameFoilField("hasSerialNumber", "has_serial_number")
+        ) ?? (gameSerialNumberText ? true : null),
+      serialNumberText: gameSerialNumberText,
+      hasAutograph: gameAutograph,
+      hasRelicMemorabilia: parseNullableBool(
+        gameFoilField("hasRelicMemorabilia", "has_relic_memorabilia")
+      ),
+      frameTreatment: parseNullableString(
+        gameFoilField("frameTreatment", "frame_treatment")
+      ),
+      language:
+        parseNullableString(gameFoilField("language", "cardLanguage")) ??
+        language,
+      classificationStatus:
+        parsed.mtgFoilClassification?.status === "verified" ||
+        parsed.mtgFoilClassification?.status === "uncertain"
+          ? parsed.mtgFoilClassification.status
+          : parsed.pokemonFoilClassification?.status === "verified" ||
+              parsed.pokemonFoilClassification?.status === "uncertain"
+            ? parsed.pokemonFoilClassification.status
+            : gameFoilStatus,
     },
     conditionEstimate: isAdequate ? cond : "review_required",
     imageQuality: {

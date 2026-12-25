@@ -618,6 +618,64 @@ describe("POST mobile save route", () => {
     expect(fake.tables.inventory_items[0].quantity).toBe(2);
   });
 
+  it("persists a verified MTG technique finish on save and duplicate merge without finish_override", async () => {
+    const catalogCard = {
+      id: CAT_ID,
+      card_name: "Lightning Bolt",
+      game_slug: "mtg",
+      set_name: "Foundations",
+      card_number: "137",
+      rarity: "Common",
+      finish: "nonfoil",
+      printing: "normal",
+      language: "en",
+      image_url: null,
+    };
+    const verifiedVision = {
+      verificationTier: "verified",
+      foilDetection: {
+        status: "verified",
+        verification_status: "verified",
+        catalog_finish_label: "surge_foil",
+        pattern_subtype: "surge",
+        surface_type: "overlay_pattern",
+      },
+    };
+    const fake = makeSaveFake({
+      items: [
+        scanItem(SCAN_A, {
+          matched_card: catalogCard,
+          vision_raw: verifiedVision,
+        }),
+        scanItem(SCAN_B, {
+          matched_card: catalogCard,
+          vision_raw: verifiedVision,
+        }),
+      ],
+    });
+
+    const first = await saveMobileScan(
+      saveRequest(LONG_TOKEN, [SCAN_A]),
+      saveContext()
+    );
+    expect(first.status).toBe(200);
+    expect((await first.json()).results[0].variantKey).toBe(
+      `${CAT_ID}|surge_foil|en`
+    );
+    expect(fake.tables.inventory_items).toHaveLength(1);
+    expect(fake.tables.inventory_items[0].finish).toBe("surge_foil");
+    expect(fake.tables.scan_items[0].finish_override ?? null).toBeNull();
+
+    const allowed = await saveMobileScan(
+      saveRequest(LONG_TOKEN, [SCAN_B], { allowDuplicateInSession: true }),
+      saveContext()
+    );
+    expect(allowed.status).toBe(200);
+    expect(fake.tables.inventory_items).toHaveLength(1);
+    expect(fake.tables.inventory_items[0].finish).toBe("surge_foil");
+    expect(fake.tables.inventory_items[0].quantity).toBe(2);
+  });
+
   it("records the session creator as the inventory movement operator", async () => {
     const fake = makeSaveFake();
     const res = await saveMobileScan(

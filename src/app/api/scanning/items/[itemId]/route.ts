@@ -250,6 +250,7 @@ export async function PATCH(
           catalog_finish_label: parsed.data.finishOverride,
           finish_confidence: 1,
           verification_status: "verified",
+          status: "verified",
           requires_multi_angle_hint: false,
           finish_evidence: [
             ...(Array.isArray(prevFoil.finish_evidence)

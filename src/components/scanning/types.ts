@@ -1,5 +1,6 @@
 import { coercePokemonRarity } from "@/lib/scanning/pokemon-rarity";
 import type { CardIdentification } from "@/config/games/types";
+import type { NormalizedFoilDetection } from "@/lib/scanning/foil-detection";
 
 export interface ScanSessionRecord {
   id: string;
@@ -119,16 +120,47 @@ export interface ScanItemRecord {
       confirmedBy: string | null;
       originalAiConfidence: number | null;
     } | null;
-    foilDetection?: {
-      finish_type: string;
-      catalog_finish_label: string | null;
-      finish_confidence: number;
-      finish_evidence: string[];
-      verification_status: "verified" | "likely" | "needs_review" | "unknown";
-      available_finishes: string[];
-      catalog_coverage_complete: boolean;
-      requires_multi_angle_hint: boolean;
-    } | null;
+    foilDetection?:
+      | (NormalizedFoilDetection & {
+          // Legacy persisted fields kept optional for older scan rows.
+          finish_type?: string;
+          finish_confidence?: number;
+          finish_evidence?: string[];
+          verification_status?:
+            | "verified"
+            | "likely"
+            | "needs_review"
+            | "unknown";
+          available_finishes?: string[];
+          catalog_coverage_complete?: boolean;
+          requires_multi_angle_hint?: boolean;
+          warning_notes?: string[];
+          rarity_symbol?: string | null;
+          has_swirl?: boolean | null;
+          has_set_logo_stamp?: boolean | null;
+          has_inverted_set_box?: boolean | null;
+          has_raised_texture?: boolean | null;
+          has_shooting_star?: boolean | null;
+          has_overlay_symbol?: boolean | null;
+          has_dark_oil_sheen?: boolean | null;
+          is_serialized?: boolean | null;
+          is_retro_frame_no_art_foil?: boolean | null;
+          has_artist_foil_signature?: boolean | null;
+          is_overnumbered?: boolean | null;
+          has_spot_uv_texture?: boolean | null;
+          is_borderless?: boolean | null;
+          has_3d_hot_stamp?: boolean | null;
+          has_alt_art_star?: boolean | null;
+          foil_chromaticity?: string | null;
+          parallel_color?: string | null;
+          has_serial_number?: boolean | null;
+          serial_number_text?: string | null;
+          has_autograph?: boolean | string | null;
+          has_relic_memorabilia?: boolean | null;
+          language?: string | null;
+          frame_treatment?: string | null;
+        })
+      | null;
     referencePriceRange?: {
       min: number;
       max: number;
@@ -162,8 +194,14 @@ export type DisplayRecognitionStatus =
 
 export function isFinishUnconfirmed(item: ScanItemRecord): boolean {
   if (item.finish_override) return false;
-  const status = item.vision_raw?.foilDetection?.verification_status;
-  return status === "needs_review" || status === "unknown" || status === "likely";
+  const foil = item.vision_raw?.foilDetection;
+  const status = foil?.verification_status ?? foil?.status;
+  return (
+    status === "needs_review" ||
+    status === "uncertain" ||
+    status === "unknown" ||
+    status === "likely"
+  );
 }
 
 export function resolveDisplayRecognitionStatus(

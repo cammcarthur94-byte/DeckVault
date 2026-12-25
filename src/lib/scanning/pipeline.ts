@@ -590,6 +590,11 @@ export async function runHybridRecognitionPipeline(input: {
       regionalAnalysis,
       visionCues: extraction.foilCues ?? { finishHint: extraction.finishHint },
       isSingleImage: true,
+      eraHints: {
+        setCode: extraction.setCode,
+        setName: extraction.setName,
+        copyrightYear: extraction.copyrightYear ?? null,
+      },
     });
     decision.foilDetection = foilDetection;
 
@@ -650,6 +655,22 @@ export async function runHybridRecognitionPipeline(input: {
             : foilDetection.finish_confidence,
       };
     }
+  } else if (gameSlug === "naruto") {
+    // Naruto has no auto-catalog adapter yet, but visual rarity/finish metadata
+    // must still be preserved and safely gated to review.
+    decision.foilDetection = classifyCardFinish({
+      gameSlug,
+      catalogCard: null,
+      visionCues: {
+        ...(extraction.foilCues ?? {}),
+        finishHint: extraction.foilCues?.finishHint ?? extraction.finishHint,
+        rarityMarker:
+          extraction.foilCues?.rarityMarker ?? extraction.raritySymbol ?? null,
+        language:
+          extraction.foilCues?.language ?? extraction.language ?? null,
+      },
+      isSingleImage: true,
+    });
   }
 
   const languageCard =

@@ -7,6 +7,7 @@ import type {
 import { positivePrice } from "@/lib/pricing/effective-price";
 import { normalizeFinishLabel } from "@/lib/scanning/finish";
 import { resolveEffectiveLanguage } from "@/lib/scanning/language";
+import { buildPersistedFoilDetection } from "@/lib/scanning/foil-detection";
 
 export async function upsertCatalogCard(
   _supabase: SupabaseClient,
@@ -114,9 +115,16 @@ export async function persistRecognitionResult(
     .filter((r): r is NonNullable<typeof r> => r !== null);
 
   const priceCard = decision.bestMatch ?? decision.candidates[0]?.card ?? null;
+  const foilGameSlug =
+    decision.bestMatch?.gameSlug ??
+    decision.candidates[0]?.card.gameSlug ??
+    decision.extraction.gameSlug ??
+    "pokemon";
+  const normalizedFoil = decision.foilDetection
+    ? buildPersistedFoilDetection(foilGameSlug, decision.foilDetection)
+    : null;
   const finishVerified =
-    !decision.foilDetection ||
-    decision.foilDetection.verification_status === "verified";
+    !normalizedFoil || normalizedFoil.status === "verified";
   const setVerified =
     decision.confidenceBreakdown?.setConfidence === null ||
     decision.confidenceBreakdown?.setConfidence === undefined ||
@@ -147,8 +155,8 @@ export async function persistRecognitionResult(
       (marketPrice !== null ? new Date().toISOString() : null)
     : null;
   const normalizedVerifiedFinish =
-    decision.foilDetection?.verification_status === "verified"
-      ? normalizeFinishLabel(decision.foilDetection.catalog_finish_label)
+    normalizedFoil?.status === "verified"
+      ? normalizeFinishLabel(normalizedFoil.catalog_finish_label)
       : null;
   const languageCard =
     decision.bestMatch ?? decision.candidates[0]?.card ?? null;
@@ -156,8 +164,17 @@ export async function persistRecognitionResult(
     { vision_raw: { language: decision.extraction.language } },
     languageCard
   );
+  const effectiveStatus =
+    normalizedFoil?.status === "needs_review"
+      ? "needs_review"
+      : decision.status;
+  const effectiveReviewReason =
+    decision.reviewReason ??
+    (normalizedFoil?.status === "needs_review"
+      ? normalizedFoil.review_reason
+      : null);
   const scanItemUpdate = {
-    status: decision.status,
+    status: effectiveStatus,
     matched_catalog_id: matchedCatalogId,
     confidence_score: decision.confidenceScore,
     condition_estimate: decision.conditionEstimate,
@@ -187,20 +204,7 @@ export async function persistRecognitionResult(
           cardIdentification: decision.cardIdentification ?? null,
           sportsMetadata: decision.extraction.sportsMetadata ?? null,
           verifiedFinish: normalizedVerifiedFinish,
-          foilDetection: decision.foilDetection
-            ? {
-                finish_type: decision.foilDetection.finish_type,
-                catalog_finish_label: normalizedVerifiedFinish,
-                finish_confidence: decision.foilDetection.finish_confidence,
-                finish_evidence: decision.foilDetection.finish_evidence,
-                verification_status: decision.foilDetection.verification_status,
-                available_finishes: decision.foilDetection.available_finishes,
-                catalog_coverage_complete:
-                  decision.foilDetection.catalog_coverage_complete,
-                requires_multi_angle_hint:
-                  decision.foilDetection.requires_multi_angle_hint,
-              }
-            : null,
+          foilDetection: normalizedFoil,
           referencePriceRange: decision.referencePriceRange ?? null,
           gameSlug: decision.extraction.gameSlug,
           cardName: decision.extraction.cardName,
@@ -224,7 +228,7 @@ export async function persistRecognitionResult(
           processingTimeMs: decision.processingTimeMs ?? null,
         },
         image_quality_notes: decision.imageQualityNotes || null,
-        review_reason: decision.reviewReason,
+        review_reason: effectiveReviewReason,
         error_message:
           decision.status === "failed" ? decision.reviewReason : null,
   };

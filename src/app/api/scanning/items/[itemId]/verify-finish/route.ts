@@ -7,6 +7,7 @@ import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import {
   analyzeMultiAngleFoilFrames,
+  buildPersistedFoilDetection,
   classifyCardFinish,
 } from "@/lib/scanning/foil-detection";
 import { getSessionUploadBlock } from "@/lib/scanning/session-policy";
@@ -280,35 +281,31 @@ export async function POST(
     multiAngleDelta,
     isSingleImage: false,
   });
+  const normalizedFoil = buildPersistedFoilDetection(gameSlug, foilDetection);
 
   const updates: Record<string, unknown> = {
     vision_raw: {
       ...existingVision,
-      foilDetection: {
-        finish_type: foilDetection.finish_type,
-        catalog_finish_label: foilDetection.catalog_finish_label,
-        finish_confidence: foilDetection.finish_confidence,
-        finish_evidence: foilDetection.finish_evidence,
-        verification_status: foilDetection.verification_status,
-        available_finishes: foilDetection.available_finishes,
-        catalog_coverage_complete: foilDetection.catalog_coverage_complete,
-        requires_multi_angle_hint: foilDetection.requires_multi_angle_hint,
-        multi_angle_delta: foilDetection.multi_angle_delta ?? null,
-      },
+      foilDetection: normalizedFoil,
     },
   };
 
-  if (
-    foilDetection.verification_status === "verified" &&
-    foilDetection.catalog_finish_label
-  ) {
-    updates.finish_override = foilDetection.catalog_finish_label;
+  if (normalizedFoil.status === "needs_review") {
+    updates.status = "needs_review";
+    if (normalizedFoil.review_reason) {
+      updates.review_reason = normalizedFoil.review_reason;
+    }
+  }
+
+  if (normalizedFoil.status === "verified" && normalizedFoil.catalog_finish_label) {
+    const verifiedFinishLabel = normalizedFoil.catalog_finish_label;
+    updates.finish_override = verifiedFinishLabel;
     const finishPrices =
       catalogCard?.metadata?.finishPrices &&
       typeof catalogCard.metadata.finishPrices === "object"
         ? (catalogCard.metadata.finishPrices as Record<string, number | null>)
         : null;
-    const exactPrice = finishPrices?.[foilDetection.catalog_finish_label];
+    const exactPrice = finishPrices?.[verifiedFinishLabel];
     if (typeof exactPrice === "number" && exactPrice > 0) {
       updates.market_price_snapshot = exactPrice;
       const refRange = existingVision.referencePriceRange as
@@ -334,9 +331,9 @@ export async function POST(
   }
 
   return NextResponse.json({
-    foilDetection,
-    verified: foilDetection.verification_status === "verified",
-    finish: foilDetection.catalog_finish_label,
+    foilDetection: normalizedFoil,
+    verified: normalizedFoil.status === "verified",
+    finish: normalizedFoil.catalog_finish_label,
     marketPriceSnapshot: updates.market_price_snapshot ?? null,
   });
 }

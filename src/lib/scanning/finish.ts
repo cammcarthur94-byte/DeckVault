@@ -46,7 +46,14 @@ export function getFinishVerificationStatus(
   item: FinishScanItemLike
 ): FinishVerificationStatusLike | null {
   const foil = getFoilDetection(item);
-  const raw = foil?.verification_status ?? foil?.status;
+  const canonicalStatus = foil?.status;
+  const raw =
+    canonicalStatus === "verified" ||
+    canonicalStatus === "uncertain" ||
+    canonicalStatus === "needs_review"
+      ? canonicalStatus
+      : foil?.verification_status ?? canonicalStatus;
+  if (raw === "uncertain") return "needs_review";
   if (
     raw === "verified" ||
     raw === "likely" ||
