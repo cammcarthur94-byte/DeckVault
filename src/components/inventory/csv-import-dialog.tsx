@@ -35,7 +35,16 @@ import {
 import type { CatalogCardResult } from "@/lib/scanning/types";
 import { SUPPORTED_GAMES } from "@/lib/config/games";
 import { formatConditionLabel } from "@/components/scanning/types";
+import {
+  SortableHeader,
+  TableColumnsMenu,
+  TablePagination,
+  useSortableRows,
+  useTablePrefs,
+  type TableColumnDef,
+} from "@/components/shared/data-table";
 import { TableEmptyRow } from "@/components/shared/table-empty-row";
+import { ConfirmationDialog } from "@/components/shared/confirmation-dialog";
 import { CardPreview } from "@/components/shared/card-preview";
 import { EnlargeableCardThumbnail } from "@/components/shared/card-image-lightbox";
 import { Button } from "@/components/ui/button";
@@ -240,6 +249,7 @@ export function CsvImportDialog({
   const [retrying, setRetrying] = useState(false);
   const [rollbackBusy, setRollbackBusy] = useState(false);
   const [rollbackResult, setRollbackResult] = useState<RollbackSummary | null>(null);
+  const [rollbackTargetId, setRollbackTargetId] = useState<string | null>(null);
 
   const [history, setHistory] = useState<ImportHistoryRecord[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -568,9 +578,6 @@ export function CsvImportDialog({
   }
 
   async function performRollback(importId: string) {
-    if (!window.confirm("Roll back this import? Only rows with no later inventory activity will be reversed.")) {
-      return;
-    }
     setRollbackBusy(true);
     setError(null);
     setHistoryError(null);
@@ -789,6 +796,7 @@ export function CsvImportDialog({
     : null;
 
   return (
+    <>
     <Dialog
       open={open}
       onOpenChange={(nextOpen) => {
@@ -852,9 +860,9 @@ export function CsvImportDialog({
               </Alert>
             )}
 
-            <div className="overflow-x-auto rounded-md border max-h-72">
-              <table className="w-full text-xs">
-                <thead className="sticky top-0 bg-muted/95 border-b text-muted-foreground">
+            <div className="max-h-72 overflow-auto rounded-2xl border border-border/60 bg-card shadow-xs">
+              <table className="w-full min-w-[980px] text-xs">
+                <thead className="sticky top-0 z-10 border-b bg-muted/95 text-[11px] uppercase tracking-wide text-muted-foreground backdrop-blur-xs">
                   <tr>
                     <th className="px-2 py-2 text-left font-medium">Import Date</th>
                     <th className="px-2 py-2 text-left font-medium">Platform</th>
@@ -885,7 +893,7 @@ export function CsvImportDialog({
                     />
                   ) : (
                     history.map((item) => (
-                      <tr key={item.id} className="align-top">
+                      <tr key={item.id} className="table-row-hover align-top hover:bg-muted/30">
                         <td className="px-2 py-2 whitespace-nowrap">
                           {new Date(item.created_at).toLocaleString()}
                         </td>
@@ -937,7 +945,7 @@ export function CsvImportDialog({
                                 size="xs"
                                 variant="outline"
                                 disabled={rollbackBusy}
-                                onClick={() => performRollback(item.id)}
+                                onClick={() => setRollbackTargetId(item.id)}
                               >
                                 <RotateCcw className="mr-1 h-3 w-3" />
                                 Rollback
@@ -973,7 +981,7 @@ export function CsvImportDialog({
                         size="xs"
                         variant="outline"
                         disabled={rollbackBusy}
-                        onClick={() => performRollback(historyDetail.import.id)}
+                        onClick={() => setRollbackTargetId(historyDetail.import.id)}
                       >
                         <RotateCcw className="mr-1 h-3 w-3" />
                         Rollback
@@ -1029,9 +1037,9 @@ export function CsvImportDialog({
                     </AlertDescription>
                   </Alert>
                 )}
-                <div className="max-h-64 overflow-auto rounded border">
-                  <table className="w-full text-xs">
-                    <thead className="sticky top-0 bg-muted/95 border-b text-muted-foreground">
+                <div className="max-h-64 overflow-auto rounded-xl border border-border/60">
+                  <table className="w-full min-w-[900px] text-xs">
+                    <thead className="sticky top-0 z-10 border-b bg-muted/95 text-[11px] uppercase tracking-wide text-muted-foreground backdrop-blur-xs">
                       <tr>
                         <th className="px-2 py-1.5 text-left">Row</th>
                         <th className="px-2 py-1.5 text-left">Card</th>
@@ -1045,7 +1053,7 @@ export function CsvImportDialog({
                     </thead>
                     <tbody className="divide-y">
                       {filteredHistoryRows.map((row) => (
-                        <tr key={row.id}>
+                        <tr key={row.id} className="table-row-hover hover:bg-muted/30">
                           <td className="px-2 py-1.5 font-mono">{row.row_index}</td>
                           <td className="px-2 py-1.5">{row.normalized_row?.cardName || "—"}</td>
                           <td
@@ -1791,8 +1799,7 @@ export function CsvImportDialog({
                   </div>
                 )}
 
-                <div className="max-h-72 overflow-auto rounded-md border">
-                  <PreviewTable
+                <PreviewTable
                     rows={filteredPreviewRows}
                     selectedRowIndex={selectedRowIndex}
                     selectedRows={selectedRows}
@@ -1813,7 +1820,6 @@ export function CsvImportDialog({
                       setSelectedRows(checked ? new Set(filteredPreviewRows.map((r) => r.rowIndex)) : new Set())
                     }
                   />
-                </div>
                 {preview.truncated && (
                   <p className="text-[11px] text-muted-foreground">
                     Showing the first {preview.preview.length} rows for review. All{" "}
@@ -2405,17 +2411,15 @@ export function CsvImportDialog({
                     </p>
                   </div>
                 </div>
-                <div className="max-h-72 overflow-auto rounded-md border">
-                  <PreviewTable
-                    rows={filteredPreviewRows}
-                    selectedRowIndex={selectedRowIndex}
-                    selectedRows={selectedRows}
-                    onSelectRow={(rowIndex) => setSelectedRowIndex(rowIndex)}
-                    onToggleRow={() => undefined}
-                    onToggleAll={() => undefined}
-                    showPlannedAction
-                  />
-                </div>
+                <PreviewTable
+                  rows={filteredPreviewRows}
+                  selectedRowIndex={selectedRowIndex}
+                  selectedRows={selectedRows}
+                  onSelectRow={(rowIndex) => setSelectedRowIndex(rowIndex)}
+                  onToggleRow={() => undefined}
+                  onToggleAll={() => undefined}
+                  showPlannedAction
+                />
                 <p className="text-[11px] text-muted-foreground">
                   Nothing is written until you confirm. Rows needing review or with no
                   catalog match are stored in import history for correction, not added
@@ -2578,6 +2582,27 @@ export function CsvImportDialog({
         </DialogFooter>
       </DialogContent>
     </Dialog>
+    <ConfirmationDialog
+      open={rollbackTargetId !== null}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) setRollbackTargetId(null);
+      }}
+      title="Roll back this import?"
+      description={
+        rollbackTargetId
+          ? `Import ${rollbackTargetId.slice(0, 8).toUpperCase()} will be reversed. Only rows with no later inventory activity are changed.`
+          : "Only rows with no later inventory activity are reversed."
+      }
+      confirmLabel="Roll back import"
+      destructive
+      busy={rollbackBusy}
+      onConfirm={() => {
+        const target = rollbackTargetId;
+        setRollbackTargetId(null);
+        if (target) void performRollback(target);
+      }}
+    />
+    </>
   );
 }
 
@@ -2660,6 +2685,22 @@ function overrideText(
   return String(raw);
 }
 
+const PREVIEW_COLUMNS: TableColumnDef[] = [
+  { id: "status", label: "Import Status", locked: true },
+  { id: "card", label: "Card Name", locked: true },
+  { id: "game", label: "Game" },
+  { id: "set", label: "Set" },
+  { id: "number", label: "Card Number" },
+  { id: "language", label: "Language" },
+  { id: "rarity", label: "Rarity" },
+  { id: "finish", label: "Finish" },
+  { id: "condition", label: "Condition" },
+  { id: "quantity", label: "Quantity" },
+  { id: "location", label: "Location" },
+  { id: "confidence", label: "Match Confidence" },
+  { id: "plan", label: "Plan" },
+];
+
 function PreviewTable({
   rows,
   selectedRowIndex,
@@ -2677,113 +2718,196 @@ function PreviewTable({
   onToggleAll: (checked: boolean) => void;
   showPlannedAction?: boolean;
 }) {
+  const prefs = useTablePrefs("inventory-csv-preview", PREVIEW_COLUMNS, {
+    defaultPageSize: 25,
+  });
+  const sort = useSortableRows(
+    rows,
+    {
+      status: (row) => statusLabel(rowStatus(row)),
+      card: (row) => row.cardName,
+      game: (row) => row.gameSlug,
+      set: (row) => row.setName || row.setCode,
+      number: (row) => row.collectorNumber,
+      language: (row) => row.language,
+      rarity: (row) => row.rarity,
+      finish: (row) => row.finish,
+      condition: (row) => row.condition,
+      quantity: (row) => row.quantity,
+      location: (row) => row.location,
+      confidence: (row) => row.match.confidenceScore,
+      plan: (row) => row.plannedAction,
+    }
+  );
+  const [page, setPage] = useState(1);
+  const pageCount = Math.max(1, Math.ceil(sort.sortedRows.length / prefs.pageSize));
+  const safePage = Math.min(page, pageCount);
+  const pagedRows = sort.sortedRows.slice(
+    (safePage - 1) * prefs.pageSize,
+    safePage * prefs.pageSize
+  );
+  const columns = showPlannedAction
+    ? PREVIEW_COLUMNS
+    : PREVIEW_COLUMNS.filter((c) => c.id !== "plan");
+  const visibleCount = columns.filter((c) => prefs.isVisible(c.id)).length;
+  const hasSelection = !showPlannedAction;
+
+  const headerProps = {
+    sortKey: sort.sortKey,
+    sortDirection: sort.sortDirection,
+    onSort: sort.toggleSort,
+  };
+
   return (
-    <table className="w-full text-xs">
-      <thead className="sticky top-0 z-10 bg-muted/95 backdrop-blur border-b text-muted-foreground">
-        <tr>
-          {!showPlannedAction && (
-            <th className="w-8 px-2 py-2 text-left">
-              <input
-                type="checkbox"
-                aria-label="Select all visible rows"
-                checked={rows.length > 0 && rows.every((row) => selectedRows.has(row.rowIndex))}
-                onChange={(e) => onToggleAll(e.target.checked)}
-              />
-            </th>
-          )}
-          <th className="px-2 py-2 text-left font-medium">Import Status</th>
-          <th className="px-2 py-2 text-left font-medium">Card Name</th>
-          <th className="px-2 py-2 text-left font-medium">Game</th>
-          <th className="px-2 py-2 text-left font-medium">Set</th>
-          <th className="px-2 py-2 text-left font-medium">Card Number</th>
-          <th className="px-2 py-2 text-left font-medium">Language</th>
-          <th className="px-2 py-2 text-left font-medium">Rarity</th>
-          <th className="px-2 py-2 text-left font-medium">Finish</th>
-          <th className="px-2 py-2 text-left font-medium">Condition</th>
-          <th className="px-2 py-2 text-right font-medium">Quantity</th>
-          <th className="px-2 py-2 text-left font-medium">Location</th>
-          <th className="px-2 py-2 text-left font-medium">Match Confidence</th>
-          {showPlannedAction && <th className="px-2 py-2 text-left font-medium">Plan</th>}
-        </tr>
-      </thead>
-      <tbody className="divide-y">
-        {rows.length === 0 ? (
-          <TableEmptyRow
-            colSpan={13}
-            title="No rows match this filter"
-            description="Adjust the filter or upload another CSV file."
-            className="py-6"
-          />
-        ) : (
-          rows.map((row) => {
-            const status = rowStatus(row);
-            const selected = selectedRowIndex === row.rowIndex;
-            return (
-              <tr
-                key={row.rowIndex}
-                className={`cursor-pointer align-top ${selected ? "bg-primary/5" : "hover:bg-muted/30"}`}
-                onClick={() => onSelectRow(row.rowIndex)}
-              >
-                {!showPlannedAction && (
-                  <td className="px-2 py-2" onClick={(e) => e.stopPropagation()}>
-                    <input
-                      type="checkbox"
-                      aria-label={`Select row ${row.rowIndex}`}
-                      checked={selectedRows.has(row.rowIndex)}
-                      onChange={(e) => onToggleRow(row.rowIndex, e.target.checked)}
+    <div className="overflow-hidden rounded-2xl border border-border/60 bg-card shadow-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
+        <span className="text-xs text-muted-foreground tabular-nums">
+          {sort.sortedRows.length} row{sort.sortedRows.length === 1 ? "" : "s"}
+          {rows.length !== sort.sortedRows.length ? ` of ${rows.length}` : ""}
+        </span>
+        <TableColumnsMenu columns={columns} prefs={prefs} />
+      </div>
+      <div className="max-h-72 overflow-auto">
+      <table className="w-full min-w-[1080px] text-xs">
+        <thead className="sticky top-0 z-10 border-b bg-muted/95 text-[11px] text-muted-foreground backdrop-blur-xs">
+          <tr>
+            {hasSelection && (
+              <th className="w-8 px-2 py-2 text-left">
+                <input
+                  type="checkbox"
+                  aria-label="Select all visible rows"
+                  checked={rows.length > 0 && rows.every((row) => selectedRows.has(row.rowIndex))}
+                  onChange={(e) => onToggleAll(e.target.checked)}
+                />
+              </th>
+            )}
+            <SortableHeader label="Import Status" columnKey="status" {...headerProps} />
+            <SortableHeader label="Card Name" columnKey="card" {...headerProps} />
+            {prefs.isVisible("game") && <SortableHeader label="Game" columnKey="game" {...headerProps} />}
+            {prefs.isVisible("set") && <SortableHeader label="Set" columnKey="set" {...headerProps} />}
+            {prefs.isVisible("number") && <SortableHeader label="Card Number" columnKey="number" {...headerProps} />}
+            {prefs.isVisible("language") && <SortableHeader label="Language" columnKey="language" {...headerProps} />}
+            {prefs.isVisible("rarity") && <SortableHeader label="Rarity" columnKey="rarity" {...headerProps} />}
+            {prefs.isVisible("finish") && <SortableHeader label="Finish" columnKey="finish" {...headerProps} />}
+            {prefs.isVisible("condition") && <SortableHeader label="Condition" columnKey="condition" {...headerProps} />}
+            {prefs.isVisible("quantity") && <SortableHeader label="Quantity" columnKey="quantity" align="right" {...headerProps} />}
+            {prefs.isVisible("location") && <SortableHeader label="Location" columnKey="location" {...headerProps} />}
+            {prefs.isVisible("confidence") && <SortableHeader label="Match Confidence" columnKey="confidence" {...headerProps} />}
+            {showPlannedAction && prefs.isVisible("plan") && <SortableHeader label="Plan" columnKey="plan" {...headerProps} />}
+          </tr>
+        </thead>
+        <tbody
+          className={`divide-y ${prefs.density === "compact" ? "[&_td]:py-1.5" : ""}`}
+        >
+          {rows.length === 0 ? (
+            <TableEmptyRow
+              colSpan={Math.max(1, visibleCount + (hasSelection ? 1 : 0))}
+              title="No rows match this filter"
+              description="Adjust the filter or upload another CSV file."
+              className="py-6"
+            />
+          ) : (
+            pagedRows.map((row) => {
+              const status = rowStatus(row);
+              const selected = selectedRowIndex === row.rowIndex;
+              return (
+                <tr
+                  key={row.rowIndex}
+                  className={`table-row-hover cursor-pointer align-top ${selected ? "bg-primary/5" : "hover:bg-muted/30"}`}
+                  onClick={() => onSelectRow(row.rowIndex)}
+                >
+                  {hasSelection && (
+                    <td className="px-2 py-2" onClick={(e) => e.stopPropagation()}>
+                      <input
+                        type="checkbox"
+                        aria-label={`Select row ${row.rowIndex}`}
+                        checked={selectedRows.has(row.rowIndex)}
+                        onChange={(e) => onToggleRow(row.rowIndex, e.target.checked)}
+                      />
+                    </td>
+                  )}
+                  <td className="px-3 py-2">
+                    <Badge variant="outline" className={`whitespace-nowrap text-[10px] ${STATUS_STYLES[status] ?? ""}`}>
+                      {statusLabel(status)}
+                    </Badge>
+                    <p className="mt-1 text-[10px] text-muted-foreground">Row {row.rowIndex}</p>
+                  </td>
+                  <td className="min-w-44 px-3 py-2">
+                    <CardPreview
+                      imageUrl={row.imageUrl || row.match.bestMatch?.imageUrl}
+                      primaryLabel="Card Image"
+                      title={row.cardName || "—"}
+                      wrapTitle
+                      hidePlaceholder
                     />
                   </td>
-                )}
-                <td className="px-2 py-2">
-                  <Badge variant="outline" className={`text-[10px] ${STATUS_STYLES[status] ?? ""}`}>
-                    {statusLabel(status)}
-                  </Badge>
-                  <p className="mt-1 text-[10px] text-muted-foreground">Row {row.rowIndex}</p>
-                </td>
-                <td className="px-2 py-2 min-w-44">
-                  <CardPreview
-                    imageUrl={row.imageUrl || row.match.bestMatch?.imageUrl}
-                    primaryLabel="Card Image"
-                    title={row.cardName || "—"}
-                    wrapTitle
-                    hidePlaceholder
-                  />
-                </td>
-                <td className="px-2 py-2 uppercase text-[10px]">{row.gameSlug || "—"}</td>
-                <td className="px-2 py-2 min-w-28">
-                  {row.setName || row.setCode || "—"}
-                  {row.setCode && row.setName ? (
-                    <span className="block text-[10px] text-muted-foreground">{row.setCode}</span>
-                  ) : null}
-                </td>
-                <td className="px-2 py-2 font-mono">{row.collectorNumber || "—"}</td>
-                <td className="px-2 py-2 uppercase">{row.language || "—"}</td>
-                <td className="px-2 py-2">{row.rarity || "—"}</td>
-                <td className="px-2 py-2">{row.finish || "—"}</td>
-                <td className="px-2 py-2">{row.condition ? formatConditionLabel(row.condition) : "—"}</td>
-                <td className="px-2 py-2 text-right tabular-nums">{row.quantity}</td>
-                <td className="px-2 py-2">{row.location || "—"}</td>
-                <td className="px-2 py-2">
-                  {row.match.status === "matched" && row.match.confidenceScore !== null
-                    ? `${Math.round(row.match.confidenceScore * 100)}%`
-                    : row.match.status === "needs_review"
-                      ? "Review"
-                      : row.match.status === "unmatched"
-                        ? "—"
-                        : "Invalid"}
-                </td>
-                {showPlannedAction && (
-                  <td className="px-2 py-2">
-                    <Badge variant="outline" className="text-[10px] capitalize">
-                      {row.plannedAction}
-                    </Badge>
-                  </td>
-                )}
-              </tr>
-            );
-          })
-        )}
-      </tbody>
-    </table>
+                  {prefs.isVisible("game") && (
+                    <td className="px-3 py-2 text-[10px] uppercase">{row.gameSlug || "—"}</td>
+                  )}
+                  {prefs.isVisible("set") && (
+                    <td className="min-w-28 px-3 py-2">
+                      {row.setName || row.setCode || "—"}
+                      {row.setCode && row.setName ? (
+                        <span className="block text-[10px] text-muted-foreground">{row.setCode}</span>
+                      ) : null}
+                    </td>
+                  )}
+                  {prefs.isVisible("number") && (
+                    <td className="px-3 py-2 font-mono">{row.collectorNumber || "—"}</td>
+                  )}
+                  {prefs.isVisible("language") && (
+                    <td className="px-3 py-2 uppercase">{row.language || "—"}</td>
+                  )}
+                  {prefs.isVisible("rarity") && (
+                    <td className="px-3 py-2">{row.rarity || "—"}</td>
+                  )}
+                  {prefs.isVisible("finish") && (
+                    <td className="px-3 py-2">{row.finish || "—"}</td>
+                  )}
+                  {prefs.isVisible("condition") && (
+                    <td className="px-3 py-2">
+                      {row.condition ? formatConditionLabel(row.condition) : "—"}
+                    </td>
+                  )}
+                  {prefs.isVisible("quantity") && (
+                    <td className="px-3 py-2 text-right tabular-nums">{row.quantity}</td>
+                  )}
+                  {prefs.isVisible("location") && (
+                    <td className="px-3 py-2">{row.location || "—"}</td>
+                  )}
+                  {prefs.isVisible("confidence") && (
+                    <td className="px-3 py-2 whitespace-nowrap">
+                      {row.match.status === "matched" && row.match.confidenceScore !== null
+                        ? `${Math.round(row.match.confidenceScore * 100)}%`
+                        : row.match.status === "needs_review"
+                          ? "Review"
+                          : row.match.status === "unmatched"
+                            ? "—"
+                            : "Invalid"}
+                    </td>
+                  )}
+                  {showPlannedAction && prefs.isVisible("plan") && (
+                    <td className="px-3 py-2">
+                      <Badge variant="outline" className="whitespace-nowrap text-[10px] capitalize">
+                        {row.plannedAction}
+                      </Badge>
+                    </td>
+                  )}
+                </tr>
+              );
+            })
+          )}
+        </tbody>
+      </table>
+      </div>
+      <TablePagination
+        page={safePage}
+        pageCount={pageCount}
+        pageSize={prefs.pageSize}
+        total={sort.sortedRows.length}
+        onPageChange={setPage}
+        onPageSizeChange={prefs.setPageSize}
+      />
+    </div>
   );
 }

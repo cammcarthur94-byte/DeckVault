@@ -1,8 +1,16 @@
 "use client";
 
+import { useMemo } from "react";
 import { Check, Layers, Loader2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  SortableHeader,
+  TableColumnsMenu,
+  useSortableRows,
+  useTablePrefs,
+  type TableColumnDef,
+} from "@/components/shared/data-table";
 import { ListingCardImage } from "@/components/listings/listing-card-image";
 import {
   formatConditionLabel,
@@ -24,6 +32,15 @@ import type {
 import { formatCurrencyAmount } from "@/lib/marketplaces/fee-schedules";
 import type { InventoryViewMode } from "@/components/listings/create/inventory-filter-bar";
 import { cn } from "@/lib/utils";
+
+const BROWSER_COLUMNS: TableColumnDef[] = [
+  { id: "card", label: "Card", locked: true },
+  { id: "set", label: "Game / Set" },
+  { id: "condition", label: "Cond / Finish" },
+  { id: "available", label: "Avail" },
+  { id: "price", label: "Price" },
+  { id: "status", label: "Status" },
+];
 
 interface InventoryBrowserProps {
   items: StudioInventoryItem[];
@@ -108,7 +125,7 @@ export function InventoryBrowserSkeleton({
       {Array.from({ length: 6 }).map((_, idx) => (
         <div
           key={idx}
-          className="flex items-start gap-2.5 rounded-lg border p-2.5"
+          className="flex items-start gap-2.5 rounded-xl border p-2.5"
         >
           <div className="h-[78px] w-[56px] shrink-0 animate-pulse rounded-md bg-muted" />
           <div className="min-w-0 flex-1 space-y-2">
@@ -146,6 +163,28 @@ export function InventoryBrowser({
   hasCustomPrice,
   baseCurrency,
 }: InventoryBrowserProps) {
+  const prefs = useTablePrefs("create-inventory-browser", BROWSER_COLUMNS, {
+    defaultDensity: "compact",
+  });
+  const accessors = useMemo(
+    () => ({
+      card: (item: StudioInventoryItem) => item.card_name,
+      set: (item: StudioInventoryItem) =>
+        `${item.set_name ?? ""} ${formatGameDisplayLabel(item.game_slug)}`,
+      condition: (item: StudioInventoryItem) => String(item.condition ?? ""),
+      available: (item: StudioInventoryItem) => getAvailableQuantity(item),
+      price: (item: StudioInventoryItem) => getEffectivePrice(item),
+      status: (item: StudioInventoryItem) =>
+        getMarketplaceStatusSummary(item, connections, existingListings).label,
+    }),
+    [connections, existingListings, getEffectivePrice]
+  );
+  const { sortedRows, sortKey, sortDirection, toggleSort } =
+    useSortableRows<StudioInventoryItem>(items, accessors);
+  const rowPad = prefs.density === "compact" ? "py-1.5" : "py-2.5";
+  const visibleColumnCount =
+    1 + BROWSER_COLUMNS.filter((col) => prefs.isVisible(col.id)).length;
+
   if (loading) {
     return <InventoryBrowserSkeleton viewMode={viewMode} />;
   }
@@ -201,7 +240,7 @@ export function InventoryBrowser({
                 onClick={() => onToggleItem(item)}
                 disabled={available <= 0}
                 className={cn(
-                  "group relative flex w-full items-start gap-2.5 rounded-lg border p-2.5 text-left transition-colors outline-none focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-55",
+                  "group relative flex w-full items-start gap-2.5 rounded-xl border p-2.5 text-left transition-all duration-200 ease-out outline-none hover:border-primary/30 hover:shadow-xs focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-55",
                   selected
                     ? "border-primary bg-primary/[0.06] ring-1 ring-primary/25"
                     : "border-border bg-background hover:border-primary/40 hover:bg-muted/35"
@@ -297,10 +336,14 @@ export function InventoryBrowser({
           })}
         </div>
       ) : (
-        <div className="overflow-x-auto">
+        <div>
+          <div className="flex items-center justify-end border-b bg-muted/15 px-3 py-2">
+            <TableColumnsMenu columns={BROWSER_COLUMNS} prefs={prefs} />
+          </div>
+          <div className="table-scroll max-h-[640px] overflow-y-auto">
           <table className="w-full border-collapse text-left text-xs">
-            <thead>
-              <tr className="border-b bg-muted/35 text-[11px] font-medium text-muted-foreground">
+            <thead className="sticky top-0 z-10 bg-muted/95 backdrop-blur">
+              <tr className="border-b text-[11px] font-medium text-muted-foreground">
                 <th className="w-9 px-3 py-2">
                   <button
                     type="button"
@@ -326,16 +369,34 @@ export function InventoryBrowser({
                     <Check className="h-3 w-3" />
                   </button>
                 </th>
-                <th className="px-2 py-2">Card</th>
-                <th className="hidden px-2 py-2 md:table-cell">Game / Set</th>
-                <th className="hidden px-2 py-2 sm:table-cell">Cond / Finish</th>
-                <th className="px-2 py-2 text-right">Avail</th>
-                <th className="px-2 py-2 text-right">Price</th>
-                <th className="hidden px-3 py-2 lg:table-cell">Status</th>
+                {prefs.isVisible("card") && (
+                  <SortableHeader label="Card" columnKey="card" sortKey={sortKey} sortDirection={sortDirection} onSort={toggleSort} />
+                )}
+                {prefs.isVisible("set") && (
+                  <SortableHeader label="Game / Set" columnKey="set" sortKey={sortKey} sortDirection={sortDirection} onSort={toggleSort} className="hidden md:table-cell" />
+                )}
+                {prefs.isVisible("condition") && (
+                  <SortableHeader label="Cond / Finish" columnKey="condition" sortKey={sortKey} sortDirection={sortDirection} onSort={toggleSort} className="hidden sm:table-cell" />
+                )}
+                {prefs.isVisible("available") && (
+                  <SortableHeader label="Avail" columnKey="available" sortKey={sortKey} sortDirection={sortDirection} onSort={toggleSort} align="right" />
+                )}
+                {prefs.isVisible("price") && (
+                  <SortableHeader label="Price" columnKey="price" sortKey={sortKey} sortDirection={sortDirection} onSort={toggleSort} align="right" />
+                )}
+                {prefs.isVisible("status") && (
+                  <SortableHeader label="Status" columnKey="status" sortKey={sortKey} sortDirection={sortDirection} onSort={toggleSort} className="hidden lg:table-cell" />
+                )}
               </tr>
             </thead>
             <tbody className="divide-y">
-              {items.map((item) => {
+              {sortedRows.length === 0 ? (
+                <tr>
+                  <td colSpan={visibleColumnCount} className="px-3 py-8 text-center text-xs text-muted-foreground">
+                    No cards match the current filters.
+                  </td>
+                </tr>
+              ) : sortedRows.map((item) => {
                 const selected = selectedItemIds.has(item.id);
                 const available = getAvailableQuantity(item);
                 const price = getEffectivePrice(item);
@@ -362,7 +423,7 @@ export function InventoryBrowser({
                         : "hover:bg-muted/40"
                     )}
                   >
-                    <td className="px-3 py-2">
+                    <td className={`px-3 ${rowPad}`}>
                       <button
                         type="button"
                         role="checkbox"
@@ -383,38 +444,43 @@ export function InventoryBrowser({
                         <Check className="h-3 w-3" />
                       </button>
                     </td>
-                    <td className="px-2 py-2">
+                    {prefs.isVisible("card") && (
+                    <td className={`px-2 ${rowPad}`}>
                       <div className="flex items-center gap-2.5">
                         <ListingCardImage
                           urls={imageUrls}
                           alt={item.card_name}
-                          className="h-11 w-8 shrink-0 rounded"
+                          className="h-11 w-8 shrink-0 rounded-md"
                         />
                         <div className="min-w-0">
-                          <p className="max-w-[200px] truncate font-semibold text-foreground sm:max-w-[260px]">
+                          <p className="max-w-[200px] break-words font-semibold text-foreground sm:max-w-[260px]" title={item.card_name}>
                             {item.card_name}
                           </p>
-                          <p className="truncate text-[11px] text-muted-foreground md:hidden">
+                          <p className="break-words text-[11px] text-muted-foreground md:hidden">
                             {formatGameDisplayLabel(item.game_slug)}
                             {item.set_name ? ` · ${item.set_name}` : ""}
                             {item.card_number ? ` #${item.card_number}` : ""}
                           </p>
-                          <p className="hidden truncate text-[10px] text-muted-foreground md:block">
+                          <p className="hidden break-all text-[10px] text-muted-foreground md:block">
                             {item.sku}
                             {item.card_number ? ` · #${item.card_number}` : ""}
                           </p>
                         </div>
                       </div>
                     </td>
-                    <td className="hidden px-2 py-2 md:table-cell">
-                      <p className="max-w-[180px] truncate font-medium">
+                    )}
+                    {prefs.isVisible("set") && (
+                    <td className={`hidden px-2 ${rowPad} md:table-cell`}>
+                      <p className="max-w-[180px] break-words font-medium">
                         {item.set_name || "Unknown set"}
                       </p>
                       <p className="text-[11px] text-muted-foreground">
                         {formatGameDisplayLabel(item.game_slug)}
                       </p>
                     </td>
-                    <td className="hidden px-2 py-2 sm:table-cell">
+                    )}
+                    {prefs.isVisible("condition") && (
+                    <td className={`hidden px-2 ${rowPad} sm:table-cell`}>
                       <p className="font-medium">
                         {formatConditionLabel(item.condition)}
                       </p>
@@ -422,14 +488,18 @@ export function InventoryBrowser({
                         {formatFinishLabel(item.finish)}
                       </p>
                     </td>
-                    <td className="px-2 py-2 text-right font-medium tabular-nums">
+                    )}
+                    {prefs.isVisible("available") && (
+                    <td className={`px-2 ${rowPad} text-right font-medium tabular-nums`}>
                       {available > 0 ? (
                         available
                       ) : (
                         <span className="text-destructive">0</span>
                       )}
                     </td>
-                    <td className="px-2 py-2 text-right font-semibold tabular-nums">
+                    )}
+                    {prefs.isVisible("price") && (
+                    <td className={`whitespace-nowrap px-2 ${rowPad} text-right font-semibold tabular-nums`}>
                       {price > 0
                         ? formatCurrencyAmount(
                             price,
@@ -437,26 +507,36 @@ export function InventoryBrowser({
                           )
                         : "Set"}
                     </td>
-                    <td className="hidden px-3 py-2 lg:table-cell">
+                    )}
+                    {prefs.isVisible("status") && (
+                    <td className={`hidden px-3 ${rowPad} lg:table-cell`}>
                       <Badge
                         variant="outline"
                         className={cn(
-                          "h-5 max-w-[160px] truncate px-1.5 text-[10px] font-medium",
+                          "h-5 max-w-[180px] truncate px-1.5 text-[10px] font-medium",
                           status.kind === "listed"
                             ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
                             : status.kind === "draft"
                               ? "border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300"
                               : "text-muted-foreground"
                         )}
+                        title={status.label}
                       >
                         {status.label}
                       </Badge>
                     </td>
+                    )}
                   </tr>
                 );
               })}
             </tbody>
           </table>
+          </div>
+          {allVisibleEligibleSelected && selectedItemIds.size > 0 && (
+            <div className="border-t px-3 py-2 text-[11px] text-muted-foreground">
+              {selectedItemIds.size} card(s) selected
+            </div>
+          )}
         </div>
       )}
 

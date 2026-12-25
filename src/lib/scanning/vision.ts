@@ -17,6 +17,7 @@ import {
   normalizeGameSlug,
 } from "@/lib/scanning/game-detection";
 import { extractDeterministicOcrSignals } from "@/lib/scanning/ocr-signals";
+import { normalizeLanguageCode } from "@/lib/scanning/language";
 import {
   inferRarityFromCardIdentifiers,
   isSecretRareNumber,
@@ -453,11 +454,13 @@ function parseVisionJson(
     parsed.cardNumber || localSignals?.collectorNumbers[0] || det.collectorNumbers[0]
   );
   const language =
-    det.detectedScriptLanguage ||
-    localSignals?.detectedScriptLanguage ||
-    ygoCodeLang ||
-    parsed.language?.trim().toLowerCase() ||
-    (languageHint && languageHint !== "auto" ? languageHint : "en");
+    normalizeLanguageCode(det.detectedScriptLanguage) ||
+    normalizeLanguageCode(localSignals?.detectedScriptLanguage) ||
+    normalizeLanguageCode(ygoCodeLang) ||
+    normalizeLanguageCode(parsed.language) ||
+    normalizeLanguageCode(
+      languageHint && languageHint !== "auto" ? languageHint : null
+    );
 
   const parsedYear = Number(parsed.copyrightYear);
   const copyrightYear =
@@ -696,7 +699,11 @@ async function callGeminiOnce(
   backImageBase64?: string | null,
   backMimeType?: string | null,
   extraCrops?: Array<{ label: string; base64: string; mimeType: string }>
-): Promise<{ text: string | null; finishReason: string | null }> {
+): Promise<{
+  text: string | null;
+  finishReason: string | null;
+  usage: { inputTokens: number | null; outputTokens: number | null } | null;
+}> {
   const parts: Array<Record<string, unknown>> = [
     { text: promptText },
     {
@@ -790,6 +797,10 @@ async function callGeminiOnce(
       finishReason?: string;
       content?: { parts?: Array<{ text?: string }> };
     }>;
+    usageMetadata?: {
+      promptTokenCount?: number;
+      candidatesTokenCount?: number;
+    };
   };
   try {
     data = (await res.json()) as typeof data;
@@ -800,9 +811,22 @@ async function callGeminiOnce(
     });
   }
   const candidate = data.candidates?.[0];
+  const usageMetadata = data.usageMetadata;
   return {
     text: candidate?.content?.parts?.[0]?.text ?? null,
     finishReason: candidate?.finishReason ?? null,
+    usage: usageMetadata
+      ? {
+          inputTokens:
+            typeof usageMetadata.promptTokenCount === "number"
+              ? usageMetadata.promptTokenCount
+              : null,
+          outputTokens:
+            typeof usageMetadata.candidatesTokenCount === "number"
+              ? usageMetadata.candidatesTokenCount
+              : null,
+        }
+      : null,
   };
 }
 
@@ -957,6 +981,19 @@ export async function extractCardWithVision(input: {
       const prompt = buildVisionExtractionPrompt(input.gameHint, input.languageHint);
       const extraCrops = buildVisionExtraCrops(input);
 
+      let geminiCalls = 0;
+      let geminiInputTokens = 0;
+      let geminiOutputTokens = 0;
+      let geminiHasUsage = false;
+      const recordGeminiCall = (
+        usage: { inputTokens: number | null; outputTokens: number | null } | null
+      ) => {
+        geminiCalls += 1;
+        if (!usage) return;
+        geminiHasUsage = true;
+        if (typeof usage.inputTokens === "number") geminiInputTokens += usage.inputTokens;
+        if (typeof usage.outputTokens === "number") geminiOutputTokens += usage.outputTokens;
+      };
       const runWithModel = async (model: string): Promise<string> => {
         const first = await callGeminiOnce(
           apiKey,
@@ -968,6 +1005,7 @@ export async function extractCardWithVision(input: {
           input.backMimeType,
           extraCrops
         );
+        recordGeminiCall(first.usage);
 
         if (first.text) return first.text;
 
@@ -984,6 +1022,7 @@ export async function extractCardWithVision(input: {
             null,
             extraCrops
           );
+          recordGeminiCall(retry.usage);
           if (retry.text) return retry.text;
           throw new Error(
             `Gemini Vision filtered response (${retry.finishReason || "RECITATION"})`
@@ -1040,7 +1079,7 @@ export async function extractCardWithVision(input: {
       }
 
       const localOcr = await localOcrPromise;
-      return parseVisionJson(
+      const parsed = parseVisionJson(
         text,
         "gemini",
         hasBackImage,
@@ -1051,6 +1090,16 @@ export async function extractCardWithVision(input: {
         usedModel,
         extraCrops.length > 0
       );
+      return {
+        ...parsed,
+        apiCalls: geminiCalls,
+        usage: geminiHasUsage
+          ? {
+              inputTokens: geminiInputTokens,
+              outputTokens: geminiOutputTokens,
+            }
+          : null,
+      };
     }
 
     // OpenAI Vision fallback
@@ -1086,8 +1135,10 @@ export async function extractCardWithVision(input: {
       });
     }
 
-    const text = await withExponentialBackoff(
+    let openAiCalls = 0;
+    const openAiResult = await withExponentialBackoff(
       async () => {
+        openAiCalls += 1;
         const res = await fetch("https://api.openai.com/v1/chat/completions", {
           method: "POST",
           headers: {
@@ -1107,17 +1158,33 @@ export async function extractCardWithVision(input: {
         }
         const data = (await res.json()) as {
           choices?: Array<{ message?: { content?: string } }>;
+          usage?: {
+            prompt_tokens?: number;
+            completion_tokens?: number;
+          };
         };
         const out = data.choices?.[0]?.message?.content;
         if (!out) throw new Error("Empty response from OpenAI Vision");
-        return out;
+        const usage = data.usage
+          ? {
+              inputTokens:
+                typeof data.usage.prompt_tokens === "number"
+                  ? data.usage.prompt_tokens
+                  : null,
+              outputTokens:
+                typeof data.usage.completion_tokens === "number"
+                  ? data.usage.completion_tokens
+                  : null,
+            }
+          : null;
+        return { text: out, usage };
       },
       { maxAttempts: 2, baseDelayMs: 300 }
     );
 
     const localOcr = await localOcrPromise;
-    return parseVisionJson(
-      text,
+    const parsedOpenAi = parseVisionJson(
+      openAiResult.text,
       "openai",
       hasBackImage,
       input.gameHint,
@@ -1127,6 +1194,11 @@ export async function extractCardWithVision(input: {
       null,
       openAiExtraCrops.length > 0
     );
+    return {
+      ...parsedOpenAi,
+      apiCalls: openAiCalls,
+      usage: openAiResult.usage,
+    };
   } catch (err) {
     return {
       provider,

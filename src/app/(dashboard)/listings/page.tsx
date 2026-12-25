@@ -4,6 +4,7 @@ import { AlertTriangle } from "lucide-react";
 import { getTenantContext } from "@/lib/tenant/context";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { ListingsWorkspace } from "@/components/listings/listings-workspace";
+import { PageLoadingSkeleton } from "@/components/shared/loading-skeleton";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 
 export const metadata = { title: "Listings" };
@@ -154,11 +155,7 @@ export default function ListingsPage({
 }) {
   return (
     <Suspense
-      fallback={
-        <div className="py-12 text-center text-sm text-muted-foreground">
-          Loading listings...
-        </div>
-      }
+      fallback={<PageLoadingSkeleton cards={4} />}
     >
       <ListingsPageContent searchParams={searchParams} />
     </Suspense>

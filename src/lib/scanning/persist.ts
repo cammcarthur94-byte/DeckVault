@@ -5,6 +5,8 @@ import type {
   RecognitionDecision,
 } from "@/lib/scanning/types";
 import { positivePrice } from "@/lib/pricing/effective-price";
+import { normalizeFinishLabel } from "@/lib/scanning/finish";
+import { resolveEffectiveLanguage } from "@/lib/scanning/language";
 
 export async function upsertCatalogCard(
   _supabase: SupabaseClient,
@@ -144,6 +146,16 @@ export async function persistRecognitionResult(
     ? priceCard?.priceRetrievedAt ??
       (marketPrice !== null ? new Date().toISOString() : null)
     : null;
+  const normalizedVerifiedFinish =
+    decision.foilDetection?.verification_status === "verified"
+      ? normalizeFinishLabel(decision.foilDetection.catalog_finish_label)
+      : null;
+  const languageCard =
+    decision.bestMatch ?? decision.candidates[0]?.card ?? null;
+  const languageResolution = resolveEffectiveLanguage(
+    { vision_raw: { language: decision.extraction.language } },
+    languageCard
+  );
   const scanItemUpdate = {
     status: decision.status,
     matched_catalog_id: matchedCatalogId,
@@ -174,10 +186,11 @@ export async function persistRecognitionResult(
           pokemonIdentification: decision.pokemonIdentification ?? null,
           cardIdentification: decision.cardIdentification ?? null,
           sportsMetadata: decision.extraction.sportsMetadata ?? null,
+          verifiedFinish: normalizedVerifiedFinish,
           foilDetection: decision.foilDetection
             ? {
                 finish_type: decision.foilDetection.finish_type,
-                catalog_finish_label: decision.foilDetection.catalog_finish_label,
+                catalog_finish_label: normalizedVerifiedFinish,
                 finish_confidence: decision.foilDetection.finish_confidence,
                 finish_evidence: decision.foilDetection.finish_evidence,
                 verification_status: decision.foilDetection.verification_status,
@@ -197,6 +210,9 @@ export async function persistRecognitionResult(
           setSymbolDescription: decision.extraction.setSymbolDescription ?? null,
           raritySymbol: decision.extraction.raritySymbol ?? null,
           language: decision.extraction.language,
+          catalogLanguage: languageCard?.language ?? null,
+          catalogLanguageSource: languageCard?.language_source ?? null,
+          languageConflict: languageResolution.conflict ?? null,
           finishHint: decision.extraction.finishHint,
           editionHint: decision.extraction.editionHint ?? null,
           variantHints: decision.extraction.variantHints ?? [],

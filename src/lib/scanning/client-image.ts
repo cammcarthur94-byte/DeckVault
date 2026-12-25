@@ -7,7 +7,8 @@
  *   encoded as JPEG at ~84% quality. Multi-step halving keeps the bottom-left /
  *   bottom-right set code and rarity ROI crops crisp and readable.
  * - Mobile capture passes preserveOriginalIfAlreadySized so the original camera
- *   image is preserved when it fits the 15 MB limit.
+ *   image is preserved when it fits the 15 MB limit and its longest edge is at
+ *   most 2560px; larger images are downscaled to 2560px. Never upscales.
  * - Never upscales low-resolution frames.
  * - Evaluates resolution, sharpness, glare, and exposure BEFORE upload.
  */
@@ -30,7 +31,9 @@ export type CaptureQualityIssue =
   | "glare"
   | "too_dark"
   | "overexposed"
-  | "too_far";
+  | "too_far"
+  | "card_cut_off"
+  | "low_card_resolution";
 
 export interface ClientImageQualityReport {
   ok: boolean;
@@ -41,12 +44,21 @@ export interface ClientImageQualityReport {
   meanBrightness: number;
   /** Estimated card bounding-box area as a fraction of the frame (0..1). */
   cardCoverage: number;
+  /** Estimated short edge of the card itself in real capture pixels. */
+  effectiveCardShortEdge: number;
+  /** True when the detected card touches the frame edge and may be cut off. */
+  cardCutOff: boolean;
   issue: CaptureQualityIssue | null;
   userMessage: string;
 }
 
+/** Minimum estimated card short edge for reliable collector-number OCR. */
+export const MIN_EFFECTIVE_CARD_SHORT_EDGE = 320;
+
 export const RECOGNITION_MAX_DIMENSION = 2048;
 export const RECOGNITION_JPEG_QUALITY = 0.92;
+/** Mobile upload cap: longest edge in pixels for preserved/resized photos. */
+export const MOBILE_UPLOAD_MAX_DIMENSION = 2560;
 /** Desktop batch upload target: max longest side in pixels. */
 export const BATCH_UPLOAD_MAX_DIMENSION = 1024;
 /** Desktop batch upload JPEG quality (within the required 80-85% range). */
@@ -158,6 +170,17 @@ export function evaluateRgbaFrameQuality(input: {
     fgCount === 0 || maxX < 0
       ? 0
       : Number((((maxX - minX + 1) * (maxY - minY + 1)) / (w * h)).toFixed(3));
+  const boxW = fgCount === 0 || maxX < 0 ? 0 : maxX - minX + 1;
+  const boxH = fgCount === 0 || maxX < 0 ? 0 : maxY - minY + 1;
+  const touchesFrameEdge =
+    fgCount > 0 &&
+    (minX <= 1 || minY <= 1 || maxX >= w - 2 || maxY >= h - 2);
+  // A card that fills almost the full frame has no visible border to compare,
+  // so only flag cut-off when a background margin is detectable.
+  const cardCutOff = touchesFrameEdge && cardCoverage > 0.05 && cardCoverage < 0.92;
+  const effectiveCardShortEdge = Math.round(
+    Math.min((boxW / w) * captureWidth, (boxH / h) * captureHeight)
+  );
 
   // Laplacian variance on center card area (sharpness proxy)
   let lapSum = 0;
@@ -192,6 +215,8 @@ export function evaluateRgbaFrameQuality(input: {
       glareRatio,
       meanBrightness,
       cardCoverage,
+      effectiveCardShortEdge,
+      cardCutOff,
       issue: "low_resolution",
       userMessage:
         "Move closer to the card. Keep the entire card visible inside the frame.",
@@ -206,6 +231,8 @@ export function evaluateRgbaFrameQuality(input: {
       glareRatio,
       meanBrightness,
       cardCoverage,
+      effectiveCardShortEdge,
+      cardCutOff,
       issue: "too_dark",
       userMessage: "Improve lighting. Move to a brighter spot.",
     };
@@ -219,6 +246,8 @@ export function evaluateRgbaFrameQuality(input: {
       glareRatio,
       meanBrightness,
       cardCoverage,
+      effectiveCardShortEdge,
+      cardCutOff,
       issue: "overexposed",
       userMessage: "Reduce glare and direct light on the card.",
     };
@@ -232,6 +261,8 @@ export function evaluateRgbaFrameQuality(input: {
       glareRatio,
       meanBrightness,
       cardCoverage,
+      effectiveCardShortEdge,
+      cardCutOff,
       issue: "glare",
       userMessage: "Reduce glare by tilting the card slightly.",
     };
@@ -245,6 +276,8 @@ export function evaluateRgbaFrameQuality(input: {
       glareRatio,
       meanBrightness,
       cardCoverage,
+      effectiveCardShortEdge,
+      cardCutOff,
       issue: "blurry",
       userMessage: "Hold your phone steady. Keep the card text in focus.",
     };
@@ -258,9 +291,43 @@ export function evaluateRgbaFrameQuality(input: {
       glareRatio,
       meanBrightness,
       cardCoverage,
+      effectiveCardShortEdge,
+      cardCutOff,
       issue: "too_far",
       userMessage:
         "Move closer to the card. Keep the entire card visible inside the frame.",
+    };
+  }
+  if (cardCutOff) {
+    return {
+      ok: false,
+      width: captureWidth,
+      height: captureHeight,
+      sharpness,
+      glareRatio,
+      meanBrightness,
+      cardCoverage,
+      effectiveCardShortEdge,
+      cardCutOff,
+      issue: "card_cut_off",
+      userMessage:
+        "Keep the entire card inside the frame. Move back slightly so all four edges are visible.",
+    };
+  }
+  if (effectiveCardShortEdge < MIN_EFFECTIVE_CARD_SHORT_EDGE) {
+    return {
+      ok: false,
+      width: captureWidth,
+      height: captureHeight,
+      sharpness,
+      glareRatio,
+      meanBrightness,
+      cardCoverage,
+      effectiveCardShortEdge,
+      cardCutOff,
+      issue: "low_card_resolution",
+      userMessage:
+        "The card is too small in the photo. Move closer so the card fills most of the frame.",
     };
   }
 
@@ -272,6 +339,8 @@ export function evaluateRgbaFrameQuality(input: {
     glareRatio,
     meanBrightness,
     cardCoverage,
+    effectiveCardShortEdge,
+    cardCutOff,
     issue: null,
     userMessage: "Ready to capture",
   };
@@ -291,9 +360,13 @@ export function analyzeSourceImageQuality(
   }
   const sampleW = 160;
   const sampleH = Math.max(64, Math.round((trueHeight / trueWidth) * sampleW));
-  const sampleCanvas = document.createElement("canvas");
-  sampleCanvas.width = sampleW;
-  sampleCanvas.height = sampleH;
+  // Reuse two tiny probe canvases instead of allocating new ones every frame.
+  qualitySampleCanvas =
+    qualitySampleCanvas ?? document.createElement("canvas");
+  qualityHashCanvas = qualityHashCanvas ?? document.createElement("canvas");
+  qualitySampleCanvas.width = sampleW;
+  qualitySampleCanvas.height = sampleH;
+  const sampleCanvas = qualitySampleCanvas;
   const ctx = sampleCanvas.getContext("2d", { willReadFrequently: true });
   if (!ctx) return null;
 
@@ -308,7 +381,7 @@ export function analyzeSourceImageQuality(
   });
 
   // Compute compact 64-bit dHash (9x8) for frame stability & stationary-card dedup
-  const hashCanvas = document.createElement("canvas");
+  const hashCanvas = qualityHashCanvas;
   hashCanvas.width = 9;
   hashCanvas.height = 8;
   const hctx = hashCanvas.getContext("2d", { willReadFrequently: true });
@@ -333,6 +406,9 @@ export function analyzeSourceImageQuality(
 
   return { quality, dhash };
 }
+
+let qualitySampleCanvas: HTMLCanvasElement | null = null;
+let qualityHashCanvas: HTMLCanvasElement | null = null;
 
 export function hammingDistanceHex(a: string | null, b: string | null): number {
   if (!a || !b || a.length !== b.length) return 64;
@@ -381,11 +457,13 @@ export async function optimizeCardImageForUpload(
     const { width, height } = bitmap;
     const longest = Math.max(width, height);
 
-    // Mobile capture: keep the original camera image whenever it fits the limit.
+    // Mobile capture: keep the original camera image whenever it fits the size
+    // and resolution caps. Larger images fall through and are downscaled.
     if (
       options?.preserveOriginalIfAlreadySized === true &&
       ACCEPTED_UPLOAD_MIME.has(file.type) &&
-      originalBytes <= MAX_ORIGINAL_UPLOAD_BYTES
+      originalBytes <= MAX_ORIGINAL_UPLOAD_BYTES &&
+      longest <= MOBILE_UPLOAD_MAX_DIMENSION
     ) {
       bitmap.close();
       bitmap = null;
@@ -398,10 +476,18 @@ export async function optimizeCardImageForUpload(
       };
     }
 
-    // Desktop batch upload: resize to at most 1024px on the longest side and
-    // compress as JPEG at ~84% quality. Never upscale.
-    const maxDimension = options?.maxDimension ?? BATCH_UPLOAD_MAX_DIMENSION;
-    const quality = options?.quality ?? BATCH_UPLOAD_JPEG_QUALITY;
+    // Mobile captures that are over the upload size or 2560px cap are resized
+    // to the mobile upload cap with a high recognition-grade quality. Desktop
+    // batch uploads keep the smaller 1024px target. Never upscale.
+    const mobileCapture = options?.preserveOriginalIfAlreadySized === true;
+    const maxDimension =
+      options?.maxDimension ??
+      (mobileCapture
+        ? MOBILE_UPLOAD_MAX_DIMENSION
+        : BATCH_UPLOAD_MAX_DIMENSION);
+    const quality =
+      options?.quality ??
+      (mobileCapture ? RECOGNITION_JPEG_QUALITY : BATCH_UPLOAD_JPEG_QUALITY);
     const scale = longest > maxDimension ? maxDimension / longest : 1;
     const targetW = Math.max(1, Math.round(width * scale));
     const targetH = Math.max(1, Math.round(height * scale));
@@ -458,6 +544,7 @@ export async function optimizeCardImageForUpload(
     const optimizedFile = new File([compressedBlob], `${baseName}.jpg`, {
       type: "image/jpeg",
     });
+
 
     return {
       file: optimizedFile,

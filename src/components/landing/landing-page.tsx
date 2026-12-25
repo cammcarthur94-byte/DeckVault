@@ -119,14 +119,14 @@ export function LandingPage({
               <div className="mt-9 flex flex-col items-center justify-center gap-4 sm:flex-row">
                 <Link
                   href={primaryHref}
-                  className="inline-flex h-12 w-full items-center justify-center gap-2 rounded-full bg-white px-7 text-sm font-medium text-black transition-all hover:bg-zinc-200 sm:w-auto"
+                  className="inline-flex h-12 w-full items-center justify-center gap-2 rounded-full bg-white px-7 text-sm font-medium text-black transition-all hover:bg-zinc-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70 focus-visible:ring-offset-2 focus-visible:ring-offset-black sm:w-auto"
                 >
                   {primaryLabel}
                   <ArrowRight className="h-4 w-4" />
                 </Link>
                 <a
                   href="#tour"
-                  className="inline-flex h-12 w-full items-center justify-center gap-2 rounded-full border border-white/15 bg-white/[0.04] px-6 text-sm font-normal text-zinc-200 backdrop-blur-md transition-colors hover:border-white/30 hover:bg-white/[0.08] hover:text-white sm:w-auto"
+                  className="inline-flex h-12 w-full items-center justify-center gap-2 rounded-full border border-white/15 bg-white/[0.04] px-6 text-sm font-normal text-zinc-200 backdrop-blur-md transition-colors hover:border-white/30 hover:bg-white/[0.08] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70 focus-visible:ring-offset-2 focus-visible:ring-offset-black sm:w-auto"
                 >
                   Take the product tour
                   <ArrowDown className="h-3.5 w-3.5" />
@@ -146,7 +146,7 @@ export function LandingPage({
               />
               <div className="mt-4 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] uppercase tracking-[0.18em] text-zinc-500">
                 <span className="text-zinc-300">Live dashboard</span>
-                <span>Value · Listings · Orders · Priority tasks</span>
+                <span className="text-zinc-400">Value · Listings · Orders · Priority tasks</span>
               </div>
             </div>
           </div>
@@ -158,7 +158,7 @@ export function LandingPage({
                   <p className="font-mono text-xl font-medium tracking-tight text-white sm:text-2xl">
                     {spec.value}
                   </p>
-                  <p className="mt-1 text-xs text-zinc-500">{spec.label}</p>
+                  <p className="mt-1 text-xs text-zinc-400">{spec.label}</p>
                 </div>
               ))}
             </div>
@@ -192,7 +192,7 @@ export function LandingPage({
                       <span className="inline-flex h-11 w-11 items-center justify-center rounded-2xl border border-white/[0.1] bg-white/[0.04] text-sky-300 transition-colors duration-300 group-hover:border-sky-400/30 group-hover:bg-sky-400/10">
                         <feature.icon className="h-5 w-5" aria-hidden="true" />
                       </span>
-                      <span className="font-mono text-[11px] tracking-widest text-zinc-600">
+                      <span className="font-mono text-[11px] tracking-widest text-zinc-500">
                         {String(index + 1).padStart(2, "0")}
                       </span>
                     </div>
@@ -268,7 +268,7 @@ export function LandingPage({
                           {game.category === "tcg" ? "TCG" : "Sports"}
                         </span>
                       </div>
-                      <p className="mt-1.5 truncate font-mono text-[11px] text-zinc-500">
+                      <p className="mt-1.5 truncate font-mono text-[11px] text-zinc-400">
                         {game.catalogProviderHint}
                       </p>
                     </div>
@@ -309,7 +309,7 @@ export function LandingPage({
             <div className="mt-10 flex flex-col items-center justify-center gap-4 sm:flex-row">
               <Link
                 href={primaryHref}
-                className="inline-flex h-12 items-center justify-center gap-2 rounded-full bg-white px-8 text-sm font-medium text-black transition-all hover:bg-zinc-200"
+                className="inline-flex h-12 items-center justify-center gap-2 rounded-full bg-white px-8 text-sm font-medium text-black transition-all hover:bg-zinc-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70 focus-visible:ring-offset-2 focus-visible:ring-offset-black"
               >
                 {primaryLabel}
                 <ArrowRight className="h-4 w-4" />
@@ -317,7 +317,7 @@ export function LandingPage({
               {!isAuthenticated && (
                 <Link
                   href="/login"
-                  className="inline-flex h-12 items-center justify-center rounded-full border border-white/15 px-8 text-sm font-normal text-zinc-300 transition-colors hover:border-white/30 hover:text-white"
+                  className="inline-flex h-12 items-center justify-center rounded-full border border-white/15 px-8 text-sm font-normal text-zinc-300 transition-colors hover:border-white/30 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70 focus-visible:ring-offset-2 focus-visible:ring-offset-black"
                 >
                   Sign in
                 </Link>
@@ -329,46 +329,46 @@ export function LandingPage({
 
       {/* FOOTER */}
       <footer className="border-t border-white/[0.08] bg-black py-10">
-        <div className="mx-auto flex max-w-7xl flex-col items-center justify-between gap-4 px-5 text-xs text-zinc-500 sm:px-8 lg:flex-row">
+        <div className="mx-auto flex max-w-7xl flex-col items-center justify-between gap-4 px-5 text-xs text-zinc-400 sm:px-8 lg:flex-row">
           <div className="flex items-center gap-2.5">
             <span className="font-medium text-white">DeckLedger</span>
             <span>·</span>
             <span>Card Scanning, Inventory, Orders &amp; Marketplace Sync</span>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-x-6 gap-y-2">
-            <a href="#tour" className="transition-colors hover:text-white">
+            <a href="#tour" className="rounded-sm transition-colors hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70">
               Product Tour
             </a>
-            <a href="#vault" className="transition-colors hover:text-white">
+            <a href="#vault" className="rounded-sm transition-colors hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70">
               Pricing &amp; Cleanup
             </a>
-            <a href="#marketplaces" className="transition-colors hover:text-white">
+            <a href="#marketplaces" className="rounded-sm transition-colors hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70">
               Marketplaces
             </a>
-            <a href="#games" className="transition-colors hover:text-white">
+            <a href="#games" className="rounded-sm transition-colors hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70">
               Games
             </a>
-            <a href="#pricing" className="transition-colors hover:text-white">
+            <a href="#pricing" className="rounded-sm transition-colors hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70">
               Pricing
             </a>
-            <a href="#book-demo" className="transition-colors hover:text-white">
+            <a href="#book-demo" className="rounded-sm transition-colors hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70">
               Book a Demo
             </a>
             <Link
               href="/privacy"
-              className="transition-colors hover:text-white"
+              className="rounded-sm transition-colors hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70"
             >
               Privacy Policy
             </Link>
             <Link
               href="/terms"
-              className="transition-colors hover:text-white"
+              className="rounded-sm transition-colors hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70"
             >
               Terms of Service
             </Link>
             <Link
               href={isAuthenticated ? "/dashboard" : "/login"}
-              className="text-zinc-300 transition-colors hover:text-white"
+              className="rounded-sm text-zinc-300 transition-colors hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70"
             >
               {isAuthenticated ? "Dashboard" : "Sign in"}
             </Link>

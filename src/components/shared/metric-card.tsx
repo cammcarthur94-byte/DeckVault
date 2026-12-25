@@ -6,7 +6,9 @@ import { Card, CardContent } from "@/components/ui/card";
 interface MetricCardProps {
   label: string;
   value: string;
-  subtext?: string;
+  subtext?: React.ReactNode;
+  badge?: React.ReactNode;
+  title?: string;
   icon: React.ReactNode;
   href?: string;
   tone?: "default" | "accent" | "warning" | "success";
@@ -25,6 +27,8 @@ export function MetricCard({
   label,
   value,
   subtext,
+  badge,
+  title,
   icon,
   href,
   tone = "default",
@@ -33,9 +37,10 @@ export function MetricCard({
 }: MetricCardProps) {
   const inner = (
     <Card
+      title={title}
       className={cn(
-        "shadow-xs transition-all duration-150",
-        href && "hover:border-primary/40 hover:shadow-sm cursor-pointer group",
+        "shadow-xs transition-all duration-200 ease-out",
+        href && "cursor-pointer group hover:-translate-y-0.5 hover:border-primary/40 hover:shadow-md",
         compact && "gap-0 py-0",
         className
       )}
@@ -47,7 +52,7 @@ export function MetricCard({
           </p>
           <div
             className={cn(
-              "flex shrink-0 items-center justify-center rounded-md",
+              "flex shrink-0 items-center justify-center rounded-lg transition-colors duration-200",
               compact ? "h-6 w-6" : "h-7 w-7",
               TONE_ICON_STYLES[tone]
             )}
@@ -55,7 +60,7 @@ export function MetricCard({
             {icon}
           </div>
         </div>
-        <div className={cn("flex items-baseline justify-between gap-2", compact ? "mt-1.5" : "mt-2")}>
+        <div className={cn("flex flex-wrap items-baseline gap-x-2 gap-y-1", compact ? "mt-1.5" : "mt-2")}>
           <p
             className={cn(
               "font-semibold tracking-tight tabular-nums",
@@ -64,14 +69,15 @@ export function MetricCard({
           >
             {value}
           </p>
+          {badge}
           {href && (
-            <ArrowUpRight className="h-3.5 w-3.5 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100" />
+            <ArrowUpRight className="ml-auto h-3.5 w-3.5 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100" />
           )}
         </div>
         {subtext && (
-          <p className={cn("mt-0.5 truncate text-muted-foreground", compact ? "text-[11px]" : "mt-1 text-xs")}>
+          <div className={cn("mt-0.5 text-muted-foreground leading-snug", compact ? "text-[11px]" : "mt-1 text-xs")}>
             {subtext}
-          </p>
+          </div>
         )}
       </CardContent>
     </Card>

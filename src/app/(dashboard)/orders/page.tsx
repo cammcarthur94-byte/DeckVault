@@ -6,6 +6,7 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { loadPickLists } from "@/lib/orders/picking";
 import type { OrderTab } from "@/lib/orders/workspace";
 import { OrdersWorkspace } from "@/components/orders/orders-workspace";
+import { PageLoadingSkeleton } from "@/components/shared/loading-skeleton";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 
 export const metadata = { title: "Order Management" };
@@ -78,7 +79,7 @@ async function OrdersContent({
   }
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-4">
       {invResult.error ? (
         <Alert>
           <AlertTriangle className="h-4 w-4" />
@@ -116,11 +117,7 @@ export default function OrdersPage({
 }) {
   return (
     <Suspense
-      fallback={
-        <div className="py-12 text-center text-sm text-muted-foreground">
-          Loading order management...
-        </div>
-      }
+      fallback={<PageLoadingSkeleton cards={3} />}
     >
       <OrdersContent searchParams={searchParams} />
     </Suspense>

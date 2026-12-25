@@ -33,6 +33,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { formatCurrencyValue } from "@/lib/pricing/currency";
 
 interface WixSettingsPanelProps {
   connection: MarketplaceConnectionRecord;
@@ -514,7 +515,7 @@ export function WixSettingsPanel({
                         </span>
                       </span>
                       <span className="shrink-0 tabular-nums text-[11px] text-muted-foreground">
-                        Qty {avail} · ${price.toFixed(2)}
+                        Qty {avail} · {formatCurrencyValue(price, currency)}
                       </span>
                     </label>
                   );

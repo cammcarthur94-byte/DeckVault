@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { ZoomIn } from "lucide-react";
+import { ImageOff, ZoomIn } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
   CardImageLightbox,
@@ -125,7 +125,7 @@ export function CardPreview({
                 e.stopPropagation();
                 openLightbox(0);
               }}
-              className="group/thumb relative h-11 w-8 cursor-zoom-in overflow-hidden rounded border bg-muted shadow-2xs transition-transform hover:z-10 hover:scale-105 focus:z-10 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="group/thumb relative h-11 w-8 cursor-zoom-in overflow-hidden rounded-md border bg-muted shadow-2xs transition-transform hover:z-10 hover:scale-105 focus:z-10 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               aria-label={`Enlarge image of ${title}`}
               title="Click to enlarge card image"
             >
@@ -143,7 +143,13 @@ export function CardPreview({
               </span>
             </button>
           ) : !hidePlaceholder ? (
-            <div className="h-11 w-8 rounded border bg-muted/70" />
+            <div
+              className="flex h-11 w-8 items-center justify-center rounded border bg-muted/70 text-muted-foreground/70"
+              aria-label="No card image"
+              title="No card image"
+            >
+              <ImageOff className="h-3.5 w-3.5" aria-hidden="true" />
+            </div>
           ) : null}
 
           {secondaryImageUrl && (
@@ -153,7 +159,7 @@ export function CardPreview({
                 e.stopPropagation();
                 openLightbox(secondaryIdx);
               }}
-              className="group/thumb relative h-11 w-8 cursor-zoom-in overflow-hidden rounded border bg-muted shadow-2xs transition-transform hover:z-10 hover:scale-105 focus:z-10 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="group/thumb relative h-11 w-8 cursor-zoom-in overflow-hidden rounded-md border bg-muted shadow-2xs transition-transform hover:z-10 hover:scale-105 focus:z-10 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               aria-label={`Enlarge catalog reference image of ${title}`}
               title="Click to enlarge catalog image"
             >

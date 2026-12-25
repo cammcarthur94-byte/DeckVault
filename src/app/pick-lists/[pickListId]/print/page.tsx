@@ -5,6 +5,7 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { loadPickLists } from "@/lib/orders/picking";
 import { PickListPrintView } from "@/components/orders/pick-list-print-view";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { SkeletonBar } from "@/components/shared/loading-skeleton";
 
 export const metadata = { title: "Print Pick List" };
 
@@ -75,8 +76,14 @@ export default function PickListPrintPage({
   return (
     <Suspense
       fallback={
-        <div className="p-6 text-center text-sm text-muted-foreground">
-          Loading printable pick list...
+        <div className="mx-auto max-w-2xl space-y-4 p-6">
+          <SkeletonBar className="h-8 w-56" />
+          <SkeletonBar className="h-4 w-40" />
+          <div className="space-y-3 rounded-xl bg-card p-4 shadow-xs">
+            {Array.from({ length: 6 }).map((_, i) => (
+              <SkeletonBar key={i} className="h-8 w-full" />
+            ))}
+          </div>
         </div>
       }
     >

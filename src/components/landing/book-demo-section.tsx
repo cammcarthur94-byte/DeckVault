@@ -106,16 +106,12 @@ export function BookDemoSection() {
                     <CalendarDays className="h-5 w-5" />
                   </div>
                   <h3 className="mt-5 text-lg font-medium tracking-tight text-white">
-                    Online booking is not set up yet.
+                    Online booking is not open yet.
                   </h3>
                   <p className="mt-2 max-w-sm text-sm leading-relaxed text-zinc-400">
-                    To show open demo times here, set{" "}
-                    <code className="font-mono text-sky-400">
-                      NEXT_PUBLIC_DEMO_BOOKING_URL
-                    </code>{" "}
-                    to a Calendly event link with a 45 to 60 minute duration.
-                    Connect Google, Outlook, or Exchange in Calendly so the
-                    calendar hides busy times.
+                    Demo times are not on the calendar right now. Start a free
+                    workspace and take the product tour while we open new
+                    slots.
                   </p>
                 </div>
               )}

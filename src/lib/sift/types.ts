@@ -166,6 +166,11 @@ export interface SiftOption {
   label: string;
 }
 
+export interface SiftMarketplaceOption extends SiftOption {
+  /** True for CSV-only connections that save drafts and do not publish live. */
+  csvOnly?: boolean;
+}
+
 export interface SiftCatalogOptions {
   games: SiftOption[];
   sets: string[];
@@ -178,6 +183,8 @@ export interface SiftCatalogOptions {
   cardNames: string[];
   locations: SiftOption[];
   categories: string[];
+  /** Active marketplace connections that can receive listings. */
+  marketplaces?: SiftMarketplaceOption[];
 }
 
 export interface SiftSimulationSample {

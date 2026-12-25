@@ -4,6 +4,10 @@ import {
 } from "@/lib/marketplaces/fee-schedules";
 
 export interface AnalyticsInventoryRow {
+  id?: string | null;
+  sku?: string | null;
+  card_name?: string | null;
+  card_number?: string | null;
   game_slug: string;
   rarity: string | null;
   set_name?: string | null;
@@ -22,9 +26,14 @@ export interface AnalyticsOrderItem {
   quantity: number;
   unit_price: number;
   acquisition_cost?: number | null;
+  card_name?: string | null;
+  game_slug?: string | null;
+  condition?: string | null;
+  inventory_item_id?: string | null;
 }
 
 export interface AnalyticsOrderRow {
+  id?: string | null;
   marketplace: string;
   order_status: string;
   total_value: number;
@@ -289,17 +298,43 @@ export function computeBusinessAnalytics(input: {
     prev.orders += 1;
     trendMap.set(key, prev);
   }
-  const revenueTrend: RevenueTrendPoint[] = Array.from(trendMap.entries())
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([key, stats]) => {
-      const [year, month] = key.split("-").map(Number);
-      const label = new Date(Date.UTC(year, month - 1, 1)).toLocaleDateString("en-US", {
-        month: "short",
-        year: "2-digit",
-        timeZone: "UTC",
-      });
-      return { key, label, ...stats };
-    });
+  // Fill gaps between the first and last active month, and pad up to two
+  // earlier zero months when the range is sparse so a single month still
+  // reads as a trend instead of one oversized bar.
+  const trendKeys = Array.from(trendMap.keys()).sort((a, b) => a.localeCompare(b));
+  const filledKeys: string[] = [];
+  if (trendKeys.length > 0) {
+    const [firstYear, firstMonth] = trendKeys[0].split("-").map(Number);
+    const [lastYear, lastMonth] = trendKeys[trendKeys.length - 1]
+      .split("-")
+      .map(Number);
+    const cursor = new Date(Date.UTC(firstYear, firstMonth - 1, 1));
+    const end = new Date(Date.UTC(lastYear, lastMonth - 1, 1));
+    while (cursor.getTime() <= end.getTime()) {
+      filledKeys.push(
+        `${cursor.getUTCFullYear()}-${String(cursor.getUTCMonth() + 1).padStart(2, "0")}`
+      );
+      cursor.setUTCMonth(cursor.getUTCMonth() + 1);
+    }
+    while (filledKeys.length < 3) {
+      const pad = new Date(
+        Date.UTC(firstYear, firstMonth - 1 - (3 - filledKeys.length), 1)
+      );
+      filledKeys.unshift(
+        `${pad.getUTCFullYear()}-${String(pad.getUTCMonth() + 1).padStart(2, "0")}`
+      );
+    }
+  }
+  const revenueTrend: RevenueTrendPoint[] = filledKeys.map((key) => {
+    const stats = trendMap.get(key) ?? { revenue: 0, orders: 0 };
+    const [year, month] = key.split("-").map(Number);
+    const monthShort = new Date(Date.UTC(year, month - 1, 1)).toLocaleDateString(
+      "en-US",
+      { month: "short", timeZone: "UTC" }
+    );
+    const label = `${monthShort} '${String(year).slice(-2)}`;
+    return { key, label, ...stats };
+  });
 
   // Scanning Activity — never fabricate a percentage when totalScanned === 0
   const totalScanned = input.scans.length;

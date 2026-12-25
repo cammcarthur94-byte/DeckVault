@@ -427,6 +427,7 @@ function toCardResult(params: {
       ? search.language
       : "en"
     ).toLowerCase(),
+    language_source: "provider_default",
     printing: (riftVariant && RIFTBOUND_PRINTING_TAGS[riftVariant]) || "standard",
     finish,
     edition: null,

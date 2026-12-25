@@ -44,6 +44,12 @@ import {
 import type { PickListAction, PickListRecord } from "@/lib/orders/picking";
 import { PageHeader } from "@/components/shared/page-header";
 import { TableEmptyRow } from "@/components/shared/table-empty-row";
+import {
+  TableColumnsMenu,
+  TablePagination,
+  useTablePrefs,
+  type TableColumnDef,
+} from "@/components/shared/data-table";
 import { PickBatchCard } from "@/components/orders/pick-batch-card";
 import { MarketplaceIcon } from "@/components/marketplaces/marketplace-icon";
 import type { MarketplaceProvider } from "@/lib/marketplaces/types";
@@ -81,8 +87,29 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { formatCurrencyValue } from "@/lib/pricing/currency";
 
 const SAVED_VIEWS_KEY = "deckledger.orders.saved-views.v1";
+
+const ORDER_COLUMNS: TableColumnDef[] = [
+  { id: "order", label: "Order # / Date", locked: true },
+  { id: "marketplace", label: "Marketplace" },
+  { id: "items", label: "Items / Qty" },
+  { id: "total", label: "Total" },
+  { id: "payment", label: "Payment" },
+  { id: "fulfillment", label: "Fulfillment" },
+  { id: "picking", label: "Picking" },
+];
+
+const ORDER_COLUMN_ORDER: Array<TableColumnDef["id"]> = [
+  "marketplace",
+  "order",
+  "items",
+  "total",
+  "payment",
+  "fulfillment",
+  "picking",
+];
 
 interface OrderItemRow {
   id: string;
@@ -195,15 +222,7 @@ function MarketplaceMark({ value }: { value: string }) {
 
 function formatMoney(value: number | string | null | undefined, currency: string): string {
   const amount = Number(value ?? 0);
-  try {
-    return new Intl.NumberFormat(undefined, {
-      style: "currency",
-      currency: currency || "USD",
-      maximumFractionDigits: 2,
-    }).format(Number.isFinite(amount) ? amount : 0);
-  } catch {
-    return `${currency || "USD"} ${Number.isFinite(amount) ? amount.toFixed(2) : "0.00"}`;
-  }
+  return formatCurrencyValue(Number.isFinite(amount) ? amount : 0, currency || "USD");
 }
 
 function paymentVariant(status: PaymentStatus): "default" | "secondary" | "destructive" | "outline" {
@@ -244,16 +263,18 @@ function SortHeader({
   sortKey,
   sort,
   onSort,
+  align = "left",
 }: {
   label: string;
   sortKey: OrderSortKey;
   sort: OrderSort;
   onSort: (key: OrderSortKey) => void;
+  align?: "left" | "right";
 }) {
   const active = sort.key === sortKey;
   const Icon = !active ? ArrowUpDown : sort.direction === "asc" ? ArrowUp : ArrowDown;
   return (
-    <th className="px-2 py-2 text-left font-medium">
+    <th className={`px-2.5 py-2 font-medium ${align === "right" ? "text-right" : "text-left"}`}>
       <button
         type="button"
         onClick={() => onSort(sortKey)}
@@ -280,6 +301,10 @@ export function OrdersWorkspace({
   const [tab, setTab] = useState<OrderTab>(() => normalizeTab(initialTab));
   const [filters, setFilters] = useState<OrderFilters>(EMPTY_ORDER_FILTERS);
   const [sort, setSort] = useState<OrderSort>(DEFAULT_ORDER_SORT);
+  const [orderPage, setOrderPage] = useState(1);
+  const orderPrefs = useTablePrefs("orders", ORDER_COLUMNS, {
+    defaultPageSize: 25,
+  });
   const [selectedOrderIds, setSelectedOrderIds] = useState<Set<string>>(new Set());
   const [savedViews, setSavedViews] = useState<SavedOrderView[]>([]);
   const [savedViewName, setSavedViewName] = useState("");
@@ -371,14 +396,17 @@ export function OrdersWorkspace({
   function updateFilter<K extends keyof OrderFilters>(key: K, value: OrderFilters[K]) {
     setFilters((prev) => ({ ...prev, [key]: value }));
     setIdempotencyKey(null);
+    setOrderPage(1);
   }
 
   function clearFilters() {
     setFilters(EMPTY_ORDER_FILTERS);
     setIdempotencyKey(null);
+    setOrderPage(1);
   }
 
   function toggleSort(key: OrderSortKey) {
+    setOrderPage(1);
     setSort((prev) =>
       prev.key === key
         ? { key, direction: prev.direction === "asc" ? "desc" : "asc" }
@@ -697,6 +725,20 @@ export function OrdersWorkspace({
   }
 
   const visibleOrders = filterAndSortOrders(orders, filters, sort, tab);
+  const orderPageCount = Math.max(
+    1,
+    Math.ceil(visibleOrders.length / orderPrefs.pageSize)
+  );
+  const orderSafePage = Math.min(orderPage, orderPageCount);
+  const pagedOrders = visibleOrders.slice(
+    (orderSafePage - 1) * orderPrefs.pageSize,
+    orderSafePage * orderPrefs.pageSize
+  );
+  const orderHiddenColClasses = ORDER_COLUMN_ORDER.map((id, idx) => {
+    if (orderPrefs.isVisible(id)) return "";
+    const n = idx + 2;
+    return `[&_th:nth-child(${n})]:hidden [&_td:nth-child(${n})]:hidden`;
+  }).join(" ");
   const tabCounts = countOrdersByTab(orders);
   const batchesForTab = pickLists.filter((pl) => {
     const status = normalizePickListStatus(pl.status);
@@ -797,7 +839,7 @@ export function OrdersWorkspace({
     <div className="space-y-4">
       <PageHeader
         title="Order Management"
-        description={`${businessName} · Unified orders, pick batches, and picking workflow. Marketplace sync and inventory reservations stay separate from internal picking status.`}
+        description={`${businessName} · Unified orders, pick batches, and picking workflow.`}
         breadcrumbs={[
           { label: "Dashboard", href: "/dashboard" },
           { label: "Order Management" },
@@ -825,39 +867,40 @@ export function OrdersWorkspace({
         </Alert>
       )}
 
-      <div className="flex flex-col gap-2 border-b pb-1 sm:flex-row sm:items-center sm:justify-between">
-        <div
-          role="tablist"
-          aria-label="Order management tabs"
-          className="flex w-full flex-wrap gap-1 sm:w-auto"
-        >
-          {(Object.keys(ORDER_TAB_LABELS) as OrderTab[]).map((key) => {
-            const active = tab === key;
-            return (
-              <button
-                key={key}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => setTab(key)}
-                className={`inline-flex h-9 items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors ${
-                  active
-                    ? "bg-primary text-primary-foreground shadow-xs"
-                    : "text-muted-foreground hover:bg-muted hover:text-foreground"
+      <div
+        role="tablist"
+        aria-label="Order management tabs"
+        className="flex w-full flex-wrap gap-1 rounded-lg border bg-muted/30 p-1 sm:w-fit"
+      >
+        {(Object.keys(ORDER_TAB_LABELS) as OrderTab[]).map((key) => {
+          const active = tab === key;
+          return (
+            <button
+              key={key}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => {
+                setTab(key);
+                setOrderPage(1);
+              }}
+              className={`inline-flex h-8 items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors ${
+                active
+                  ? "bg-background text-foreground shadow-xs"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              {ORDER_TAB_LABELS[key]}
+              <span
+                className={`rounded-full px-1.5 py-0.5 text-[10px] tabular-nums ${
+                  active ? "bg-muted text-muted-foreground" : "bg-muted"
                 }`}
               >
-                {ORDER_TAB_LABELS[key]}
-                <span
-                  className={`rounded-full px-1.5 py-0.5 text-[10px] tabular-nums ${
-                    active ? "bg-primary-foreground/20" : "bg-muted"
-                  }`}
-                >
-                  {tabCounts[key]}
-                </span>
-              </button>
-            );
-          })}
-        </div>
+                {tabCounts[key]}
+              </span>
+            </button>
+          );
+        })}
       </div>
 
       {createdBatch ? (
@@ -943,16 +986,30 @@ export function OrdersWorkspace({
 
       <Card className="shadow-xs">
         <CardHeader className="gap-3 pb-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <CardTitle className="text-base">
-              {ORDER_TAB_LABELS[tab]} ({visibleOrders.length})
-            </CardTitle>
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <CardTitle className="text-sm font-semibold">
+                {ORDER_TAB_LABELS[tab]} ({visibleOrders.length})
+              </CardTitle>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                Select eligible orders to build a pick batch. Marketplace status and
+                internal picking status are tracked separately.
+              </p>
+            </div>
             <div className="flex flex-wrap items-center gap-2">
               {filterCount > 0 ? (
-                <Button size="xs" variant="ghost" onClick={clearFilters}>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => {
+                    clearFilters();
+                    setOrderPage(1);
+                  }}
+                >
                   Clear filters ({filterCount})
                 </Button>
               ) : null}
+              <TableColumnsMenu columns={ORDER_COLUMNS} prefs={orderPrefs} />
             </div>
           </div>
 
@@ -964,8 +1021,18 @@ export function OrdersWorkspace({
                 onChange={(event) => updateFilter("search", event.target.value)}
                 placeholder="Search order #, SKU, or card name"
                 aria-label="Search orders by order number, SKU, or card name"
-                className="h-8 pl-8 text-xs"
+                className="h-8 pl-8 pr-7 text-xs"
               />
+              {filters.search && (
+                <button
+                  type="button"
+                  onClick={() => updateFilter("search", "")}
+                  aria-label="Clear order search"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
             </div>
             <Select
               items={{ all: "All marketplaces", ...Object.fromEntries(marketplaces.map((m) => [m, formatMarketplace(m)])) }}
@@ -1200,8 +1267,12 @@ export function OrdersWorkspace({
         </div>
 
         <CardContent className="p-0">
-          <div className="max-h-[640px] overflow-auto">
-            <table className="w-full min-w-[980px] text-sm">
+          <div
+            className={`table-scroll max-h-[640px] overflow-y-auto ${
+              orderPrefs.density === "compact" ? "[&_tbody_td]:!py-1.5" : ""
+            } ${orderHiddenColClasses}`}
+          >
+            <table className="w-full min-w-[980px] text-xs">
               <thead className="sticky top-0 z-10 border-y bg-muted/95 text-[11px] text-muted-foreground backdrop-blur">
                 <tr>
                   <th className="w-10 px-3 py-2 text-left">
@@ -1227,7 +1298,7 @@ export function OrdersWorkspace({
                   <SortHeader label="Marketplace" sortKey="marketplace" sort={sort} onSort={toggleSort} />
                   <SortHeader label="Order # / Date" sortKey="order_date" sort={sort} onSort={toggleSort} />
                   <SortHeader label="Items / Qty" sortKey="item_count" sort={sort} onSort={toggleSort} />
-                  <SortHeader label="Total" sortKey="total_value" sort={sort} onSort={toggleSort} />
+                  <SortHeader label="Total" sortKey="total_value" sort={sort} onSort={toggleSort} align="right" />
                   <SortHeader label="Payment" sortKey="payment_status" sort={sort} onSort={toggleSort} />
                   <SortHeader label="Fulfillment" sortKey="fulfillment_status" sort={sort} onSort={toggleSort} />
                   <SortHeader label="Picking" sortKey="picking_status" sort={sort} onSort={toggleSort} />
@@ -1237,7 +1308,7 @@ export function OrdersWorkspace({
               <tbody className="divide-y">
                 {visibleOrders.length === 0 ? (
                   <TableEmptyRow
-                    colSpan={9}
+                    colSpan={9 - orderPrefs.hiddenColumns.length}
                     title="No orders match this view"
                     description={
                       filterCount > 0
@@ -1246,7 +1317,7 @@ export function OrdersWorkspace({
                     }
                   />
                 ) : (
-                  visibleOrders.map((order) => {
+                  pagedOrders.map((order) => {
                     const activeBatch = activeBatchByOrder.get(order.id);
                     const eligible = isOrderPickEligible(order, activeBatch?.id ?? null);
                     const itemSummary = (order.items ?? [])
@@ -1257,7 +1328,7 @@ export function OrdersWorkspace({
                     const isCanceledOrDone =
                       order.order_status === "canceled" || order.order_status === "completed";
                     return (
-                      <tr key={order.id} className="h-16 hover:bg-muted/30">
+                      <tr key={order.id} className="hover:bg-muted/30">
                         <td className="px-3 py-2 align-middle">
                           <input
                             type="checkbox"
@@ -1438,6 +1509,19 @@ export function OrdersWorkspace({
               </tbody>
             </table>
           </div>
+          {visibleOrders.length > 0 && (
+            <TablePagination
+              page={orderSafePage}
+              pageCount={orderPageCount}
+              pageSize={orderPrefs.pageSize}
+              total={visibleOrders.length}
+              onPageChange={setOrderPage}
+              onPageSizeChange={(size) => {
+                orderPrefs.setPageSize(size);
+                setOrderPage(1);
+              }}
+            />
+          )}
           <div className="flex flex-wrap items-center justify-between gap-2 border-t px-3 py-2 text-[11px] text-muted-foreground">
             <span>
               {eligibleVisible.length} eligible order(s) on this page
@@ -1468,15 +1552,27 @@ export function OrdersWorkspace({
           </span>
         </div>
         {batchesForTab.length === 0 ? (
-          <Card className="shadow-xs">
-            <CardContent className="py-6 text-center text-xs text-muted-foreground">
-              {tab === "all"
-                ? "No active pick batches. Select eligible orders above and click Create Pick List."
-                : tab === "ready"
-                  ? "No ready pick batches. Select eligible orders above and click Create Pick List."
+          <Card className="border-dashed shadow-none">
+            <CardContent className="flex flex-col items-center gap-2 px-4 py-8 text-center">
+              <div className="flex h-9 w-9 items-center justify-center rounded-full bg-primary/10 text-primary">
+                <ClipboardList className="h-4 w-4" />
+              </div>
+              <p className="text-sm font-semibold">
+                {tab === "all"
+                  ? "No active pick batches"
+                  : tab === "ready"
+                    ? "No ready pick batches"
+                    : tab === "picking"
+                      ? "No batches being picked"
+                      : "No completed pick batches"}
+              </p>
+              <p className="max-w-md text-xs text-muted-foreground">
+                {tab === "all" || tab === "ready"
+                  ? "Select eligible orders above and click Create Pick List."
                   : tab === "picking"
-                    ? "No batches are being picked right now."
-                    : "No completed pick batches yet."}
+                    ? "Start picking on a ready batch to see it here."
+                    : "Packed batches appear here after picking is complete."}
+              </p>
             </CardContent>
           </Card>
         ) : (

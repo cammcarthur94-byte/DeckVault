@@ -22,6 +22,7 @@ import {
 import { MarketplaceIcon } from "@/components/marketplaces/marketplace-icon";
 import { ListingCardImage } from "@/components/listings/listing-card-image";
 import { formatCurrencyAmount } from "@/lib/marketplaces/fee-schedules";
+import { formatCurrencyValue } from "@/lib/pricing/currency";
 import {
   buildCrossListingSummary,
   getListingActions,
@@ -221,7 +222,10 @@ export function ListingDetailsSheet({
               </DetailRow>
               <DetailRow label="Quantity">{listing.quantity}</DetailRow>
               <DetailRow label="Listing Price">
-                {listing.currency} ${Number(listing.listing_price).toFixed(2)}
+                {formatCurrencyValue(
+                  Number(listing.listing_price),
+                  listing.currency || "USD"
+                )}
               </DetailRow>
               <DetailRow label="Market Value">
                 {marketValue !== null

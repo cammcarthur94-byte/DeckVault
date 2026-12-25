@@ -12,6 +12,7 @@ import {
   Copy,
   Filter,
   FolderUp,
+  History,
   ImagePlus,
   Loader2,
   Pause,
@@ -21,6 +22,7 @@ import {
   RefreshCw,
   ShieldCheck,
   Smartphone,
+  Trash2,
   UploadCloud,
   Wifi,
   WifiOff,
@@ -44,6 +46,7 @@ import type {
   ScanItemRecord,
   ScanSessionRecord,
 } from "@/components/scanning/types";
+import { defaultScanSessionName } from "@/lib/scanning/format";
 import { ScanResultsTable } from "@/components/scanning/scan-results-table";
 import { ReviewItemDialog } from "@/components/scanning/review-item-dialog";
 import { Button } from "@/components/ui/button";
@@ -70,6 +73,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 interface ScanningWorkspaceProps {
   initialSessions: ScanSessionRecord[];
   initialSessionId?: string | null;
+  initialItemId?: string | null;
   visionProvider: "gemini" | "openai" | "none";
   businessName: string;
   preferences: UserPreferences;
@@ -117,6 +121,7 @@ function makePlaceholderScanItem(params: {
 export function ScanningWorkspace({
   initialSessions,
   initialSessionId = null,
+  initialItemId = null,
   visionProvider,
   businessName,
   preferences,
@@ -166,6 +171,7 @@ export function ScanningWorkspace({
     failed: number;
   } | null>(null);
   const [dragActive, setDragActive] = useState(false);
+  const [launcherDragActive, setLauncherDragActive] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [bannerInfo, setBannerInfo] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState(false);
@@ -178,6 +184,7 @@ export function ScanningWorkspace({
     }>
   >([]);
   const previewUrlsRef = useRef<string[]>([]);
+  const pendingReviewItemIdRef = useRef<string | null>(initialItemId);
 
   // Review dialog
   const [reviewItem, setReviewItem] = useState<ScanItemRecord | null>(null);
@@ -192,6 +199,16 @@ export function ScanningWorkspace({
   const batchIndexRef = useRef(0);
   const realtimeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const loadSeqRef = useRef(0);
+
+  const openPendingReviewItem = useCallback((list: ScanItemRecord[]) => {
+    const pendingId = pendingReviewItemIdRef.current;
+    if (!pendingId) return;
+    const match = list.find((item) => item.id === pendingId);
+    if (match) {
+      setReviewItem(match);
+      pendingReviewItemIdRef.current = null;
+    }
+  }, [setReviewItem]);
 
   const syncBatchIndexFloor = useCallback((items: ScanItemRecord[]) => {
     for (const item of items) {
@@ -230,6 +247,7 @@ export function ScanningWorkspace({
         ).values()
       );
       syncBatchIndexFloor(dedupedItems);
+      openPendingReviewItem(dedupedItems);
       setItems((prev) =>
         mergeScanItemsWithLocal(dedupedItems, prev, sessionId)
       );
@@ -248,7 +266,7 @@ export function ScanningWorkspace({
     } finally {
       if (seq === loadSeqRef.current) setLoadingSession(false);
     }
-  }, [syncBatchIndexFloor]);
+  }, [syncBatchIndexFloor, openPendingReviewItem]);
 
   useEffect(() => {
     if (!activeSessionId) return;
@@ -271,6 +289,7 @@ export function ScanningWorkspace({
           ).values()
         );
         syncBatchIndexFloor(initialItems);
+        openPendingReviewItem(initialItems);
         setItems((prev) =>
           mergeScanItemsWithLocal(initialItems, prev, activeSessionId)
         );
@@ -291,7 +310,7 @@ export function ScanningWorkspace({
     return () => {
       cancelled = true;
     };
-  }, [activeSessionId, syncBatchIndexFloor]);
+  }, [activeSessionId, syncBatchIndexFloor, openPendingReviewItem]);
 
   // Realtime with reconnect, polling fallback, focus refresh, and deduplicated reloads.
   useEffect(() => {
@@ -432,9 +451,7 @@ export function ScanningWorkspace({
 
   async function handleCreateSession(e: React.FormEvent) {
     e.preventDefault();
-    const name =
-      newSessionName.trim() ||
-      `Scan Batch ${new Date().toLocaleDateString()} ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+    const name = newSessionName.trim() || defaultScanSessionName("Scan Batch");
     setCreatingSession(true);
     setBannerError(null);
     try {
@@ -585,13 +602,13 @@ export function ScanningWorkspace({
 
   async function uploadFiles(
     fileList: FileList | File[],
-    options?: { fromFolder?: boolean }
+    options?: { fromFolder?: boolean; sessionId?: string }
   ) {
-    if (!activeSessionId) {
+    const sessionId: string = options?.sessionId ?? activeSessionId ?? "";
+    if (!sessionId) {
       setBannerError("Create or select a scanning session first.");
       return;
     }
-    const sessionId = activeSessionId;
     const imageFiles = Array.from(fileList).filter((f) =>
       f.type.startsWith("image/")
     );
@@ -912,9 +929,7 @@ export function ScanningWorkspace({
     setBannerError(null);
     setBannerInfo(null);
     const defaultLabel = mode === "qr" ? "Mobile Scan" : "Computer Scan";
-    const sessionName =
-      newSessionName.trim() ||
-      `${defaultLabel} ${new Date().toLocaleDateString()} ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+    const sessionName = newSessionName.trim() || defaultScanSessionName(defaultLabel);
     try {
       const res = await fetch("/api/scanning/sessions", {
         method: "POST",
@@ -961,9 +976,7 @@ export function ScanningWorkspace({
     setEndingAndStarting(true);
     setBannerError(null);
     setBannerInfo(null);
-    const sessionName =
-      newSessionName.trim() ||
-      `Scan Batch ${new Date().toLocaleDateString()} ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+    const sessionName = newSessionName.trim() || defaultScanSessionName("Scan Batch");
     try {
       if (activeSessionId && activeSession && activeSession.status !== "completed") {
         await fetch(`/api/scanning/sessions/${activeSessionId}`, {
@@ -1023,6 +1036,79 @@ export function ScanningWorkspace({
     });
     if (res.ok && activeSessionId) {
       await loadSessionDetail(activeSessionId);
+    }
+  }
+
+  async function handleDiscardDraft(sessionId: string) {
+    setBannerError(null);
+    const res = await fetch(`/api/scanning/sessions/${sessionId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: "canceled" }),
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setBannerError(json.error || "Could not discard the draft session.");
+      return;
+    }
+    setSessions((prev) =>
+      prev.map((s) =>
+        s.id === sessionId
+          ? (json.session ?? { ...s, status: "canceled" as const })
+          : s
+      )
+    );
+    if (activeSessionId === sessionId) {
+      setActiveSession(json.session ?? null);
+      setActiveSessionId(null);
+      setIntakeMode("choose");
+    }
+    setBannerInfo("Empty draft session discarded.");
+  }
+
+  async function handleLauncherDrop(files: File[]) {
+    if (creatingSession) return;
+    const imageFiles = files.filter((f) => f.type.startsWith("image/"));
+    if (imageFiles.length === 0) {
+      setBannerError("No supported image files selected.");
+      return;
+    }
+    setCreatingSession(true);
+    setBannerError(null);
+    setBannerInfo(null);
+    const sessionName =
+      newSessionName.trim() || defaultScanSessionName("Computer Scan");
+    try {
+      const res = await fetch("/api/scanning/sessions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: sessionName }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        setBannerError(json.error || "Could not create scanning session.");
+        return;
+      }
+      const created: ScanSessionRecord = json.session;
+      setSessions((prev) => [created, ...prev]);
+      setActiveSession(created);
+      setActiveSessionId(created.id);
+      setQrDataUrl(json.qrDataUrl ?? null);
+      setMobileUrl(json.mobileUrl ?? null);
+      setQrError(json.qrError ?? null);
+      setQrStatus(json.qrStatus ?? null);
+      setQrGuidance(Array.isArray(json.qrGuidance) ? json.qrGuidance : []);
+      setItems([]);
+      setUploadPreviews([]);
+      for (const url of previewUrlsRef.current) URL.revokeObjectURL(url);
+      previewUrlsRef.current = [];
+      setNewSessionName("");
+      setIntakeMode("upload");
+      await uploadFiles(imageFiles, { sessionId: created.id });
+    } catch {
+      setBannerError("Network error while creating scanning session.");
+    } finally {
+      setCreatingSession(false);
     }
   }
 
@@ -1108,16 +1194,16 @@ export function ScanningWorkspace({
           { label: "Scanning" },
         ]}
         actions={
-          <>
+          <div className="flex flex-wrap items-center gap-2">
             <Button
               size="sm"
               variant="outline"
               className="h-9"
               nativeButton={false}
-              render={<Link href="/sift" />}
+              render={<Link href="/scan-history" />}
             >
-              <Filter className="mr-1.5 h-3.5 w-3.5" />
-              Scan &amp; Sift
+              <History className="mr-1.5 h-4 w-4" />
+              Recent Sessions
             </Button>
             <form onSubmit={handleCreateSession} className="flex flex-wrap gap-2">
               <Input
@@ -1136,7 +1222,7 @@ export function ScanningWorkspace({
                 New Session
               </Button>
             </form>
-          </>
+          </div>
         }
       />
 
@@ -1264,10 +1350,23 @@ export function ScanningWorkspace({
               )}
               New Session
             </Button>
+            {activeSession.status === "active" &&
+              activeSession.total_items === 0 && (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  title="Discard this empty draft session"
+                  onClick={() => void handleDiscardDraft(activeSession.id)}
+                >
+                  <Trash2 className="mr-1 h-3.5 w-3.5" /> Discard Draft
+                </Button>
+              )}
             <Button
               size="xs"
               variant="ghost"
               onClick={() => activeSessionId && loadSessionDetail(activeSessionId)}
+              title="Refresh session"
+              aria-label="Refresh session"
             >
               <RefreshCw
                 className={`h-3.5 w-3.5 ${loadingSession ? "animate-spin" : ""}`}
@@ -1281,14 +1380,39 @@ export function ScanningWorkspace({
       {intakeMode === "choose" || !activeSession ? (
         <div className="space-y-6">
           <div className="grid gap-4 md:grid-cols-3">
-            {/* Option 1: Upload from Computer */}
+            {/* Option 1: Upload from Computer (drag-and-drop zone) */}
             <button
               type="button"
               disabled={creatingSession}
               onClick={() => void startFreshSessionForMode("upload")}
-              className="group flex flex-col items-start justify-between rounded-xl border-2 border-border bg-card p-6 text-left shadow-xs transition-all hover:border-primary hover:bg-primary/[0.03] disabled:opacity-60"
+              onDragOver={(e) => {
+                e.preventDefault();
+                setLauncherDragActive(true);
+              }}
+              onDragLeave={(e) => {
+                if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+                setLauncherDragActive(false);
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                setLauncherDragActive(false);
+                if (e.dataTransfer.files?.length) {
+                  void handleLauncherDrop(Array.from(e.dataTransfer.files));
+                }
+              }}
+              className={`group flex flex-col items-start justify-between rounded-xl border-2 border-dashed bg-card p-6 text-left shadow-xs transition-all disabled:opacity-60 ${
+                launcherDragActive
+                  ? "scale-[1.01] border-primary bg-primary/5"
+                  : "border-border hover:border-primary hover:bg-primary/[0.03]"
+              }`}
             >
-              <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-primary/10 text-primary transition-colors group-hover:bg-primary group-hover:text-primary-foreground">
+              <div
+                className={`flex h-11 w-11 items-center justify-center rounded-xl transition-colors ${
+                  launcherDragActive
+                    ? "bg-primary text-primary-foreground"
+                    : "bg-primary/10 text-primary group-hover:bg-primary group-hover:text-primary-foreground"
+                }`}
+              >
                 {creatingSession ? (
                   <Loader2 className="h-5 w-5 animate-spin" />
                 ) : (
@@ -1300,8 +1424,9 @@ export function ScanningWorkspace({
                   Upload from Computer
                 </h3>
                 <p className="text-xs leading-relaxed text-muted-foreground">
-                  Start a fresh scan session to upload card images or entire
-                  folders from your computer—or capture directly on mobile.
+                  {launcherDragActive
+                    ? "Release to start a session and upload these cards."
+                    : "Drag and drop files here or click to browse. Start a fresh scan session with card images or entire folders from your computer."}
                 </p>
               </div>
               <span className="mt-5 inline-flex items-center gap-1.5 text-xs font-medium text-primary">
@@ -1360,54 +1485,6 @@ export function ScanningWorkspace({
             </Link>
           </div>
 
-          {/* Resume Recent Sessions */}
-          {sessions.length > 0 && (
-            <Card className="shadow-xs">
-              <CardHeader className="pb-2">
-                <CardTitle className="text-sm">Recent Scan Sessions</CardTitle>
-                <CardDescription className="text-xs">
-                  Resume an existing batch or pick one of the options above to
-                  start a brand-new blank session.
-                </CardDescription>
-              </CardHeader>
-              <CardContent className="divide-y pt-0">
-                {sessions.slice(0, 6).map((s) => (
-                  <div
-                    key={s.id}
-                    className="flex flex-wrap items-center justify-between gap-2 py-2.5 first:pt-1 last:pb-0 text-xs"
-                  >
-                    <div className="min-w-0 flex items-center gap-2">
-                      <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                        #{s.id.slice(0, 8).toUpperCase()}
-                      </span>
-                      <span className="truncate font-medium">{s.name}</span>
-                      <StatusBadge status={s.status} className="capitalize" />
-                    </div>
-                    <div className="flex items-center gap-3">
-                      <span className="text-muted-foreground tabular-nums">
-                        {s.total_items} card{s.total_items === 1 ? "" : "s"}
-                        {s.needs_review_items > 0
-                          ? ` · ${s.needs_review_items} need review`
-                          : ""}
-                      </span>
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="outline"
-                        onClick={() => {
-                          setActiveSession(s);
-                          setActiveSessionId(s.id);
-                          setIntakeMode("upload");
-                        }}
-                      >
-                        Open
-                      </Button>
-                    </div>
-                  </div>
-                ))}
-              </CardContent>
-            </Card>
-          )}
         </div>
       ) : (
         <div className="space-y-4">

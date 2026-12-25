@@ -98,6 +98,33 @@ afterEach(() => {
   mocks.server = null;
 });
 
+function makeFailingUpdateFake(): FakeSupabase {
+  const fake = makeFake();
+  const originalClient = fake.client;
+  const failingClient = {
+    ...originalClient,
+    from(table: string) {
+      const builder = originalClient.from(table);
+      if (table !== "scan_items") return builder;
+      return new Proxy(builder, {
+        get(target, prop, receiver) {
+          if (prop === "update") {
+            return () => ({
+              eq() {
+                return {
+                  eq: async () => ({ error: { message: "update failed" } }),
+                };
+              },
+            });
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+    },
+  };
+  return { ...fake, client: failingClient as unknown as typeof fake.client };
+}
+
 describe("mobile finish verification authorization", () => {
   it("rejects a completed QR session before reading or updating items", async () => {
     const fake = makeFake({
@@ -156,5 +183,20 @@ describe("mobile finish verification authorization", () => {
       finish: "holofoil",
     });
     expect(fake.tables.scan_items[0].finish_override).toBe("holofoil");
+  });
+
+  it("returns 500 when the manual finish update fails", async () => {
+    const failing = makeFailingUpdateFake();
+    mocks.admin = failing;
+    mocks.server = failing;
+
+    const res = await POST(
+      makeRequest({ qrToken: TOKEN, manualFinish: "holofoil" }),
+      { params: Promise.resolve({ itemId: ITEM_ID }) }
+    );
+    expect(res.status).toBe(500);
+    await expect(res.json()).resolves.toMatchObject({
+      error: "update failed",
+    });
   });
 });

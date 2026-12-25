@@ -6,6 +6,7 @@ import { ArrowRight, BarChart3, TrendingUp } from "lucide-react";
 import type { DashboardPerformance } from "@/lib/dashboard/overview";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
+import { formatWorkspaceMoney } from "@/lib/pricing/currency";
 import { cn } from "@/lib/utils";
 
 interface PerformanceSectionProps {
@@ -16,16 +17,7 @@ interface PerformanceSectionProps {
 }
 
 function formatMoney(value: number | null, currency: string): string {
-  if (value === null) return "—";
-  try {
-    return new Intl.NumberFormat("en-US", {
-      style: "currency",
-      currency,
-      maximumFractionDigits: 2,
-    }).format(value);
-  } catch {
-    return `${currency} ${value.toFixed(2)}`;
-  }
+  return formatWorkspaceMoney(value, { workspaceCurrency: currency }).text;
 }
 
 export function PerformanceSection({
@@ -76,8 +68,8 @@ export function PerformanceSection({
   const lastLabel = series[series.length - 1]?.label ?? "";
 
   return (
-    <Card className="shadow-xs gap-3 py-3">
-      <CardHeader className="flex flex-row items-center justify-between gap-2 px-3 pb-0">
+    <Card className="shadow-xs gap-3 py-3 h-full">
+      <CardHeader className="flex flex-row items-center justify-between gap-2 px-4 pb-0">
         <div className="min-w-0">
           <CardTitle className="text-sm font-semibold">
             Business Performance
@@ -98,15 +90,15 @@ export function PerformanceSection({
         </Link>
       </CardHeader>
 
-      <CardContent className="space-y-2.5 px-3 pt-0">
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-          <div className="rounded-md border bg-muted/20 px-2.5 py-1.5">
+      <CardContent className="space-y-2.5 px-4 pt-0">
+        <div className="grid grid-cols-2 gap-x-3 gap-y-2 rounded-xl bg-muted/40 px-3 py-3 sm:grid-cols-4 [&>div+div]:sm:border-l [&>div+div]:sm:border-border/60">
+          <div>
             <p className="text-[10px] text-muted-foreground">Revenue</p>
             <p className="text-sm font-semibold tabular-nums">
               {formatMoney(performance.revenue, currency)}
             </p>
           </div>
-          <div className="rounded-md border bg-muted/20 px-2.5 py-1.5">
+          <div className="sm:pl-3">
             <p className="text-[10px] text-muted-foreground">
               Orders Completed
             </p>
@@ -114,13 +106,13 @@ export function PerformanceSection({
               {performance.completedOrders.toLocaleString()}
             </p>
           </div>
-          <div className="rounded-md border bg-muted/20 px-2.5 py-1.5">
+          <div className="sm:pl-3">
             <p className="text-[10px] text-muted-foreground">Cards Listed</p>
             <p className="text-sm font-semibold tabular-nums">
               {performance.cardsListed.toLocaleString()}
             </p>
           </div>
-          <div className="rounded-md border bg-muted/20 px-2.5 py-1.5">
+          <div className="sm:pl-3">
             <p className="text-[10px] text-muted-foreground">Avg. Sale Price</p>
             <p className="text-sm font-semibold tabular-nums">
               {formatMoney(performance.averageSellingPrice, currency)}
@@ -129,9 +121,9 @@ export function PerformanceSection({
         </div>
 
         {loading ? (
-          <div className="h-[120px] w-full animate-pulse rounded-lg bg-muted/50" />
+          <div className="h-[120px] w-full animate-pulse rounded-xl bg-muted/50" />
         ) : !showChart ? (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed bg-muted/15 px-3 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-muted/30 px-3 py-3">
             <div className="flex min-w-0 items-center gap-2">
               <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-muted">
                 <BarChart3 className="h-3.5 w-3.5 text-muted-foreground" />
@@ -140,7 +132,7 @@ export function PerformanceSection({
                 <p className="text-xs font-medium">
                   No sales in {rangeLabel.toLowerCase()}
                 </p>
-                <p className="truncate text-[11px] text-muted-foreground">
+                <p className="break-words text-[11px] leading-snug text-muted-foreground">
                   {performance.cardsListed > 0
                     ? `${performance.cardsListed} active listing${performance.cardsListed === 1 ? "" : "s"} published in this period. Revenue appears after orders sync.`
                     : "Revenue and order trends appear after orders sync or are recorded."}
@@ -157,8 +149,8 @@ export function PerformanceSection({
             </Button>
           </div>
         ) : (
-          <div className="relative rounded-lg border bg-background/60 p-2">
-            <div className="mb-1 flex items-center justify-between px-1 text-[11px]">
+          <div className="relative rounded-xl bg-muted/30 p-2">
+            <div className="mb-1 flex flex-wrap items-center justify-between gap-1 px-1 text-[11px]">
               <span className="inline-flex items-center gap-1 font-medium text-muted-foreground">
                 <TrendingUp className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
                 Daily Revenue
@@ -232,7 +224,7 @@ export function PerformanceSection({
                       cx={pt.x}
                       cy={pt.y}
                       r={hoveredIdx === idx ? 4 : 2.5}
-                      className={cn("fill-emerald-500 stroke-background")}
+                      className={cn("fill-emerald-500 stroke-background transition-all duration-150")}
                       strokeWidth="1.5"
                     />
                   )}

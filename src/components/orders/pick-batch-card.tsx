@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
   CheckCircle2,
   ChevronDown,
@@ -10,6 +10,8 @@ import {
   PackageCheck,
   Play,
   Printer,
+  Search,
+  X,
 } from "lucide-react";
 import {
   exportPickListToCsv,
@@ -25,6 +27,16 @@ import type {
 } from "@/lib/orders/picking";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import {
+  ClearFiltersButton,
+  SortableHeader,
+  TableColumnsMenu,
+  TablePagination,
+  useSortableRows,
+  useTablePrefs,
+  type TableColumnDef,
+} from "@/components/shared/data-table";
 import {
   Card,
   CardContent,
@@ -45,6 +57,22 @@ function formatCondition(value?: string | null): string {
 function orderNumberFor(item: PickListDisplayItem): string {
   return item.order?.order_number || item.order?.external_order_id || "—";
 }
+
+const BATCH_COLUMNS: TableColumnDef[] = [
+  { id: "location", label: "Location", locked: true },
+  { id: "order", label: "Order / Marketplace" },
+  { id: "card", label: "Card / Set" },
+  { id: "cardNumber", label: "Card #" },
+  { id: "condition", label: "Condition" },
+  { id: "sku", label: "SKU" },
+  { id: "required", label: "Req" },
+  { id: "picked", label: "Picked" },
+];
+
+type BatchItem = PickListDisplayItem & {
+  locationPath: string | null;
+  cardName: string;
+};
 
 export function PickBatchCard({
   pickList,
@@ -73,6 +101,64 @@ export function PickBatchCard({
     }))
   );
   const [quantityDrafts, setQuantityDrafts] = useState<Record<string, string>>({});
+  const [itemSearch, setItemSearch] = useState("");
+  const [itemPage, setItemPage] = useState(1);
+  const prefs = useTablePrefs("pick-batch", BATCH_COLUMNS, { defaultPageSize: 25 });
+
+  const filteredItems = useMemo(() => {
+    const q = itemSearch.trim().toLowerCase();
+    if (!q) return items as BatchItem[];
+    return (items as BatchItem[]).filter((item) => {
+      const haystack = [
+        item.locationPath ?? "",
+        orderNumberFor(item),
+        item.order?.marketplace ?? "",
+        item.cardName,
+        item.inventory_item?.set_name ?? "",
+        item.inventory_item?.card_number ?? item.order_item?.card_number ?? "",
+        item.inventory_item?.condition ?? "",
+        item.inventory_item?.sku ?? item.order_item?.sku ?? "",
+      ]
+        .join(" ")
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+  }, [items, itemSearch]);
+
+  const batchAccessors = useMemo(
+    () => ({
+      location: (row: BatchItem) => row.locationPath ?? "",
+      order: (row: BatchItem) => orderNumberFor(row),
+      card: (row: BatchItem) => row.cardName,
+      cardNumber: (row: BatchItem) =>
+        row.inventory_item?.card_number || row.order_item?.card_number || "",
+      condition: (row: BatchItem) => row.inventory_item?.condition ?? "",
+      sku: (row: BatchItem) =>
+        row.inventory_item?.sku || row.order_item?.sku || "",
+      required: (row: BatchItem) => row.quantity_required,
+      picked: (row: BatchItem) => row.quantity_picked,
+    }),
+    []
+  );
+  const { sortedRows, sortKey, sortDirection, toggleSort } =
+    useSortableRows<BatchItem>(filteredItems, batchAccessors);
+  const pageCount = Math.max(1, Math.ceil(sortedRows.length / prefs.pageSize));
+  const safePage = Math.min(itemPage, pageCount);
+  const pagedItems = sortedRows.slice(
+    (safePage - 1) * prefs.pageSize,
+    safePage * prefs.pageSize
+  );
+  const rowPad = prefs.density === "compact" ? "h-9 py-1.5" : "h-11 py-2.5";
+  const visibleColumnCount =
+    1 +
+    (prefs.isVisible("location") ? 1 : 0) +
+    (prefs.isVisible("order") ? 1 : 0) +
+    (prefs.isVisible("card") ? 1 : 0) +
+    (prefs.isVisible("cardNumber") ? 1 : 0) +
+    (prefs.isVisible("condition") ? 1 : 0) +
+    (prefs.isVisible("sku") ? 1 : 0) +
+    (prefs.isVisible("required") ? 1 : 0) +
+    (prefs.isVisible("picked") ? 1 : 0);
 
   const orderNumbers = Array.from(
     new Set(
@@ -272,30 +358,86 @@ export function PickBatchCard({
 
       {expanded ? (
         <CardContent className="p-0">
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs">
-              <thead className="border-y bg-muted/40 text-left text-[11px] text-muted-foreground">
+          <div className="flex flex-col gap-2 border-y bg-muted/15 px-3 py-2 sm:flex-row sm:items-center sm:justify-between print:hidden">
+            <div className="relative w-full sm:max-w-xs">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                value={itemSearch}
+                onChange={(e) => {
+                  setItemSearch(e.target.value);
+                  setItemPage(1);
+                }}
+                placeholder="Search location, card, SKU, order…"
+                aria-label={`Search items in batch ${batchNumber}`}
+                className="h-8 pl-8 pr-7 text-xs"
+              />
+              {itemSearch && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setItemSearch("");
+                    setItemPage(1);
+                  }}
+                  aria-label="Clear batch search"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <ClearFiltersButton
+                show={Boolean(itemSearch)}
+                onClick={() => {
+                  setItemSearch("");
+                  setItemPage(1);
+                }}
+              />
+              <TableColumnsMenu columns={BATCH_COLUMNS} prefs={prefs} />
+            </div>
+          </div>
+          <div className="table-scroll max-h-[520px] overflow-y-auto">
+            <table className="w-full min-w-[980px] text-xs">
+              <thead className="sticky top-0 z-10 border-y bg-muted/95 text-left text-[11px] text-muted-foreground backdrop-blur">
                 <tr>
                   <th className="w-9 px-3 py-2 font-medium">✓</th>
-                  <th className="px-2 py-2 font-medium">Location</th>
-                  <th className="px-2 py-2 font-medium">Order / Marketplace</th>
-                  <th className="px-2 py-2 font-medium">Card / Set</th>
-                  <th className="px-2 py-2 font-medium">Card #</th>
-                  <th className="px-2 py-2 font-medium">Condition</th>
-                  <th className="px-2 py-2 font-medium">SKU</th>
-                  <th className="px-2 py-2 text-right font-medium">Req</th>
-                  <th className="px-2 py-2 text-right font-medium">Picked</th>
+                  {prefs.isVisible("location") && (
+                    <SortableHeader label="Location" columnKey="location" sortKey={sortKey} sortDirection={sortDirection} onSort={toggleSort} />
+                  )}
+                  {prefs.isVisible("order") && (
+                    <SortableHeader label="Order / Marketplace" columnKey="order" sortKey={sortKey} sortDirection={sortDirection} onSort={toggleSort} />
+                  )}
+                  {prefs.isVisible("card") && (
+                    <SortableHeader label="Card / Set" columnKey="card" sortKey={sortKey} sortDirection={sortDirection} onSort={toggleSort} />
+                  )}
+                  {prefs.isVisible("cardNumber") && (
+                    <SortableHeader label="Card #" columnKey="cardNumber" sortKey={sortKey} sortDirection={sortDirection} onSort={toggleSort} />
+                  )}
+                  {prefs.isVisible("condition") && (
+                    <SortableHeader label="Condition" columnKey="condition" sortKey={sortKey} sortDirection={sortDirection} onSort={toggleSort} />
+                  )}
+                  {prefs.isVisible("sku") && (
+                    <SortableHeader label="SKU" columnKey="sku" sortKey={sortKey} sortDirection={sortDirection} onSort={toggleSort} />
+                  )}
+                  {prefs.isVisible("required") && (
+                    <SortableHeader label="Req" columnKey="required" sortKey={sortKey} sortDirection={sortDirection} onSort={toggleSort} align="right" />
+                  )}
+                  {prefs.isVisible("picked") && (
+                    <SortableHeader label="Picked" columnKey="picked" sortKey={sortKey} sortDirection={sortDirection} onSort={toggleSort} align="right" />
+                  )}
                 </tr>
               </thead>
               <tbody className="divide-y">
-                {items.length === 0 ? (
+                {pagedItems.length === 0 ? (
                   <tr>
-                    <td colSpan={9} className="px-3 py-6 text-center text-muted-foreground">
-                      No items in this pick batch.
+                    <td colSpan={visibleColumnCount} className="px-3 py-8 text-center text-muted-foreground">
+                      {itemSearch
+                        ? "No items match this search. Clear the search to see all items."
+                        : "No items in this pick batch."}
                     </td>
                   </tr>
                 ) : (
-                  items.map((item) => {
+                  pagedItems.map((item) => {
                     const cardName =
                       item.inventory_item?.card_name ||
                       item.order_item?.card_name ||
@@ -309,69 +451,85 @@ export function PickBatchCard({
                     const sku = item.inventory_item?.sku || item.order_item?.sku || "—";
                     const orderNumber = orderNumberFor(item);
                     return (
-                      <tr key={item.id} className="align-middle">
-                        <td className="h-11 px-3 py-2">
+                      <tr key={item.id} className={`table-row-hover align-middle hover:bg-muted/30 ${rowPad}`}>
+                        <td className={`px-3 ${rowPad}`}>
                           <input
                             type="checkbox"
                             checked={item.is_picked}
                             readOnly
                             aria-label={`Picked ${cardName}`}
-                            className="h-4 w-4"
+                            className="h-4 w-4 accent-primary"
                           />
                         </td>
-                        <td className="h-11 px-2 py-2 font-medium">
-                          {item.location_path || "Unassigned"}
-                        </td>
-                        <td className="h-11 px-2 py-2">
-                          <span className="block font-mono text-[11px]">
-                            {formatOrderNumberLabel(orderNumber)}
-                          </span>
-                          <span className="block text-[10px] text-muted-foreground">
-                            {formatMarketplace(item.order?.marketplace)}
-                          </span>
-                        </td>
-                        <td className="h-11 max-w-[210px] px-2 py-2">
-                          <span className="block truncate font-medium">{cardName}</span>
-                          <span className="block truncate text-[10px] text-muted-foreground">
-                            {setName}
-                          </span>
-                        </td>
-                        <td className="h-11 px-2 py-2">{cardNumber}</td>
-                        <td className="h-11 px-2 py-2">{formatCondition(condition)}</td>
-                        <td className="h-11 px-2 py-2 font-mono text-[11px]">{sku}</td>
-                        <td className="h-11 px-2 py-2 text-right font-semibold tabular-nums">
-                          {item.quantity_required}
-                        </td>
-                        <td className="h-11 px-2 py-2 text-right">
-                          {canConfirm ? (
-                            <input
-                              type="number"
-                              min={0}
-                              max={item.quantity_required}
-                              value={
-                                quantityDrafts[item.id] ??
-                                String(item.quantity_picked ?? 0)
-                              }
-                              onChange={(event) =>
-                                setQuantityDrafts((prev) => ({
-                                  ...prev,
-                                  [item.id]: event.target.value,
-                                }))
-                              }
-                              aria-label={`Picked quantity for ${cardName} on order ${orderNumber}`}
-                              className="h-7 w-16 rounded-md border border-input bg-background px-1.5 text-right text-xs tabular-nums"
-                            />
-                          ) : (
-                            <span className="font-medium tabular-nums">
-                              {item.quantity_picked}
-                              {item.quantity_picked < item.quantity_required ? (
-                                <span className="ml-1 text-[10px] text-amber-700 dark:text-amber-400">
-                                  short
-                                </span>
-                              ) : null}
+                        {prefs.isVisible("location") && (
+                          <td className={`px-2 ${rowPad} font-medium`}>
+                            {item.locationPath || item.location_path || "Unassigned"}
+                          </td>
+                        )}
+                        {prefs.isVisible("order") && (
+                          <td className={`px-2 ${rowPad}`}>
+                            <span className="block font-mono text-[11px]" title={orderNumber}>
+                              {formatOrderNumberLabel(orderNumber)}
                             </span>
-                          )}
-                        </td>
+                            <span className="block text-[10px] text-muted-foreground">
+                              {formatMarketplace(item.order?.marketplace)}
+                            </span>
+                          </td>
+                        )}
+                        {prefs.isVisible("card") && (
+                          <td className={`max-w-[240px] px-2 ${rowPad}`}>
+                            <span className="block break-words font-medium" title={cardName}>{cardName}</span>
+                            <span className="block break-words text-[10px] text-muted-foreground" title={setName}>
+                              {setName}
+                            </span>
+                          </td>
+                        )}
+                        {prefs.isVisible("cardNumber") && (
+                          <td className={`whitespace-nowrap px-2 ${rowPad}`}>{cardNumber}</td>
+                        )}
+                        {prefs.isVisible("condition") && (
+                          <td className={`px-2 ${rowPad}`}>{formatCondition(condition)}</td>
+                        )}
+                        {prefs.isVisible("sku") && (
+                          <td className={`px-2 ${rowPad} font-mono text-[11px]`}>{sku}</td>
+                        )}
+                        {prefs.isVisible("required") && (
+                          <td className={`px-2 ${rowPad} text-right font-semibold tabular-nums`}>
+                            {item.quantity_required}
+                          </td>
+                        )}
+                        {prefs.isVisible("picked") && (
+                          <td className={`px-2 ${rowPad} text-right`}>
+                            {canConfirm ? (
+                              <input
+                                type="number"
+                                min={0}
+                                max={item.quantity_required}
+                                value={
+                                  quantityDrafts[item.id] ??
+                                  String(item.quantity_picked ?? 0)
+                                }
+                                onChange={(event) =>
+                                  setQuantityDrafts((prev) => ({
+                                    ...prev,
+                                    [item.id]: event.target.value,
+                                  }))
+                                }
+                                aria-label={`Picked quantity for ${cardName} on order ${orderNumber}`}
+                                className="h-7 w-16 rounded-md border border-input bg-background px-1.5 text-right text-xs tabular-nums"
+                              />
+                            ) : (
+                              <span className="font-medium tabular-nums">
+                                {item.quantity_picked}
+                                {item.quantity_picked < item.quantity_required ? (
+                                  <span className="ml-1 text-[10px] text-amber-700 dark:text-amber-400">
+                                    short
+                                  </span>
+                                ) : null}
+                              </span>
+                            )}
+                          </td>
+                        )}
                       </tr>
                     );
                   })
@@ -379,6 +537,19 @@ export function PickBatchCard({
               </tbody>
             </table>
           </div>
+          {sortedRows.length > prefs.pageSize && (
+            <TablePagination
+              page={safePage}
+              pageCount={pageCount}
+              pageSize={prefs.pageSize}
+              total={sortedRows.length}
+              onPageChange={(next) => setItemPage(next)}
+              onPageSizeChange={(size) => {
+                prefs.setPageSize(size);
+                setItemPage(1);
+              }}
+            />
+          )}
 
           <div className="flex flex-wrap items-center justify-between gap-2 border-t px-3 py-2">
             {canConfirm ? (

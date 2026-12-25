@@ -207,7 +207,7 @@ export function ManualPriceControl({
             </Button>
           )}
           {error && (
-            <span className="max-w-[220px] text-right text-[10px] text-destructive">
+            <span className="max-w-[220px] break-words text-right text-[10px] text-destructive">
               {error}
             </span>
           )}

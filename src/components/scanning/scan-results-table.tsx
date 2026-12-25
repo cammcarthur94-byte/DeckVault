@@ -25,6 +25,7 @@ import {
   X,
 } from "lucide-react";
 import { SUPPORTED_GAMES } from "@/lib/config/games";
+import { getUnconfiguredAdapterNotice } from "@/lib/scanning/game-registry";
 import {
   buildScanResultsCsv,
   computeImportSummary,
@@ -64,6 +65,15 @@ import { useToast } from "@/components/shared/toast-provider";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import {
   Card,
   CardContent,
@@ -279,6 +289,10 @@ export function ScanResultsTable({
   }, [showColMenu]);
 
   const [updatingFinishId, setUpdatingFinishId] = useState<string | null>(null);
+  const [customFinishTarget, setCustomFinishTarget] = useState<{
+    itemId: string;
+  } | null>(null);
+  const [customFinishValue, setCustomFinishValue] = useState("");
 
   async function handleQuickFinishChange(itemId: string, nextFinish: string) {
     if (!nextFinish) return;
@@ -1898,6 +1912,14 @@ export function ScanResultsTable({
                                 </option>
                               ))}
                             </select>
+                            {getUnconfiguredAdapterNotice(fields.gameSlug) && (
+                              <Badge
+                                variant="outline"
+                                className="mt-1 block w-fit whitespace-normal text-[10px] font-normal"
+                              >
+                                {getUnconfiguredAdapterNotice(fields.gameSlug)}
+                              </Badge>
+                            )}
                           </td>
                         )}
 
@@ -2042,15 +2064,11 @@ export function ScanResultsTable({
                               onChange={(e) => {
                                 const val = e.target.value;
                                 if (val === "__unlisted__") {
-                                  const custom = window.prompt(
-                                    "Enter custom finish (e.g. Poké Ball Foil, Master Ball Foil, Cosmos Holo):"
-                                  );
-                                  if (custom && custom.trim()) {
-                                    void handleQuickFinishChange(
-                                      item.id,
-                                      custom.trim()
-                                    );
-                                  }
+                                  // Keep the select on the current value while the
+                                  // custom-finish dialog is open.
+                                  e.currentTarget.value = fields.finish || "";
+                                  setCustomFinishValue("");
+                                  setCustomFinishTarget({ itemId: item.id });
                                 } else if (val && val !== fields.finish) {
                                   void handleQuickFinishChange(item.id, val);
                                 }
@@ -2388,6 +2406,14 @@ export function ScanResultsTable({
                           onTitleClick={() => onReviewItem(item)}
                           titleClickHint="Click to review & compare card"
                         />
+                        {getUnconfiguredAdapterNotice(fields.gameSlug) && (
+                          <Badge
+                            variant="outline"
+                            className="ml-6 mt-1 whitespace-normal text-[10px] font-normal"
+                          >
+                            {getUnconfiguredAdapterNotice(fields.gameSlug)}
+                          </Badge>
+                        )}
                       </div>
                       <StatusBadge
                         status={status.key}
@@ -2662,6 +2688,68 @@ export function ScanResultsTable({
           onRefresh();
         }}
       />
+
+      {/* Custom Finish Dialog */}
+      <Dialog
+        open={customFinishTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setCustomFinishTarget(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Custom finish</DialogTitle>
+            <DialogDescription>
+              Enter a finish name for this card. It is saved to the card right
+              away.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-1.5">
+            <Label htmlFor="custom-finish-input" className="text-xs font-medium">
+              Finish name
+            </Label>
+            <Input
+              id="custom-finish-input"
+              autoFocus
+              value={customFinishValue}
+              placeholder="e.g. Poké Ball Foil, Master Ball Foil, Cosmos Holo"
+              onChange={(e) => setCustomFinishValue(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  const next = customFinishValue.trim();
+                  if (!customFinishTarget || !next) return;
+                  const itemId = customFinishTarget.itemId;
+                  setCustomFinishTarget(null);
+                  void handleQuickFinishChange(itemId, next);
+                }
+              }}
+            />
+          </div>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setCustomFinishTarget(null)}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              disabled={!customFinishValue.trim()}
+              onClick={() => {
+                const next = customFinishValue.trim();
+                if (!customFinishTarget || !next) return;
+                const itemId = customFinishTarget.itemId;
+                setCustomFinishTarget(null);
+                void handleQuickFinishChange(itemId, next);
+              }}
+            >
+              Save finish
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </>
   );
 }

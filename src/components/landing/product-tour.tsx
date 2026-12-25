@@ -23,7 +23,7 @@ const TOUR_STEPS: readonly TourStep[] = [
     tab: "Scan & Sift",
     eyebrow: "Step 01 · Card intake",
     title: "Scan a stack in minutes, not hours.",
-    copy: "Upload from your computer or pair your phone with a QR code. Scan & Sift sorts each card by your rules, and every scan session picks up where you left off.",
+    copy: "Upload from your computer or pair your phone with a QR code. Scan & Sift sorts each card by your rules. Recent sessions live on their own Scan History page, so you can resume any batch.",
     bullets: [
       "Upload card photos or whole folders from your computer",
       "Scan with your phone at 40+ cards per minute",
@@ -31,7 +31,7 @@ const TOUR_STEPS: readonly TourStep[] = [
     ],
     image: "/landing/app-scanning.png",
     imageAlt:
-      "DeckLedger Card Scanning workspace with Upload from Computer, Mobile Upload QR code, Scan & Sift, and Recent Scan Sessions",
+      "DeckLedger Card Scanning workspace with Upload from Computer, Mobile Upload QR code, Scan & Sift, and a Recent Sessions button",
   },
   {
     id: "inventory",
@@ -187,7 +187,7 @@ export function ProductTour() {
                   onClick={() => setActiveIndex(index)}
                   onKeyDown={(event) => onTabKeyDown(event, index)}
                   className={cn(
-                    "shrink-0 rounded-xl px-4 py-2.5 text-sm font-medium whitespace-nowrap transition-all duration-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70",
+                    "min-h-10 shrink-0 rounded-xl px-4 py-2.5 text-sm font-medium whitespace-nowrap transition-all duration-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70 focus-visible:ring-offset-2 focus-visible:ring-offset-black",
                     selected
                       ? "bg-white text-black shadow-lg"
                       : "text-zinc-400 hover:bg-white/[0.06] hover:text-white"

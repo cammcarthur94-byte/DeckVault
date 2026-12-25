@@ -4,6 +4,7 @@ import {
   NAV_SECTION_ORDER,
   SIDEBAR_NAVIGATION,
   findActiveNavItem,
+  getBadgeActionHref,
   getNavItemsBySection,
 } from "../config/navigation";
 import { buildScanHistorySessions, summarizeScanHistory } from "../scanning/history";
@@ -23,6 +24,7 @@ describe("sidebar navigation structure", () => {
   it("contains every required navigation item in its section", () => {
     expect(getNavItemsBySection("overview").map((i) => i.label)).toEqual([
       "Dashboard",
+      "Action Center",
       "Analytics",
     ]);
     expect(getNavItemsBySection("scan").map((i) => i.label)).toEqual([
@@ -38,7 +40,7 @@ describe("sidebar navigation structure", () => {
     expect(getNavItemsBySection("selling").map((i) => i.label)).toEqual([
       "Listings",
       "Order Management",
-      "Repricing",
+      "Price Rules",
       "Marketplaces",
     ]);
     expect(getNavItemsBySection("workspace").map((i) => i.label)).toEqual([
@@ -63,11 +65,22 @@ describe("findActiveNavItem", () => {
   });
 
   it("matches top-level new routes and returns null for unknown routes", () => {
+    expect(findActiveNavItem("/action-center")?.id).toBe("action-center");
     expect(findActiveNavItem("/scan-history")?.id).toBe("scan-history");
     expect(findActiveNavItem("/activity-log")?.id).toBe("activity-log");
     expect(findActiveNavItem("/help")?.id).toBe("help");
     expect(findActiveNavItem("/reports")?.id).toBe("reports");
     expect(findActiveNavItem("/unknown")).toBeNull();
+  });
+
+  it("links badge counts to the matching Action Center group", () => {
+    expect(getBadgeActionHref("scans")).toBe("/action-center?category=scans");
+    expect(getBadgeActionHref("cleanup")).toBe(
+      "/action-center?category=cleanup"
+    );
+    expect(getBadgeActionHref("orders")).toBe(
+      "/action-center?category=orders"
+    );
   });
 });
 

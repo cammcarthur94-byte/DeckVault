@@ -25,7 +25,18 @@ import {
   type RepricingRecommendation,
   type RepricingRuleRecord,
 } from "@/lib/repricing/engine";
+import { PageHeader } from "@/components/shared/page-header";
+import {
+  ClearFiltersButton,
+  SortableHeader,
+  TableColumnsMenu,
+  TablePagination,
+  useSortableRows,
+  useTablePrefs,
+  type TableColumnDef,
+} from "@/components/shared/data-table";
 import { Button } from "@/components/ui/button";
+import { ConfirmationDialog } from "@/components/shared/confirmation-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -49,6 +60,14 @@ import {
   RuleBuilderDialog,
   type ConnectionOption,
 } from "@/components/repricing/rule-builder-dialog";
+import {
+  MarketplacePricingRules,
+  type RuleBuilderPrefill,
+} from "@/components/repricing/marketplace-pricing-rules";
+import {
+  repricingStrategySummary,
+  type MarketplacePricingSummary,
+} from "@/lib/repricing/marketplace-pricing";
 import { LARGE_DROP_WARNING_LABEL } from "@/lib/pricing/effective-price";
 
 interface PreviewListing {
@@ -127,7 +146,7 @@ interface PreviewData {
   };
 }
 
-type TabKey = "recommendations" | "rules" | "history" | "settings";
+type TabKey = "pricing" | "repricing" | "history" | "settings";
 
 const DEFAULT_SETTINGS: SettingsState = {
   auto_repricing_paused: false,
@@ -151,6 +170,97 @@ function money(value: number | string | null | undefined): string {
   const n = Number(value);
   return Number.isFinite(n) ? `$${n.toFixed(2)}` : "—";
 }
+
+const PENDING_COLUMNS: TableColumnDef[] = [
+  { id: "listing", label: "Listing", locked: true },
+  { id: "rule", label: "Rule / strategy" },
+  { id: "current", label: "Current" },
+  { id: "proposed", label: "Proposed" },
+  { id: "fees", label: "Fees / profit" },
+  { id: "marketplace", label: "Marketplace" },
+];
+
+const REC_COLUMNS: TableColumnDef[] = [
+  { id: "card", label: "Card / listing", locked: true },
+  { id: "marketplace", label: "Marketplace" },
+  { id: "rule", label: "Rule" },
+  { id: "market", label: "Market ref" },
+  { id: "cost", label: "Cost basis" },
+  { id: "current", label: "Current" },
+  { id: "proposed", label: "Proposed" },
+  { id: "fees", label: "Fees / profit" },
+  { id: "status", label: "Status" },
+];
+
+const RULE_COLUMNS: TableColumnDef[] = [
+  { id: "rule", label: "Rule", locked: true },
+  { id: "strategy", label: "Strategy" },
+  { id: "conditions", label: "Conditions" },
+  { id: "safeguards", label: "Mode / safeguards" },
+  { id: "priority", label: "Priority" },
+  { id: "active", label: "Active" },
+];
+
+const LOG_COLUMNS: TableColumnDef[] = [
+  { id: "when", label: "When / listing", locked: true },
+  { id: "rule", label: "Rule / marketplace" },
+  { id: "prices", label: "Previous → new" },
+  { id: "market", label: "Market ref" },
+  { id: "fees", label: "Fees / profit" },
+  { id: "approval", label: "Approval / API result" },
+  { id: "status", label: "Status" },
+  { id: "restore", label: "Restore" },
+];
+
+const PENDING_SORT: Record<
+  string,
+  (row: AuditLogRow) => string | number | null | undefined
+> = {
+  listing: (row) => firstRel(row.inventory_item)?.card_name ?? "",
+  rule: (row) => firstRel(row.rule)?.name ?? "",
+  current: (row) => Number(row.previous_price ?? 0),
+  proposed: (row) => Number(row.proposed_price ?? 0),
+  fees: (row) => Number(row.estimated_fees ?? 0),
+  marketplace: (row) => row.provider ?? "",
+};
+
+const REC_SORT: Record<
+  string,
+  (row: RepricingRecommendation) => string | number | null | undefined
+> = {
+  card: (row) => row.cardName || row.sku || "",
+  marketplace: (row) => row.provider ?? "",
+  rule: (row) => row.ruleName ?? "",
+  market: (row) => row.marketValue,
+  cost: (row) => row.costBasis ?? null,
+  current: (row) => row.previousPrice,
+  proposed: (row) => row.proposedPrice,
+  fees: (row) => row.estimatedFees ?? null,
+  status: (row) => row.status,
+};
+
+const RULE_SORT: Record<
+  string,
+  (row: RepricingRuleRecord) => string | number | null | undefined
+> = {
+  rule: (row) => row.name,
+  strategy: (row) => row.strategy,
+  conditions: (row) => conditionSummary(row),
+  safeguards: (row) => row.mode,
+  priority: (row) => row.priority ?? 100,
+  active: (row) => (row.is_active ? 1 : 0),
+};
+
+const LOG_SORT: Record<string, (row: AuditLogRow) => string | number | null | undefined> = {
+  when: (row) => new Date(row.created_at).getTime(),
+  rule: (row) => firstRel(row.rule)?.name ?? "",
+  prices: (row) => Number(row.applied_price ?? row.proposed_price ?? 0),
+  market: (row) => Number(row.market_price_snapshot ?? 0),
+  fees: (row) => Number(row.estimated_fees ?? 0),
+  approval: (row) => row.approval_status ?? "",
+  status: (row) => row.status,
+  restore: (row) => Number(row.previous_price ?? 0),
+};
 
 function pct(value: number | null | undefined): string {
   if (value === null || value === undefined) return "—";
@@ -261,59 +371,53 @@ function conditionSummary(rule: RepricingRuleRecord): string {
 }
 
 function strategySummary(rule: RepricingRuleRecord): string {
-  const adj = Number(rule.adjustment_value ?? 0);
-  switch (rule.strategy) {
-    case "match_market":
-      return "Match exact-variant market price";
-    case "percent_above":
-      return `Market + ${adj}%`;
-    case "percent_below":
-      return `Market − ${adj}%`;
-    case "fixed_above":
-      return `Market + $${adj.toFixed(2)}`;
-    case "fixed_below":
-      return `Market − $${adj.toFixed(2)}`;
-    case "target_profit":
-      return `Target ${rule.target_margin_pct ?? adj}% margin after fees`;
-    case "inventory_based":
-      return `Stock > ${rule.inventory_threshold ?? 1} → −${rule.inventory_discount_pct ?? adj}%`;
-    case "age_based":
-      return `−${rule.age_markdown_pct ?? 5}% per ${rule.age_step_days ?? 30} days`;
-    case "fixed_price":
-      return `Fixed $${Number(rule.fixed_price ?? adj).toFixed(2)}`;
-    case "lowest_competitor":
-      return `Beat lowest competitor by ${adj}%`;
-    case "competitive_average":
-      return `Competitor average ${adj >= 0 ? "+" : ""}${adj}%`;
-    default:
-      return REPRICING_STRATEGY_LABELS[rule.strategy] ?? rule.strategy;
-  }
+  return repricingStrategySummary(rule);
 }
 
 export function RepricingWorkspace({
   initialRules,
   businessName,
   connections,
+  marketplacePricing = [],
 }: {
   initialRules: RepricingRuleRecord[];
   businessName: string;
   connections: ConnectionOption[];
+  marketplacePricing?: MarketplacePricingSummary[];
 }) {
   const [rules, setRules] = useState<RepricingRuleRecord[]>(initialRules);
   const [data, setData] = useState<PreviewData | null>(null);
   const [settings, setSettings] = useState<SettingsState>(DEFAULT_SETTINGS);
-  const [tab, setTab] = useState<TabKey>("recommendations");
+  const [tab, setTab] = useState<TabKey>("pricing");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [builderOpen, setBuilderOpen] = useState(false);
   const [editingRule, setEditingRule] = useState<RepricingRuleRecord | null>(null);
+  const [builderPrefill, setBuilderPrefill] = useState<RuleBuilderPrefill | null>(null);
   const [selectedListingIds, setSelectedListingIds] = useState<Set<string>>(new Set());
   const [bulkRuleId, setBulkRuleId] = useState("auto");
   const [includeManualPrices, setIncludeManualPrices] = useState(false);
   const [ruleSearch, setRuleSearch] = useState("");
   const [historyFilter, setHistoryFilter] = useState("all");
+  const [historySearch, setHistorySearch] = useState("");
+  const [pendingSearch, setPendingSearch] = useState("");
+  const [recSearch, setRecSearch] = useState("");
+  const [recStatusFilter, setRecStatusFilter] = useState("all");
+  const [pendingPage, setPendingPage] = useState(1);
+  const [recPage, setRecPage] = useState(1);
+  const [rulePage, setRulePage] = useState(1);
+  const [logPage, setLogPage] = useState(1);
+  const pendingPrefs = useTablePrefs("repricing-pending", PENDING_COLUMNS, { defaultPageSize: 10 });
+  const recPrefs = useTablePrefs("repricing-recommendations", REC_COLUMNS, { defaultPageSize: 25 });
+  const rulePrefs = useTablePrefs("repricing-rules", RULE_COLUMNS, { defaultPageSize: 25 });
+  const logPrefs = useTablePrefs("repricing-history", LOG_COLUMNS, { defaultPageSize: 25 });
+  const [confirmState, setConfirmState] = useState<
+    | { kind: "restore"; log: AuditLogRow }
+    | { kind: "delete-rule"; rule: RepricingRuleRecord }
+    | null
+  >(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -380,9 +484,82 @@ export function RepricingWorkspace({
     );
   }, [rules, ruleSearch]);
   const filteredLogs = useMemo(() => {
-    if (historyFilter === "all") return logs;
-    return logs.filter((l) => l.status === historyFilter);
-  }, [logs, historyFilter]);
+    const q = historySearch.trim().toLowerCase();
+    return logs.filter((l) => {
+      if (historyFilter !== "all" && l.status !== historyFilter) return false;
+      if (!q) return true;
+      const item = firstRel(l.inventory_item);
+      const rule = firstRel(l.rule);
+      return `${item?.card_name ?? ""} ${item?.sku ?? ""} ${rule?.name ?? ""} ${l.provider ?? ""} ${l.note ?? ""}`
+        .toLowerCase()
+        .includes(q);
+    });
+  }, [logs, historyFilter, historySearch]);
+
+  const filteredPending = useMemo(() => {
+    const q = pendingSearch.trim().toLowerCase();
+    if (!q) return pendingLogs;
+    return pendingLogs.filter((log) => {
+      const item = firstRel(log.inventory_item);
+      const rule = firstRel(log.rule);
+      return `${item?.card_name ?? ""} ${item?.sku ?? ""} ${rule?.name ?? ""} ${log.provider ?? ""}`
+        .toLowerCase()
+        .includes(q);
+    });
+  }, [pendingLogs, pendingSearch]);
+
+  const filteredRecs = useMemo(() => {
+    const q = recSearch.trim().toLowerCase();
+    return recommendations.filter((rec) => {
+      if (recStatusFilter !== "all" && rec.status !== recStatusFilter) return false;
+      if (!q) return true;
+      return `${rec.cardName ?? ""} ${rec.sku ?? ""} ${rec.ruleName ?? ""} ${rec.provider ?? ""}`
+        .toLowerCase()
+        .includes(q);
+    });
+  }, [recommendations, recSearch, recStatusFilter]);
+
+  const pendingSort = useSortableRows(filteredPending, PENDING_SORT, {
+    key: "listing",
+    direction: "asc",
+  });
+  const recSort = useSortableRows(filteredRecs, REC_SORT, {
+    key: "card",
+    direction: "asc",
+  });
+  const ruleSort = useSortableRows(filteredRules, RULE_SORT, {
+    key: "priority",
+    direction: "asc",
+  });
+  const logSort = useSortableRows(filteredLogs, LOG_SORT, {
+    key: "when",
+    direction: "desc",
+  });
+
+  const pendingTotalPages = Math.max(1, Math.ceil(pendingSort.sortedRows.length / pendingPrefs.pageSize));
+  const pendingSafePage = Math.min(pendingPage, pendingTotalPages);
+  const pagedPending = pendingSort.sortedRows.slice(
+    (pendingSafePage - 1) * pendingPrefs.pageSize,
+    pendingSafePage * pendingPrefs.pageSize
+  );
+  const recTotalPages = Math.max(1, Math.ceil(recSort.sortedRows.length / recPrefs.pageSize));
+  const recSafePage = Math.min(recPage, recTotalPages);
+  const pagedRecs = recSort.sortedRows.slice(
+    (recSafePage - 1) * recPrefs.pageSize,
+    recSafePage * recPrefs.pageSize
+  );
+  const ruleTotalPages = Math.max(1, Math.ceil(ruleSort.sortedRows.length / rulePrefs.pageSize));
+  const ruleSafePage = Math.min(rulePage, ruleTotalPages);
+  const pagedRules = ruleSort.sortedRows.slice(
+    (ruleSafePage - 1) * rulePrefs.pageSize,
+    ruleSafePage * rulePrefs.pageSize
+  );
+  const logTotalPages = Math.max(1, Math.ceil(logSort.sortedRows.length / logPrefs.pageSize));
+  const logSafePage = Math.min(logPage, logTotalPages);
+  const pagedLogs = logSort.sortedRows.slice(
+    (logSafePage - 1) * logPrefs.pageSize,
+    logSafePage * logPrefs.pageSize
+  );
 
   const selectableRecommendations = useMemo(
     () => recommendations.filter((r) => Boolean(r.listingId)),
@@ -510,8 +687,9 @@ export function RepricingWorkspace({
     setBusy(null);
   }
 
-  async function restoreLog(log: AuditLogRow) {
-    if (!window.confirm(`Restore ${money(log.previous_price)} on the connected marketplace? Current safeguards still apply.`)) {
+  async function restoreLog(log: AuditLogRow, confirmed = false) {
+    if (!confirmed) {
+      setConfirmState({ kind: "restore", log });
       return;
     }
     setBusy(`restore-${log.id}`);
@@ -554,8 +732,11 @@ export function RepricingWorkspace({
     }
   }
 
-  async function deleteRule(rule: RepricingRuleRecord) {
-    if (!window.confirm(`Delete rule “${rule.name}”? Existing audit history is kept.`)) return;
+  async function deleteRule(rule: RepricingRuleRecord, confirmed = false) {
+    if (!confirmed) {
+      setConfirmState({ kind: "delete-rule", rule });
+      return;
+    }
     setBusy(`rule-${rule.id}`);
     setError(null);
     try {
@@ -626,23 +807,19 @@ export function RepricingWorkspace({
   }
 
   const tabs: Array<{ key: TabKey; label: string; icon: React.ReactNode; count?: number }> = [
-    { key: "recommendations", label: "Recommendations", icon: <TrendingUp className="h-3.5 w-3.5" />, count: pendingLogs.length },
-    { key: "rules", label: "Rules", icon: <SlidersHorizontal className="h-3.5 w-3.5" />, count: rules.length },
+    { key: "pricing", label: "Price Rules", icon: <SlidersHorizontal className="h-3.5 w-3.5" />, count: rules.length },
+    { key: "repricing", label: "Repricing", icon: <TrendingUp className="h-3.5 w-3.5" />, count: pendingLogs.length },
     { key: "history", label: "History", icon: <History className="h-3.5 w-3.5" />, count: logs.length },
     { key: "settings", label: "Settings", icon: <Settings className="h-3.5 w-3.5" /> },
   ];
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-        <div>
-          <h1 className="font-heading text-2xl font-semibold tracking-tight">Repricing</h1>
-          <p className="mt-0.5 text-xs text-muted-foreground">
-            Marketplace-aware pricing automation for {businessName}. Exact-variant
-            matching, fee-aware profit checks, and audit history on every change.
-          </p>
-        </div>
-        <div className="flex flex-wrap gap-2">
+      <PageHeader
+        title="Price Rules"
+        description={`Pricing rules for each connected marketplace in ${businessName}. Set price floors, strategies, and safeguards. Check estimated fees, cost basis, and profit margins before you price. Repricing runs from the Repricing section.`}
+        actions={
+          <div className="flex flex-wrap gap-2">
           <Button
             variant={settings.auto_repricing_paused ? "default" : "outline"}
             size="sm"
@@ -676,8 +853,9 @@ export function RepricingWorkspace({
           >
             <Plus className="mr-1.5 h-3.5 w-3.5" /> New rule
           </Button>
-        </div>
-      </div>
+          </div>
+        }
+      />
 
       {settings.auto_repricing_paused && (
         <Alert className="border-amber-500/40 bg-amber-500/5">
@@ -693,7 +871,7 @@ export function RepricingWorkspace({
       {error && (
         <Alert variant="destructive">
           <AlertTriangle className="h-4 w-4" />
-          <AlertTitle className="text-xs">Repricing needs attention</AlertTitle>
+          <AlertTitle className="text-xs">Price Rules needs attention</AlertTitle>
           <AlertDescription className="text-xs">{error}</AlertDescription>
         </Alert>
       )}
@@ -737,9 +915,9 @@ export function RepricingWorkspace({
 
       {loading && !data ? (
         <div className="flex items-center justify-center py-16 text-xs text-muted-foreground">
-          <Loader2 className="mr-2 h-4 w-4 animate-spin" /> Loading recommendations...
+          <Loader2 className="mr-2 h-4 w-4 animate-spin" /> Loading price rules...
         </div>
-      ) : tab === "recommendations" ? (
+      ) : tab === "repricing" ? (
         <div className="space-y-4">
           <Card className="shadow-xs">
             <CardHeader className="pb-2">
@@ -750,73 +928,101 @@ export function RepricingWorkspace({
                     Approving pushes the proposed price to the exact connected marketplace listing, then syncs local records.
                   </CardDescription>
                 </div>
-                {pendingLogs.length > 0 && (
-                  <Button size="xs" disabled={busy === "approve-all"} onClick={approveAllPending}>
-                    {busy === "approve-all" ? (
-                      <Loader2 className="mr-1 h-3 w-3 animate-spin" />
-                    ) : (
-                      <Check className="mr-1 h-3 w-3" />
-                    )}
-                    Approve all &amp; publish
-                  </Button>
-                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative w-40 sm:w-48">
+                    <Input
+                      className="h-8 text-xs"
+                      placeholder="Search approvals..."
+                      value={pendingSearch}
+                      onChange={(e) => {
+                        setPendingSearch(e.target.value);
+                        setPendingPage(1);
+                      }}
+                      aria-label="Search pending approvals"
+                    />
+                  </div>
+                  <ClearFiltersButton
+                    onClick={() => {
+                      setPendingSearch("");
+                      setPendingPage(1);
+                    }}
+                    show={pendingSearch.trim() !== ""}
+                  />
+                  <TableColumnsMenu columns={PENDING_COLUMNS} prefs={pendingPrefs} />
+                  {pendingLogs.length > 0 && (
+                    <Button size="xs" disabled={busy === "approve-all"} onClick={approveAllPending}>
+                      {busy === "approve-all" ? (
+                        <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                      ) : (
+                        <Check className="mr-1 h-3 w-3" />
+                      )}
+                      Approve all &amp; publish
+                    </Button>
+                  )}
+                </div>
               </div>
             </CardHeader>
             <CardContent className="p-0">
-              <div className="overflow-x-auto">
-                <table className="w-full text-xs">
-                  <thead className="border-y bg-muted/40 text-muted-foreground">
+              <div className="table-scroll max-h-[70vh] overflow-y-auto">
+                <table className="w-full min-w-[980px] text-xs">
+                  <thead className="sticky top-0 z-20 border-y bg-muted/95 text-muted-foreground backdrop-blur">
                     <tr>
-                      <th className="px-3 py-2 text-left font-medium">Listing</th>
-                      <th className="px-3 py-2 text-left font-medium">Rule / strategy</th>
-                      <th className="px-3 py-2 text-right font-medium">Current</th>
-                      <th className="px-3 py-2 text-right font-medium">Proposed</th>
-                      <th className="px-3 py-2 text-right font-medium">Fees / profit</th>
-                      <th className="px-3 py-2 text-left font-medium">Marketplace</th>
-                      <th className="px-3 py-2 text-right font-medium">Decision</th>
+                      <SortableHeader label="Listing" columnKey="listing" sortKey={pendingSort.sortKey} sortDirection={pendingSort.sortDirection} onSort={pendingSort.toggleSort} />
+                      {pendingPrefs.isVisible("rule") && <SortableHeader label="Rule / strategy" columnKey="rule" sortKey={pendingSort.sortKey} sortDirection={pendingSort.sortDirection} onSort={pendingSort.toggleSort} />}
+                      {pendingPrefs.isVisible("current") && <SortableHeader label="Current" columnKey="current" sortKey={pendingSort.sortKey} sortDirection={pendingSort.sortDirection} onSort={pendingSort.toggleSort} align="right" />}
+                      {pendingPrefs.isVisible("proposed") && <SortableHeader label="Proposed" columnKey="proposed" sortKey={pendingSort.sortKey} sortDirection={pendingSort.sortDirection} onSort={pendingSort.toggleSort} align="right" />}
+                      {pendingPrefs.isVisible("fees") && <SortableHeader label="Fees / profit" columnKey="fees" sortKey={pendingSort.sortKey} sortDirection={pendingSort.sortDirection} onSort={pendingSort.toggleSort} align="right" />}
+                      {pendingPrefs.isVisible("marketplace") && <SortableHeader label="Marketplace" columnKey="marketplace" sortKey={pendingSort.sortKey} sortDirection={pendingSort.sortDirection} onSort={pendingSort.toggleSort} />}
+                      <th className="bg-muted/40 px-3 py-2 text-right font-medium">Decision</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y">
-                    {pendingLogs.length === 0 ? (
+                    {pagedPending.length === 0 ? (
                       <tr>
-                        <td colSpan={7} className="px-3 py-6 text-center text-muted-foreground">
-                          No pending approvals. Run a repricing pass or queue selected listings below.
+                        <td colSpan={7} className="px-3 py-8 text-center text-muted-foreground">
+                          {pendingLogs.length === 0
+                            ? "No pending approvals. Run a repricing pass or queue selected listings below."
+                            : "No pending approvals match your search."}
                         </td>
                       </tr>
                     ) : (
-                      pendingLogs.map((log) => {
+                      pagedPending.map((log) => {
                         const rule = firstRel(log.rule);
                         const item = firstRel(log.inventory_item);
+                        const cell = pendingPrefs.density === "compact" ? "px-3 py-1.5" : "px-3 py-2.5";
                         return (
-                          <tr key={log.id}>
-                            <td className="px-3 py-2">
-                              <p className="font-medium">{item?.card_name || "Listing"}</p>
-                              <p className="font-mono text-[10px] text-muted-foreground">{item?.sku || log.inventory_item_id.slice(0, 8)} · {new Date(log.created_at).toLocaleString()}</p>
+                          <tr key={log.id} className="table-row-hover hover:bg-muted/30">
+                            <td className={cell}>
+                              <p className="font-medium break-words">{item?.card_name || "Listing"}</p>
+                              <p className="font-mono text-[10px] text-muted-foreground break-all">{item?.sku || log.inventory_item_id.slice(0, 8)} · {new Date(log.created_at).toLocaleString()}</p>
                             </td>
-                            <td className="px-3 py-2">
-                              <p>{rule?.name || "Rule"}</p>
-                              <p className="text-[10px] text-muted-foreground">{log.strategy ? REPRICING_STRATEGY_LABELS[log.strategy as keyof typeof REPRICING_STRATEGY_LABELS] ?? log.strategy : ""}</p>
-                            </td>
-                            <td className="px-3 py-2 text-right tabular-nums">{money(log.previous_price)}</td>
-                            <td className="px-3 py-2 text-right font-medium tabular-nums">
-                              {money(log.proposed_price)}
-                              {log.large_drop_warning && (
-                                <Badge
-                                  variant="destructive"
-                                  className="mt-1 block w-fit text-[10px]"
-                                >
-                                  {LARGE_DROP_WARNING_LABEL}
-                                </Badge>
-                              )}
-                            </td>
-                            <td className="px-3 py-2 text-right tabular-nums">
-                              {money(log.estimated_fees)}
-                              <span className="block text-[10px] text-muted-foreground">
-                                Profit {money(log.estimated_profit)}
-                              </span>
-                            </td>
-                            <td className="px-3 py-2 capitalize">{log.provider || "—"}</td>
-                            <td className="px-3 py-2 text-right">
+                            {pendingPrefs.isVisible("rule") && (
+                              <td className={cell}>
+                                <p>{rule?.name || "Rule"}</p>
+                                <p className="text-[10px] text-muted-foreground">{log.strategy ? REPRICING_STRATEGY_LABELS[log.strategy as keyof typeof REPRICING_STRATEGY_LABELS] ?? log.strategy : ""}</p>
+                              </td>
+                            )}
+                            {pendingPrefs.isVisible("current") && <td className={`${cell} text-right tabular-nums`}>{money(log.previous_price)}</td>}
+                            {pendingPrefs.isVisible("proposed") && (
+                              <td className={`${cell} text-right font-medium tabular-nums`}>
+                                {money(log.proposed_price)}
+                                {log.large_drop_warning && (
+                                  <Badge variant="destructive" className="mt-1 block w-fit text-[10px]">
+                                    {LARGE_DROP_WARNING_LABEL}
+                                  </Badge>
+                                )}
+                              </td>
+                            )}
+                            {pendingPrefs.isVisible("fees") && (
+                              <td className={`${cell} text-right tabular-nums`}>
+                                {money(log.estimated_fees)}
+                                <span className="block text-[10px] text-muted-foreground">
+                                  Profit {money(log.estimated_profit)}
+                                </span>
+                              </td>
+                            )}
+                            {pendingPrefs.isVisible("marketplace") && <td className={`${cell} capitalize`}>{log.provider || "—"}</td>}
+                            <td className={`${cell} text-right`}>
                               <div className="inline-flex gap-1">
                                 <Button size="xs" disabled={busy !== null} onClick={() => decideLog(log.id, "applied")}>
                                   {busy === `log-${log.id}` ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <Check className="mr-1 h-3 w-3" />}
@@ -834,6 +1040,14 @@ export function RepricingWorkspace({
                   </tbody>
                 </table>
               </div>
+              <TablePagination
+                page={pendingSafePage}
+                pageCount={pendingTotalPages}
+                pageSize={pendingPrefs.pageSize}
+                total={pendingSort.sortedRows.length}
+                onPageChange={setPendingPage}
+                onPageSizeChange={pendingPrefs.setPageSize}
+              />
             </CardContent>
           </Card>
 
@@ -854,6 +1068,41 @@ export function RepricingWorkspace({
                     />
                     Include manually priced cards
                   </label>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Input
+                    className="h-8 w-40 text-xs sm:w-48"
+                    placeholder="Search listings..."
+                    value={recSearch}
+                    onChange={(e) => {
+                      setRecSearch(e.target.value);
+                      setRecPage(1);
+                    }}
+                    aria-label="Search recommendations"
+                  />
+                  <div className="w-40">
+                    <Select value={recStatusFilter} onValueChange={(v) => { if (v) { setRecStatusFilter(v); setRecPage(1); } }}>
+                      <SelectTrigger className="h-8 w-full text-xs" aria-label="Filter recommendations by status">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="all">All statuses</SelectItem>
+                        <SelectItem value="pending_approval">Pending approval</SelectItem>
+                        <SelectItem value="ready_auto_apply">Ready (auto)</SelectItem>
+                        <SelectItem value="blocked_safeguard">Blocked</SelectItem>
+                        <SelectItem value="unchanged">Unchanged</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <ClearFiltersButton
+                    onClick={() => {
+                      setRecSearch("");
+                      setRecStatusFilter("all");
+                      setRecPage(1);
+                    }}
+                    show={recSearch.trim() !== "" || recStatusFilter !== "all"}
+                  />
+                  <TableColumnsMenu columns={REC_COLUMNS} prefs={recPrefs} />
                 </div>
               </div>
             </CardHeader>
@@ -885,11 +1134,11 @@ export function RepricingWorkspace({
                   </Button>
                 </div>
               )}
-              <div className="overflow-x-auto">
-                <table className="w-full text-xs">
-                  <thead className="border-y bg-muted/40 text-muted-foreground">
+              <div className="table-scroll max-h-[70vh] overflow-y-auto">
+                <table className="w-full min-w-[1100px] text-xs">
+                  <thead className="sticky top-0 z-20 border-y bg-muted/95 text-muted-foreground backdrop-blur">
                     <tr>
-                      <th className="w-8 px-3 py-2 text-left">
+                      <th className="w-8 bg-muted/40 px-3 py-2 text-left">
                         <input
                           type="checkbox"
                           aria-label="Select all recommendations"
@@ -903,27 +1152,32 @@ export function RepricingWorkspace({
                           }}
                         />
                       </th>
-                      <th className="px-3 py-2 text-left font-medium">Card / listing</th>
-                      <th className="px-3 py-2 text-left font-medium">Marketplace</th>
-                      <th className="px-3 py-2 text-left font-medium">Rule</th>
-                      <th className="px-3 py-2 text-right font-medium">Market ref</th>
-                      <th className="px-3 py-2 text-right font-medium">Current</th>
-                      <th className="px-3 py-2 text-right font-medium">Proposed</th>
-                      <th className="px-3 py-2 text-right font-medium">Fees / profit</th>
-                      <th className="px-3 py-2 text-left font-medium">Status</th>
+                      <SortableHeader label="Card / listing" columnKey="card" sortKey={recSort.sortKey} sortDirection={recSort.sortDirection} onSort={recSort.toggleSort} />
+                      {recPrefs.isVisible("marketplace") && <SortableHeader label="Marketplace" columnKey="marketplace" sortKey={recSort.sortKey} sortDirection={recSort.sortDirection} onSort={recSort.toggleSort} />}
+                      {recPrefs.isVisible("rule") && <SortableHeader label="Rule" columnKey="rule" sortKey={recSort.sortKey} sortDirection={recSort.sortDirection} onSort={recSort.toggleSort} />}
+                      {recPrefs.isVisible("market") && <SortableHeader label="Market ref" columnKey="market" sortKey={recSort.sortKey} sortDirection={recSort.sortDirection} onSort={recSort.toggleSort} align="right" />}
+                      {recPrefs.isVisible("cost") && <SortableHeader label="Cost basis" columnKey="cost" sortKey={recSort.sortKey} sortDirection={recSort.sortDirection} onSort={recSort.toggleSort} align="right" />}
+                      {recPrefs.isVisible("current") && <SortableHeader label="Current" columnKey="current" sortKey={recSort.sortKey} sortDirection={recSort.sortDirection} onSort={recSort.toggleSort} align="right" />}
+                      {recPrefs.isVisible("proposed") && <SortableHeader label="Proposed" columnKey="proposed" sortKey={recSort.sortKey} sortDirection={recSort.sortDirection} onSort={recSort.toggleSort} align="right" />}
+                      {recPrefs.isVisible("fees") && <SortableHeader label="Fees / profit" columnKey="fees" sortKey={recSort.sortKey} sortDirection={recSort.sortDirection} onSort={recSort.toggleSort} align="right" />}
+                      {recPrefs.isVisible("status") && <SortableHeader label="Status" columnKey="status" sortKey={recSort.sortKey} sortDirection={recSort.sortDirection} onSort={recSort.toggleSort} />}
                     </tr>
                   </thead>
                   <tbody className="divide-y">
-                    {recommendations.length === 0 ? (
+                    {pagedRecs.length === 0 ? (
                       <tr>
-                        <td colSpan={9} className="px-3 py-8 text-center text-muted-foreground">
-                          No active or draft marketplace listings with available inventory to evaluate yet.
+                        <td colSpan={10} className="px-3 py-8 text-center text-muted-foreground">
+                          {recommendations.length === 0
+                            ? "No active or draft marketplace listings with available inventory to evaluate yet."
+                            : "No recommendations match your filters."}
                         </td>
                       </tr>
                     ) : (
-                      recommendations.map((rec) => (
-                        <tr key={`${rec.listingId ?? rec.inventoryItemId}-${rec.ruleId ?? "none"}`}>
-                          <td className="px-3 py-2 align-top">
+                      pagedRecs.map((rec) => {
+                        const cell = recPrefs.density === "compact" ? "px-3 py-1.5" : "px-3 py-2.5";
+                        return (
+                        <tr key={`${rec.listingId ?? rec.inventoryItemId}-${rec.ruleId ?? "none"}`} className="table-row-hover align-top hover:bg-muted/30">
+                          <td className={`${cell} align-top`}>
                             <input
                               type="checkbox"
                               aria-label={`Select ${rec.cardName || rec.sku}`}
@@ -932,68 +1186,90 @@ export function RepricingWorkspace({
                               onChange={() => rec.listingId && toggleSelected(rec.listingId)}
                             />
                           </td>
-                          <td className="px-3 py-2 align-top">
-                            <p className="font-medium">{rec.cardName || rec.sku}</p>
-                            <p className="font-mono text-[10px] text-muted-foreground">{rec.sku}</p>
+                          <td className={`${cell} align-top`}>
+                            <p className="font-medium break-words">{rec.cardName || rec.sku}</p>
+                            <p className="font-mono text-[10px] text-muted-foreground break-all">{rec.sku}</p>
                           </td>
-                          <td className="px-3 py-2 align-top capitalize">
-                            {rec.provider || "—"}
-                            {rec.connectionId && (
-                              <span className="block text-[10px] text-muted-foreground">
-                                {connections.find((c) => c.id === rec.connectionId)?.label ?? "Connected account"}
+                          {recPrefs.isVisible("marketplace") && (
+                            <td className={`${cell} align-top capitalize`}>
+                              {rec.provider || "—"}
+                              {rec.connectionId && (
+                                <span className="block text-[10px] text-muted-foreground">
+                                  {connections.find((c) => c.id === rec.connectionId)?.label ?? "Connected account"}
+                                </span>
+                              )}
+                            </td>
+                          )}
+                          {recPrefs.isVisible("rule") && (
+                            <td className={`${cell} align-top`}>
+                              <p>{rec.ruleName || "No matching rule"}</p>
+                              {rec.strategy && (
+                                <p className="text-[10px] text-muted-foreground">
+                                  {REPRICING_STRATEGY_LABELS[rec.strategy] ?? rec.strategy}
+                                </p>
+                              )}
+                            </td>
+                          )}
+                          {recPrefs.isVisible("market") && (
+                            <td className={`${cell} text-right align-top tabular-nums`}>
+                              {money(rec.marketValue)}
+                              {rec.marketPriceSource && (
+                                <span className="block text-[10px] text-muted-foreground">{rec.marketPriceSource}</span>
+                              )}
+                            </td>
+                          )}
+                          {recPrefs.isVisible("cost") && <td className={`${cell} text-right align-top tabular-nums`}>{money(rec.costBasis ?? null)}</td>}
+                          {recPrefs.isVisible("current") && <td className={`${cell} text-right align-top tabular-nums`}>{money(rec.previousPrice)}</td>}
+                          {recPrefs.isVisible("proposed") && (
+                            <td className={`${cell} text-right align-top font-medium tabular-nums`}>
+                              {money(rec.proposedPrice)}
+                              {rec.previousPrice !== null && rec.previousPrice > 0 && rec.proposedPrice !== null && (
+                                <span className="block text-[10px] font-normal text-muted-foreground">
+                                  {(((rec.proposedPrice - rec.previousPrice) / rec.previousPrice) * 100).toFixed(1)}%
+                                </span>
+                              )}
+                            </td>
+                          )}
+                          {recPrefs.isVisible("fees") && (
+                            <td className={`${cell} text-right align-top tabular-nums`}>
+                              {rec.feeStatus === "unavailable"
+                                ? "Unavailable"
+                                : rec.estimatedFees !== null && rec.estimatedFees !== undefined
+                                  ? money(rec.estimatedFees)
+                                  : "—"}
+                              <span className={`block text-[10px] ${(rec.estimatedProfit ?? 0) < 0 ? "text-destructive" : "text-muted-foreground"}`}>
+                                {rec.estimatedProfit !== null && rec.estimatedProfit !== undefined
+                                  ? `Profit ${money(rec.estimatedProfit)} (${pct(rec.estimatedMarginPct)})`
+                                  : "Profit —"}
                               </span>
-                            )}
-                          </td>
-                          <td className="px-3 py-2 align-top">
-                            <p>{rec.ruleName || "No matching rule"}</p>
-                            {rec.strategy && (
-                              <p className="text-[10px] text-muted-foreground">
-                                {REPRICING_STRATEGY_LABELS[rec.strategy] ?? rec.strategy}
-                              </p>
-                            )}
-                          </td>
-                          <td className="px-3 py-2 text-right align-top tabular-nums">
-                            {money(rec.marketValue)}
-                            {rec.marketPriceSource && (
-                              <span className="block text-[10px] text-muted-foreground">{rec.marketPriceSource}</span>
-                            )}
-                          </td>
-                          <td className="px-3 py-2 text-right align-top tabular-nums">{money(rec.previousPrice)}</td>
-                          <td className="px-3 py-2 text-right align-top font-medium tabular-nums">
-                            {money(rec.proposedPrice)}
-                            {rec.previousPrice !== null && rec.previousPrice > 0 && rec.proposedPrice !== null && (
-                              <span className="block text-[10px] font-normal text-muted-foreground">
-                                {(((rec.proposedPrice - rec.previousPrice) / rec.previousPrice) * 100).toFixed(1)}%
-                              </span>
-                            )}
-                          </td>
-                          <td className="px-3 py-2 text-right align-top tabular-nums">
-                            {rec.feeStatus === "unavailable"
-                              ? "Unavailable"
-                              : rec.estimatedFees !== null && rec.estimatedFees !== undefined
-                                ? money(rec.estimatedFees)
-                                : "—"}
-                            <span className={`block text-[10px] ${(rec.estimatedProfit ?? 0) < 0 ? "text-destructive" : "text-muted-foreground"}`}>
-                              {rec.estimatedProfit !== null && rec.estimatedProfit !== undefined
-                                ? `Profit ${money(rec.estimatedProfit)} (${pct(rec.estimatedMarginPct)})`
-                                : "Profit —"}
-                            </span>
-                          </td>
-                          <td className="max-w-[280px] px-3 py-2 align-top">
-                            <StatusPill status={rec.status} />
-                            {rec.blockReason && (
-                              <p className="mt-1 text-[10px] leading-snug text-muted-foreground">{rec.blockReason}</p>
-                            )}
-                            {rec.approvalReason && (
-                              <p className="mt-1 text-[10px] leading-snug text-amber-600 dark:text-amber-400">{rec.approvalReason}</p>
-                            )}
-                          </td>
+                            </td>
+                          )}
+                          {recPrefs.isVisible("status") && (
+                            <td className={`max-w-[280px] ${cell} align-top`}>
+                              <StatusPill status={rec.status} />
+                              {rec.blockReason && (
+                                <p className="mt-1 text-[10px] leading-snug text-muted-foreground">{rec.blockReason}</p>
+                              )}
+                              {rec.approvalReason && (
+                                <p className="mt-1 text-[10px] leading-snug text-amber-600 dark:text-amber-400">{rec.approvalReason}</p>
+                              )}
+                            </td>
+                          )}
                         </tr>
-                      ))
+                      );
+                      })
                     )}
                   </tbody>
                 </table>
               </div>
+              <TablePagination
+                page={recSafePage}
+                pageCount={recTotalPages}
+                pageSize={recPrefs.pageSize}
+                total={recSort.sortedRows.length}
+                onPageChange={setRecPage}
+                onPageSizeChange={recPrefs.setPageSize}
+              />
             </CardContent>
           </Card>
 
@@ -1014,27 +1290,50 @@ export function RepricingWorkspace({
             </Card>
           )}
         </div>
-      ) : tab === "rules" ? (
+      ) : tab === "pricing" ? (
+        <div className="space-y-4">
+        <MarketplacePricingRules
+          summaries={marketplacePricing}
+          busy={busy !== null}
+          onOpenRule={(rule, prefill) => {
+            setEditingRule(rule);
+            setBuilderPrefill(prefill);
+            setBuilderOpen(true);
+          }}
+        />
         <Card className="shadow-xs">
           <CardHeader className="pb-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <CardTitle className="text-sm">Pricing rules ({rules.length})</CardTitle>
+                <CardTitle className="text-sm">All price rules ({rules.length})</CardTitle>
                 <CardDescription className="text-[11px]">
                   Rules run by priority; the first active matching rule applies to a listing. Lower priority numbers run first.
                 </CardDescription>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <Input
-                  className="h-8 w-48 text-xs"
+                  className="h-8 w-44 text-xs sm:w-48"
                   placeholder="Search rules..."
                   value={ruleSearch}
-                  onChange={(e) => setRuleSearch(e.target.value)}
+                  onChange={(e) => {
+                    setRuleSearch(e.target.value);
+                    setRulePage(1);
+                  }}
+                  aria-label="Search price rules"
                 />
+                <ClearFiltersButton
+                  onClick={() => {
+                    setRuleSearch("");
+                    setRulePage(1);
+                  }}
+                  show={ruleSearch.trim() !== ""}
+                />
+                <TableColumnsMenu columns={RULE_COLUMNS} prefs={rulePrefs} />
                 <Button
                   size="sm"
                   onClick={() => {
                     setEditingRule(null);
+                    setBuilderPrefill(null);
                     setBuilderOpen(true);
                   }}
                 >
@@ -1044,63 +1343,73 @@ export function RepricingWorkspace({
             </div>
           </CardHeader>
           <CardContent className="p-0">
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs">
-                <thead className="border-y bg-muted/40 text-muted-foreground">
+            <div className="table-scroll max-h-[70vh] overflow-y-auto">
+              <table className="w-full min-w-[980px] text-xs">
+                <thead className="sticky top-0 z-20 border-y bg-muted/95 text-muted-foreground backdrop-blur">
                   <tr>
-                    <th className="px-3 py-2 text-left font-medium">Rule</th>
-                    <th className="px-3 py-2 text-left font-medium">Strategy</th>
-                    <th className="px-3 py-2 text-left font-medium">Conditions</th>
-                    <th className="px-3 py-2 text-left font-medium">Mode / safeguards</th>
-                    <th className="px-3 py-2 text-center font-medium">Priority</th>
-                    <th className="px-3 py-2 text-center font-medium">Active</th>
-                    <th className="px-3 py-2 text-right font-medium">Actions</th>
+                    <SortableHeader label="Rule" columnKey="rule" sortKey={ruleSort.sortKey} sortDirection={ruleSort.sortDirection} onSort={ruleSort.toggleSort} />
+                    {rulePrefs.isVisible("strategy") && <SortableHeader label="Strategy" columnKey="strategy" sortKey={ruleSort.sortKey} sortDirection={ruleSort.sortDirection} onSort={ruleSort.toggleSort} />}
+                    {rulePrefs.isVisible("conditions") && <SortableHeader label="Conditions" columnKey="conditions" sortKey={ruleSort.sortKey} sortDirection={ruleSort.sortDirection} onSort={ruleSort.toggleSort} />}
+                    {rulePrefs.isVisible("safeguards") && <SortableHeader label="Mode / safeguards" columnKey="safeguards" sortKey={ruleSort.sortKey} sortDirection={ruleSort.sortDirection} onSort={ruleSort.toggleSort} />}
+                    {rulePrefs.isVisible("priority") && <SortableHeader label="Priority" columnKey="priority" sortKey={ruleSort.sortKey} sortDirection={ruleSort.sortDirection} onSort={ruleSort.toggleSort} align="center" />}
+                    {rulePrefs.isVisible("active") && <SortableHeader label="Active" columnKey="active" sortKey={ruleSort.sortKey} sortDirection={ruleSort.sortDirection} onSort={ruleSort.toggleSort} align="center" />}
+                    <th className="bg-muted/40 px-3 py-2 text-right font-medium">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y">
-                  {filteredRules.length === 0 ? (
+                  {pagedRules.length === 0 ? (
                     <tr>
                       <td colSpan={7} className="px-3 py-8 text-center text-muted-foreground">
                         {rules.length === 0
-                          ? "No repricing rules yet. Create one with the guided four-step builder."
+                          ? "No price rules yet. Set one for a marketplace above, or create one with the guided four-step builder."
                           : "No rules match your search."}
                       </td>
                     </tr>
                   ) : (
-                    filteredRules.map((rule) => (
-                      <tr key={rule.id} className={!rule.is_active ? "opacity-60" : ""}>
-                        <td className="px-3 py-2 align-top">
-                          <p className="font-medium">{rule.name}</p>
+                    pagedRules.map((rule) => {
+                      const cell = rulePrefs.density === "compact" ? "px-3 py-1.5" : "px-3 py-2.5";
+                      return (
+                      <tr key={rule.id} className={`table-row-hover align-top hover:bg-muted/30 ${!rule.is_active ? "opacity-60" : ""}`}>
+                        <td className={`${cell} align-top`}>
+                          <p className="font-medium break-words">{rule.name}</p>
                           <p className="text-[10px] text-muted-foreground">
                             {rule.marketplace ? rule.marketplace.toUpperCase() : "All marketplaces"}
                             {rule.game_slug ? ` · ${rule.game_slug}` : " · All games"}
                           </p>
                         </td>
-                        <td className="max-w-[220px] px-3 py-2 align-top">
-                          <p className="font-medium">{REPRICING_STRATEGY_LABELS[rule.strategy] ?? rule.strategy}</p>
-                          <p className="text-[10px] text-muted-foreground">{strategySummary(rule)}</p>
-                        </td>
-                        <td className="max-w-[280px] px-3 py-2 align-top text-[10px] text-muted-foreground">
-                          {conditionSummary(rule)}
-                        </td>
-                        <td className="px-3 py-2 align-top">
-                          <Badge variant={rule.mode === "automatic" ? "default" : "secondary"} className="text-[10px]">
-                            {rule.mode === "automatic" ? "Automatic" : "Manual approval"}
-                          </Badge>
-                          <p className="mt-1 text-[10px] text-muted-foreground">
-                            Floor {money(rule.min_price)} · Ceiling {money(rule.max_price)} · Min profit {rule.min_profit_margin ?? "—"}% · Swing {rule.max_percent_change}% · Stale {rule.stale_price_hours}h{rule.min_confidence !== null && rule.min_confidence !== undefined ? ` · Confidence ${rule.min_confidence}%` : ""}
-                          </p>
-                        </td>
-                        <td className="px-3 py-2 text-center align-top tabular-nums">{rule.priority ?? 100}</td>
-                        <td className="px-3 py-2 text-center align-top">
-                          <Switch
-                            checked={rule.is_active}
-                            disabled={busy !== null}
-                            onCheckedChange={(v) => toggleRule(rule, v)}
-                            aria-label={`Activate ${rule.name}`}
-                          />
-                        </td>
-                        <td className="px-3 py-2 text-right align-top">
+                        {rulePrefs.isVisible("strategy") && (
+                          <td className={`max-w-[220px] ${cell} align-top`}>
+                            <p className="font-medium">{REPRICING_STRATEGY_LABELS[rule.strategy] ?? rule.strategy}</p>
+                            <p className="text-[10px] text-muted-foreground">{strategySummary(rule)}</p>
+                          </td>
+                        )}
+                        {rulePrefs.isVisible("conditions") && (
+                          <td className={`max-w-[280px] ${cell} align-top text-[10px] text-muted-foreground`}>
+                            {conditionSummary(rule)}
+                          </td>
+                        )}
+                        {rulePrefs.isVisible("safeguards") && (
+                          <td className={`${cell} align-top`}>
+                            <Badge variant={rule.mode === "automatic" ? "default" : "secondary"} className="text-[10px]">
+                              {rule.mode === "automatic" ? "Automatic" : "Manual approval"}
+                            </Badge>
+                            <p className="mt-1 text-[10px] text-muted-foreground">
+                              Floor {money(rule.min_price)} · Ceiling {money(rule.max_price)} · Min profit {rule.min_profit_margin ?? "—"}% · Swing {rule.max_percent_change}% · Stale {rule.stale_price_hours}h{rule.min_confidence !== null && rule.min_confidence !== undefined ? ` · Confidence ${rule.min_confidence}%` : ""}
+                            </p>
+                          </td>
+                        )}
+                        {rulePrefs.isVisible("priority") && <td className={`${cell} text-center align-top tabular-nums`}>{rule.priority ?? 100}</td>}
+                        {rulePrefs.isVisible("active") && (
+                          <td className={`${cell} text-center align-top`}>
+                            <Switch
+                              checked={rule.is_active}
+                              disabled={busy !== null}
+                              onCheckedChange={(v) => toggleRule(rule, v)}
+                              aria-label={`Activate ${rule.name}`}
+                            />
+                          </td>
+                        )}
+                        <td className={`${cell} text-right align-top`}>
                           <div className="inline-flex gap-1">
                             <Button
                               size="icon-sm"
@@ -1108,6 +1417,7 @@ export function RepricingWorkspace({
                               aria-label={`Edit ${rule.name}`}
                               onClick={() => {
                                 setEditingRule(rule);
+                                setBuilderPrefill(null);
                                 setBuilderOpen(true);
                               }}
                             >
@@ -1125,13 +1435,23 @@ export function RepricingWorkspace({
                           </div>
                         </td>
                       </tr>
-                    ))
+                    );
+                    })
                   )}
                 </tbody>
               </table>
             </div>
+            <TablePagination
+              page={ruleSafePage}
+              pageCount={ruleTotalPages}
+              pageSize={rulePrefs.pageSize}
+              total={ruleSort.sortedRows.length}
+              onPageChange={setRulePage}
+              onPageSizeChange={rulePrefs.setPageSize}
+            />
           </CardContent>
         </Card>
+        </div>
       ) : tab === "history" ? (
         <Card className="shadow-xs">
           <CardHeader className="pb-2">
@@ -1142,47 +1462,70 @@ export function RepricingWorkspace({
                   Every proposal, block, approval, marketplace API result, and manual restore is recorded here.
                 </CardDescription>
               </div>
-              <div className="w-44">
-                <Select value={historyFilter} onValueChange={(v) => v && setHistoryFilter(v)}>
-                  <SelectTrigger className="h-8 w-full text-xs">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="all">All statuses</SelectItem>
-                    <SelectItem value="applied">Applied</SelectItem>
-                    <SelectItem value="pending_approval">Pending approval</SelectItem>
-                    <SelectItem value="rejected">Rejected</SelectItem>
-                    <SelectItem value="blocked_safeguard">Blocked</SelectItem>
-                    <SelectItem value="failed">Failed</SelectItem>
-                  </SelectContent>
-                </Select>
+              <div className="flex flex-wrap items-center gap-2">
+                <Input
+                  className="h-8 w-40 text-xs sm:w-48"
+                  placeholder="Search history..."
+                  value={historySearch}
+                  onChange={(e) => {
+                    setHistorySearch(e.target.value);
+                    setLogPage(1);
+                  }}
+                  aria-label="Search repricing history"
+                />
+                <div className="w-44">
+                  <Select value={historyFilter} onValueChange={(v) => { if (v) { setHistoryFilter(v); setLogPage(1); } }}>
+                    <SelectTrigger className="h-8 w-full text-xs" aria-label="Filter history by status">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="all">All statuses</SelectItem>
+                      <SelectItem value="applied">Applied</SelectItem>
+                      <SelectItem value="pending_approval">Pending approval</SelectItem>
+                      <SelectItem value="rejected">Rejected</SelectItem>
+                      <SelectItem value="blocked_safeguard">Blocked</SelectItem>
+                      <SelectItem value="failed">Failed</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <ClearFiltersButton
+                  onClick={() => {
+                    setHistorySearch("");
+                    setHistoryFilter("all");
+                    setLogPage(1);
+                  }}
+                  show={historySearch.trim() !== "" || historyFilter !== "all"}
+                />
+                <TableColumnsMenu columns={LOG_COLUMNS} prefs={logPrefs} />
               </div>
             </div>
           </CardHeader>
           <CardContent className="p-0">
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs">
-                <thead className="border-y bg-muted/40 text-muted-foreground">
+            <div className="table-scroll max-h-[70vh] overflow-y-auto">
+              <table className="w-full min-w-[1100px] text-xs">
+                <thead className="sticky top-0 z-20 border-y bg-muted/95 text-muted-foreground backdrop-blur">
                   <tr>
-                    <th className="px-3 py-2 text-left font-medium">When / listing</th>
-                    <th className="px-3 py-2 text-left font-medium">Rule / marketplace</th>
-                    <th className="px-3 py-2 text-right font-medium">Previous → new</th>
-                    <th className="px-3 py-2 text-right font-medium">Market ref</th>
-                    <th className="px-3 py-2 text-right font-medium">Fees / profit</th>
-                    <th className="px-3 py-2 text-left font-medium">Approval / API result</th>
-                    <th className="px-3 py-2 text-left font-medium">Status</th>
-                    <th className="px-3 py-2 text-right font-medium">Restore</th>
+                    <SortableHeader label="When / listing" columnKey="when" sortKey={logSort.sortKey} sortDirection={logSort.sortDirection} onSort={logSort.toggleSort} />
+                    {logPrefs.isVisible("rule") && <SortableHeader label="Rule / marketplace" columnKey="rule" sortKey={logSort.sortKey} sortDirection={logSort.sortDirection} onSort={logSort.toggleSort} />}
+                    {logPrefs.isVisible("prices") && <SortableHeader label="Previous → new" columnKey="prices" sortKey={logSort.sortKey} sortDirection={logSort.sortDirection} onSort={logSort.toggleSort} align="right" />}
+                    {logPrefs.isVisible("market") && <SortableHeader label="Market ref" columnKey="market" sortKey={logSort.sortKey} sortDirection={logSort.sortDirection} onSort={logSort.toggleSort} align="right" />}
+                    {logPrefs.isVisible("fees") && <SortableHeader label="Fees / profit" columnKey="fees" sortKey={logSort.sortKey} sortDirection={logSort.sortDirection} onSort={logSort.toggleSort} align="right" />}
+                    {logPrefs.isVisible("approval") && <SortableHeader label="Approval / API result" columnKey="approval" sortKey={logSort.sortKey} sortDirection={logSort.sortDirection} onSort={logSort.toggleSort} />}
+                    {logPrefs.isVisible("status") && <SortableHeader label="Status" columnKey="status" sortKey={logSort.sortKey} sortDirection={logSort.sortDirection} onSort={logSort.toggleSort} />}
+                    {logPrefs.isVisible("restore") && <SortableHeader label="Restore" columnKey="restore" sortKey={logSort.sortKey} sortDirection={logSort.sortDirection} onSort={logSort.toggleSort} align="right" />}
                   </tr>
                 </thead>
                 <tbody className="divide-y">
-                  {filteredLogs.length === 0 ? (
+                  {pagedLogs.length === 0 ? (
                     <tr>
                       <td colSpan={8} className="px-3 py-8 text-center text-muted-foreground">
-                        No repricing history entries for this filter.
+                        {logs.length === 0
+                          ? "No repricing history yet."
+                          : "No repricing history entries match your filters."}
                       </td>
                     </tr>
                   ) : (
-                    filteredLogs.map((log) => {
+                    pagedLogs.map((log) => {
                       const rule = firstRel(log.rule);
                       const item = firstRel(log.inventory_item);
                       const api = log.api_result ?? {};
@@ -1191,51 +1534,65 @@ export function RepricingWorkspace({
                         log.previous_price !== undefined &&
                         Boolean(log.listing_id) &&
                         !["blocked_safeguard", "pending_approval"].includes(log.status);
+                      const cell = logPrefs.density === "compact" ? "px-3 py-1.5" : "px-3 py-2.5";
                       return (
-                        <tr key={log.id}>
-                          <td className="px-3 py-2 align-top">
-                            <p className="font-medium">{item?.card_name || "Inventory item"}</p>
-                            <p className="font-mono text-[10px] text-muted-foreground">
+                        <tr key={log.id} className="table-row-hover align-top hover:bg-muted/30">
+                          <td className={`${cell} align-top`}>
+                            <p className="font-medium break-words">{item?.card_name || "Inventory item"}</p>
+                            <p className="font-mono text-[10px] text-muted-foreground break-all">
                               {item?.sku || ""} · {new Date(log.created_at).toLocaleString()}
                             </p>
                           </td>
-                          <td className="px-3 py-2 align-top">
-                            <p>{rule?.name || "—"}</p>
-                            <p className="text-[10px] capitalize text-muted-foreground">
-                              {log.provider || "—"} · {log.strategy ? REPRICING_STRATEGY_LABELS[log.strategy as keyof typeof REPRICING_STRATEGY_LABELS] ?? log.strategy : "—"}
-                            </p>
-                          </td>
-                          <td className="px-3 py-2 text-right align-top tabular-nums">
-                            {money(log.previous_price)} → <span className="font-medium">{money(log.applied_price ?? log.proposed_price)}</span>
-                          </td>
-                          <td className="px-3 py-2 text-right align-top tabular-nums">
-                            {money(log.market_price_snapshot)}
-                            {log.market_price_source && (
-                              <span className="block text-[10px] text-muted-foreground">{log.market_price_source}</span>
-                            )}
-                          </td>
-                          <td className="px-3 py-2 text-right align-top tabular-nums">
-                            {money(log.estimated_fees)}
-                            <span className="block text-[10px] text-muted-foreground">
-                              Profit {money(log.estimated_profit)} ({pct(log.estimated_margin_pct === null ? null : Number(log.estimated_margin_pct))})
-                            </span>
-                          </td>
-                          <td className="max-w-[230px] px-3 py-2 align-top text-[10px] text-muted-foreground">
-                            <span className="block capitalize">{String(log.approval_status ?? "—").replace(/_/g, " ")}</span>
-                            {api && Object.keys(api).length > 0 && (
-                              <span className={`mt-0.5 block ${api.ok === false ? "text-destructive" : ""}`}>
-                                API: {api.ok === true ? `success${api.status ? ` (${api.status})` : ""}` : String(api.error ?? api.state ?? "recorded")}
+                          {logPrefs.isVisible("rule") && (
+                            <td className={`${cell} align-top`}>
+                              <p>{rule?.name || "—"}</p>
+                              <p className="text-[10px] capitalize text-muted-foreground">
+                                {log.provider || "—"} · {log.strategy ? REPRICING_STRATEGY_LABELS[log.strategy as keyof typeof REPRICING_STRATEGY_LABELS] ?? log.strategy : "—"}
+                              </p>
+                            </td>
+                          )}
+                          {logPrefs.isVisible("prices") && (
+                            <td className={`${cell} whitespace-nowrap text-right align-top tabular-nums`}>
+                              {money(log.previous_price)} → <span className="font-medium">{money(log.applied_price ?? log.proposed_price)}</span>
+                            </td>
+                          )}
+                          {logPrefs.isVisible("market") && (
+                            <td className={`${cell} text-right align-top tabular-nums`}>
+                              {money(log.market_price_snapshot)}
+                              {log.market_price_source && (
+                                <span className="block text-[10px] text-muted-foreground">{log.market_price_source}</span>
+                              )}
+                            </td>
+                          )}
+                          {logPrefs.isVisible("fees") && (
+                            <td className={`${cell} text-right align-top tabular-nums`}>
+                              {money(log.estimated_fees)}
+                              <span className="block text-[10px] text-muted-foreground">
+                                Profit {money(log.estimated_profit)} ({pct(log.estimated_margin_pct === null ? null : Number(log.estimated_margin_pct))})
                               </span>
-                            )}
-                            {log.note && <span className="mt-0.5 block">{log.note}</span>}
-                          </td>
-                          <td className="max-w-[230px] px-3 py-2 align-top">
-                            <StatusPill status={log.status} />
-                            {log.block_reason && (
-                              <p className="mt-1 text-[10px] leading-snug text-muted-foreground">{log.block_reason}</p>
-                            )}
-                          </td>
-                          <td className="px-3 py-2 text-right align-top">
+                            </td>
+                          )}
+                          {logPrefs.isVisible("approval") && (
+                            <td className={`max-w-[230px] ${cell} align-top text-[10px] text-muted-foreground`}>
+                              <span className="block capitalize">{String(log.approval_status ?? "—").replace(/_/g, " ")}</span>
+                              {api && Object.keys(api).length > 0 && (
+                                <span className={`mt-0.5 block ${api.ok === false ? "text-destructive" : ""}`}>
+                                  API: {api.ok === true ? `success${api.status ? ` (${api.status})` : ""}` : String(api.error ?? api.state ?? "recorded")}
+                                </span>
+                              )}
+                              {log.note && <span className="mt-0.5 block">{log.note}</span>}
+                            </td>
+                          )}
+                          {logPrefs.isVisible("status") && (
+                            <td className={`max-w-[230px] ${cell} align-top`}>
+                              <StatusPill status={log.status} />
+                              {log.block_reason && (
+                                <p className="mt-1 text-[10px] leading-snug text-muted-foreground">{log.block_reason}</p>
+                              )}
+                            </td>
+                          )}
+                          {logPrefs.isVisible("restore") && (
+                          <td className={`${cell} text-right align-top`}>
                             {canRestore ? (
                               <Button
                                 size="xs"
@@ -1254,6 +1611,7 @@ export function RepricingWorkspace({
                               <span className="text-muted-foreground">—</span>
                             )}
                           </td>
+                          )}
                         </tr>
                       );
                     })
@@ -1261,6 +1619,14 @@ export function RepricingWorkspace({
                 </tbody>
               </table>
             </div>
+            <TablePagination
+              page={logSafePage}
+              pageCount={logTotalPages}
+              pageSize={logPrefs.pageSize}
+              total={logSort.sortedRows.length}
+              onPageChange={setLogPage}
+              onPageSizeChange={logPrefs.setPageSize}
+            />
           </CardContent>
         </Card>
       ) : (
@@ -1419,12 +1785,42 @@ export function RepricingWorkspace({
           onOpenChange={setBuilderOpen}
           connections={connections}
           initialRule={editingRule}
+          prefill={builderPrefill}
+          marketplacePricing={marketplacePricing}
           onSaved={async (message) => {
             await refresh();
             flash(message);
           }}
         />
       )}
+      <ConfirmationDialog
+        open={confirmState !== null}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) setConfirmState(null);
+        }}
+        title={
+          confirmState?.kind === "delete-rule"
+            ? "Delete rule?"
+            : "Restore previous price?"
+        }
+        description={
+          confirmState?.kind === "delete-rule"
+            ? `Delete rule “${confirmState.rule.name}”? Existing audit history is kept.`
+            : confirmState?.kind === "restore"
+              ? `Restore ${money(confirmState.log.previous_price)} on the connected marketplace? Current safeguards still apply.`
+              : "Current safeguards still apply."
+        }
+        confirmLabel={
+          confirmState?.kind === "delete-rule" ? "Delete rule" : "Restore price"
+        }
+        destructive={confirmState?.kind === "delete-rule"}
+        onConfirm={() => {
+          const pending = confirmState;
+          setConfirmState(null);
+          if (pending?.kind === "delete-rule") void deleteRule(pending.rule, true);
+          else if (pending?.kind === "restore") void restoreLog(pending.log, true);
+        }}
+      />
     </div>
   );
 }

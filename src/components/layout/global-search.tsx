@@ -192,11 +192,11 @@ export function GlobalSearch({ canMutate }: { canMutate: boolean }) {
           aria-selected={active}
           onMouseEnter={() => setActiveIndex(index)}
           onClick={() => choose(entry)}
-          className={`flex w-full items-start gap-2.5 rounded-md px-2.5 py-2 text-left transition-colors ${
+          className={`flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors duration-150 ${
             active ? "bg-accent text-accent-foreground" : "hover:bg-muted/60"
           }`}
         >
-          <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-md border bg-background text-muted-foreground">
+          <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border bg-background text-muted-foreground">
             {entry.iconName ? (
               <NavIcon name={entry.iconName} className="h-3.5 w-3.5" />
             ) : entry.group === "Quick actions" ? (
@@ -206,10 +206,10 @@ export function GlobalSearch({ canMutate }: { canMutate: boolean }) {
             )}
           </span>
           <span className="min-w-0 flex-1">
-            <span className="block truncate text-xs font-medium">
+            <span className="block break-words text-xs font-medium">
               {entry.label}
             </span>
-            <span className="block truncate text-[11px] text-muted-foreground">
+            <span className="mt-0.5 block break-words text-[11px] leading-snug text-muted-foreground">
               {entry.description}
             </span>
           </span>
@@ -227,7 +227,7 @@ export function GlobalSearch({ canMutate }: { canMutate: boolean }) {
         type="button"
         size="sm"
         variant="outline"
-        className="h-8 gap-1.5 px-2 text-xs text-muted-foreground sm:px-2.5"
+        className="h-10 gap-1.5 rounded-lg px-2.5 text-xs text-muted-foreground sm:h-9"
         onClick={openSearch}
         aria-label="Search pages and actions"
       >

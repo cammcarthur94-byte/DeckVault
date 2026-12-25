@@ -17,6 +17,12 @@ import {
   fetchRemoteImageSignature,
 } from "@/lib/scanning/image-compare";
 import { preprocessCardImageForRecognition } from "@/lib/scanning/image-preprocess";
+import { normalizeFinishLabel } from "@/lib/scanning/finish";
+import { resolveEffectiveLanguage } from "@/lib/scanning/language";
+import {
+  measureScanStage,
+  recordScanTelemetry,
+} from "@/lib/scanning/telemetry";
 import {
   analyzeCardRegionsForFoil,
   classifyCardFinish,
@@ -165,6 +171,8 @@ async function searchCatalogInPriorityOrder(
 
 export async function runHybridRecognitionPipeline(input: {
   scanItemId?: string | null;
+  sessionId?: string | null;
+  devicePlatform?: string | null;
   frontImageBase64: string;
   frontMimeType: string;
   backImageBase64?: string | null;
@@ -177,6 +185,7 @@ export async function runHybridRecognitionPipeline(input: {
 
   // 1: Phase 2 Image Preprocessing (orientation, card boundary trim, quality validation, enlarged crops).
   const rawFrontBuffer = Buffer.from(input.frontImageBase64, "base64");
+  const preprocessStartedAt = performance.now();
   let preprocessed: Awaited<
     ReturnType<typeof preprocessCardImageForRecognition>
   > | null = null;
@@ -187,6 +196,28 @@ export async function runHybridRecognitionPipeline(input: {
   } catch {
     preprocessed = null;
   }
+  void recordScanTelemetry(input.supabase ?? null, {
+    sessionId: input.sessionId,
+    scanItemId: input.scanItemId,
+    stage: "preprocess",
+    outcome: preprocessed ? "ok" : "error",
+    durationMs: performance.now() - preprocessStartedAt,
+    rawBytes: rawFrontBuffer.length,
+    processedBytes: preprocessed?.diagnostics.processedBytes,
+    detectedGame: null,
+    devicePlatform: input.devicePlatform,
+    errorCode: preprocessed ? null : "preprocess_failed",
+    meta: preprocessed
+      ? {
+          originalWidth: preprocessed.diagnostics.originalWidth,
+          originalHeight: preprocessed.diagnostics.originalHeight,
+          processedWidth: preprocessed.diagnostics.processedWidth,
+          processedHeight: preprocessed.diagnostics.processedHeight,
+          perspectiveApplied: preprocessed.diagnostics.perspectiveCorrected,
+          jpegQuality: preprocessed.diagnostics.jpegQuality,
+        }
+      : {},
+  });
 
   // 1B: Pixel-based perceptual signature computed on the normalized, desk-trimmed card image.
   let scanSignature: string | null = null;
@@ -210,6 +241,10 @@ export async function runHybridRecognitionPipeline(input: {
     imageBase64: processingImageBase64,
     mimeType: processingMimeType,
     gameHint: input.gameHint,
+    supabase: input.supabase ?? null,
+    sessionId: input.sessionId,
+    scanItemId: input.scanItemId,
+    devicePlatform: input.devicePlatform,
   });
   const routedGameSlug = route.gameSlug;
 
@@ -246,20 +281,45 @@ export async function runHybridRecognitionPipeline(input: {
 
   // 4: Vision extraction. Gemini receives the full uncropped recognition
   // image plus that game's ROI crops, and the same image feeds local OCR.
-  const extraction = await extractCardWithVision({
-    frontImageBase64: processingImageBase64,
-    frontMimeType: processingMimeType,
-    backImageBase64: input.backImageBase64,
-    backMimeType: input.backMimeType,
-    headerCropBase64: preprocessed?.headerCropBase64 ?? null,
-    footerCropBase64: preprocessed?.footerCropBase64 ?? null,
-    midRightSymbolCropBase64: preprocessed?.midRightSymbolCropBase64 ?? null,
-    pokemonCrops: null,
-    gameCrops,
-    preprocessQuality: preprocessed?.quality ?? null,
-    gameHint: routedGameSlug ?? input.gameHint,
-    languageHint: input.languageHint,
-  });
+  const extraction = await measureScanStage(
+    input.supabase ?? null,
+    {
+      sessionId: input.sessionId,
+      scanItemId: input.scanItemId,
+      stage: "card_extraction",
+      apiCalls: 1,
+      devicePlatform: input.devicePlatform,
+    },
+    () =>
+      extractCardWithVision({
+        frontImageBase64: processingImageBase64,
+        frontMimeType: processingMimeType,
+        backImageBase64: input.backImageBase64,
+        backMimeType: input.backMimeType,
+        headerCropBase64: preprocessed?.headerCropBase64 ?? null,
+        footerCropBase64: preprocessed?.footerCropBase64 ?? null,
+        midRightSymbolCropBase64: preprocessed?.midRightSymbolCropBase64 ?? null,
+        pokemonCrops: null,
+        gameCrops,
+        preprocessQuality: preprocessed?.quality ?? null,
+        gameHint: routedGameSlug ?? input.gameHint,
+        languageHint: input.languageHint,
+      }),
+    (result) => ({
+      apiCalls: result.provider === "none" ? 0 : result.apiCalls ?? 1,
+      inputTokens: result.usage?.inputTokens ?? undefined,
+      outputTokens: result.usage?.outputTokens ?? undefined,
+      detectedGame: result.gameSlug ?? routedGameSlug,
+      outcome:
+        result.provider === "none" ? "skipped" : result.error ? "error" : "ok",
+      errorCode: result.error ? "vision_error" : null,
+      meta: {
+        provider: result.provider,
+        finishHint: result.finishHint ?? "unknown",
+        ocrAvailable: Boolean(result.ocrAvailable),
+      },
+    })
+  );
   if (scanSignature) extraction.imageSignature = scanSignature;
   if (routedGameSlug) extraction.gameSlug = routedGameSlug;
 
@@ -342,82 +402,127 @@ export async function runHybridRecognitionPipeline(input: {
     }
   }
 
-  // 4B: Trusted external free catalog lookup in required priority order.
-  let catalogResponse = await searchCatalogInPriorityOrder(
-    gameSlug,
-    extraction,
-    setCode,
-    setName
-  );
-
-  // 5: First-pass ranking without extra network calls.
-  let decision = evaluateRecognitionDecision(
-    extraction,
-    catalogResponse.cards,
-    catalogResponse.provider
-  );
-
-  // 5B: If a narrow search (with set/number) returned cards that all failed ranking,
-  // retry once with a broader name-only search so the user still gets accurate candidates.
-  let catalogFallbackTier: number | null = null;
-  if (
-    decision.status !== "matched" &&
-    decision.candidates.length === 0 &&
-    catalogResponse.providerStatus === "ok" &&
-    extraction.cardName &&
-    (extraction.cardNumber || setCode || setName)
-  ) {
-    const broader = await searchCatalogByGame({
-      gameSlug,
-      query: extraction.cardName,
-      language: extraction.language ?? undefined,
-      limit: 12,
-    });
-    if (broader.providerStatus === "ok" && broader.cards.length > 0) {
-      const broaderDecision = evaluateRecognitionDecision(
+  // 4B-5C: Trusted external catalog lookup in required priority order, the
+  // broader retry, and the 3-tier fallback all run inside one catalog_match
+  // timing stage so its duration covers the full catalog lookup.
+  let { catalogResponse, decision, catalogFallbackTier } = await measureScanStage(
+    input.supabase ?? null,
+    {
+      sessionId: input.sessionId,
+      scanItemId: input.scanItemId,
+      stage: "catalog_match",
+      apiCalls: 0,
+      detectedGame: gameSlug,
+      devicePlatform: input.devicePlatform,
+    },
+    async () => {
+      // 4B: Trusted external free catalog lookup in required priority order.
+      let response = await searchCatalogInPriorityOrder(
+        gameSlug,
         extraction,
-        broader.cards,
-        broader.provider
+        setCode,
+        setName
       );
-      if (
-        broaderDecision.status === "matched" ||
-        broaderDecision.candidates.length > decision.candidates.length
-      ) {
-        catalogResponse = broader;
-        decision = broaderDecision;
-      }
-    }
-  }
 
-  // 5C: 3-tier catalog fallback before marking a card as "Unidentified Card".
-  // Tier 1 exact set + normalized number, Tier 2 name + denominator across sets,
-  // Tier 3 fuzzy name + HP/set name (top 3 candidates for one-click pick).
-  if (
-    decision.status !== "matched" &&
-    decision.candidates.length === 0 &&
-    (extraction.cardName || extraction.cardNumber)
-  ) {
-    const fallback = await runThreeTierCatalogFallback({
-      extraction,
-      gameSlug,
-      setCode,
-      setName,
-      conditionEstimate: decision.conditionEstimate,
-      existingCards: catalogResponse.cards,
-      baseProvider: catalogResponse.provider,
-    });
-    if (fallback) {
-      decision = fallback.decision;
-      catalogFallbackTier = fallback.tier;
-      catalogResponse = {
-        ...catalogResponse,
-        provider: fallback.decision.catalogProvider,
-        providerStatus: "ok",
-        cards: fallback.decision.candidates.map((c) => c.card),
-        totalCount: fallback.decision.candidates.length,
+      // 5: First-pass ranking without extra network calls.
+      let ranked = evaluateRecognitionDecision(
+        extraction,
+        response.cards,
+        response.provider
+      );
+
+      // 5B: If a narrow search (with set/number) returned cards that all failed ranking,
+      // retry once with a broader name-only search so the user still gets accurate candidates.
+      let fallbackTier: number | null = null;
+      if (
+        ranked.status !== "matched" &&
+        ranked.candidates.length === 0 &&
+        response.providerStatus === "ok" &&
+        extraction.cardName &&
+        (extraction.cardNumber || setCode || setName)
+      ) {
+        const broader = await searchCatalogByGame({
+          gameSlug,
+          query: extraction.cardName,
+          language: extraction.language ?? undefined,
+          limit: 12,
+        });
+        if (broader.providerStatus === "ok" && broader.cards.length > 0) {
+          const broaderDecision = evaluateRecognitionDecision(
+            extraction,
+            broader.cards,
+            broader.provider
+          );
+          if (
+            broaderDecision.status === "matched" ||
+            broaderDecision.candidates.length > ranked.candidates.length
+          ) {
+            response = broader;
+            ranked = broaderDecision;
+          }
+        }
+      }
+
+      // 5C: 3-tier catalog fallback before marking a card as "Unidentified Card".
+      // Tier 1 exact set + normalized number, Tier 2 name + denominator across sets,
+      // Tier 3 fuzzy name + HP/set name (top 3 candidates for one-click pick).
+      if (
+        ranked.status !== "matched" &&
+        ranked.candidates.length === 0 &&
+        (extraction.cardName || extraction.cardNumber)
+      ) {
+        const fallback = await runThreeTierCatalogFallback({
+          extraction,
+          gameSlug,
+          setCode,
+          setName,
+          conditionEstimate: ranked.conditionEstimate,
+          existingCards: response.cards,
+          baseProvider: response.provider,
+        });
+        if (fallback) {
+          ranked = fallback.decision;
+          fallbackTier = fallback.tier;
+          response = {
+            ...response,
+            provider: fallback.decision.catalogProvider,
+            providerStatus: "ok",
+            cards: fallback.decision.candidates.map((c) => c.card),
+            totalCount: fallback.decision.candidates.length,
+          };
+        }
+      }
+
+      return {
+        catalogResponse: response,
+        decision: ranked,
+        catalogFallbackTier: fallbackTier,
       };
-    }
-  }
+    },
+    (result) => ({
+      detectedGame: gameSlug,
+      outcome:
+        result.catalogResponse.provider === "unconfigured_adapter"
+          ? "skipped"
+          : result.catalogResponse.providerStatus === "error"
+            ? "error"
+            : result.catalogResponse.providerStatus === "not_connected"
+              ? "skipped"
+              : "ok",
+      errorCode:
+        result.catalogResponse.providerStatus === "ok"
+          ? null
+          : result.catalogResponse.provider === "unconfigured_adapter"
+            ? "unconfigured_adapter"
+            : result.catalogResponse.providerStatus,
+      meta: {
+        provider: result.catalogResponse.provider,
+        providerStatus: result.catalogResponse.providerStatus,
+        cardCount: result.catalogResponse.cards.length,
+        fallbackTier: result.catalogFallbackTier,
+      },
+    })
+  );
 
   // 6: Phase 5 Perceptual artwork & layout comparison on genuine catalog reference images.
   // Runs for candidate disambiguation (2..5) AND whenever set certainty is low or setCode is absent.
@@ -452,6 +557,15 @@ export async function runHybridRecognitionPipeline(input: {
     !decision.reviewReason
   ) {
     decision.reviewReason = catalogResponse.message;
+  }
+  if (catalogResponse.provider === "unconfigured_adapter") {
+    decision.status = "needs_review";
+    decision.verificationTier = "unidentified";
+    decision.bestMatch = null;
+    decision.reviewReason =
+      catalogResponse.message ??
+      "unconfigured_adapter: Manual selection required - auto-catalog is not enabled for this game.";
+    decision.diagnosticReason = "unconfigured_adapter";
   }
 
   // 7: Dedicated Foil & Finish Analysis (decoupled from card identity).
@@ -501,21 +615,29 @@ export async function runHybridRecognitionPipeline(input: {
       };
     }
 
-    // If finish is verified and maps to a catalog finish label, promote its exact variant price
-    if (
-      decision.bestMatch &&
-      foilDetection.verification_status === "verified" &&
-      foilDetection.catalog_finish_label
-    ) {
-      const exactPrice = finishPricesMap?.[foilDetection.catalog_finish_label];
-      decision.bestMatch = {
-        ...decision.bestMatch,
-        finish: foilDetection.catalog_finish_label,
-        marketValue:
-          typeof exactPrice === "number" && exactPrice > 0
-            ? exactPrice
-            : decision.bestMatch.marketValue,
-      };
+    // If finish is verified and maps to a catalog finish label, normalize the
+    // label and promote its exact variant price. The label is stored on the
+    // scan item's vision data so save paths do not depend on the shared catalog
+    // row's default finish.
+    const verifiedFinish = normalizeFinishLabel(
+      foilDetection.verification_status === "verified"
+        ? foilDetection.catalog_finish_label
+        : null
+    );
+    if (verifiedFinish) {
+      foilDetection.catalog_finish_label = verifiedFinish;
+      decision.foilDetection = foilDetection;
+      if (decision.bestMatch) {
+        const exactPrice = finishPricesMap?.[verifiedFinish];
+        decision.bestMatch = {
+          ...decision.bestMatch,
+          finish: verifiedFinish,
+          marketValue:
+            typeof exactPrice === "number" && exactPrice > 0
+              ? exactPrice
+              : decision.bestMatch.marketValue,
+        };
+      }
     }
 
     // Update finishConfidence in breakdown from dedicated analyzer
@@ -528,6 +650,26 @@ export async function runHybridRecognitionPipeline(input: {
             : foilDetection.finish_confidence,
       };
     }
+  }
+
+  const languageCard =
+    decision.bestMatch ?? decision.candidates[0]?.card ?? null;
+  const languageResolution = resolveEffectiveLanguage(
+    { vision_raw: { language: extraction.language } },
+    languageCard
+  );
+  if (
+    decision.status === "matched" &&
+    languageResolution.needsReview &&
+    languageResolution.conflict
+  ) {
+    decision.status = "needs_review";
+    decision.verificationTier = "possible_match";
+    decision.bestMatch = null;
+    decision.reviewReason = `Language conflict: vision detected ${languageResolution.conflict.vision.toUpperCase()} but catalog language is ${languageResolution.conflict.catalog.toUpperCase()}. Confirm the card language.`;
+    decision.uncertainFields = Array.from(
+      new Set([...(decision.uncertainFields ?? []), "language"])
+    );
   }
 
   // Sports cards may auto-match only on an exact catalog ID. Otherwise keep
@@ -586,6 +728,10 @@ export async function runHybridRecognitionPipeline(input: {
       finishHint: extraction.finishHint ?? null,
       finishType: decision.foilDetection?.finish_type ?? null,
       finishStatus: decision.foilDetection?.verification_status ?? null,
+      verifiedFinish:
+        decision.foilDetection?.verification_status === "verified"
+          ? decision.foilDetection.catalog_finish_label ?? null
+          : null,
       confidence: decision.confidenceScore,
       candidateCount: decision.candidates.length,
       catalogFallbackTier,
@@ -609,6 +755,11 @@ export async function runHybridRecognitionPipeline(input: {
       analysisTrimUsed: preprocessed?.diagnostics.wasTrimmedForAnalysis ?? false,
       sharpnessScore: preprocessed?.quality.sharpnessScore ?? null,
       glareRatio: preprocessed?.quality.glareRatio ?? null,
+      boundaryDetected: preprocessed?.diagnostics.boundaryDetected ?? false,
+      perspectiveCorrected: preprocessed?.diagnostics.perspectiveCorrected ?? false,
+      perspectiveSkew: preprocessed?.diagnostics.perspectiveSkew ?? 0,
+      effectiveCardShortEdge:
+        preprocessed?.diagnostics.effectiveCardShortEdge ?? null,
       processingTimeMs: decision.processingTimeMs,
     })
   );

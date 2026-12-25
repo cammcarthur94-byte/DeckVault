@@ -15,8 +15,11 @@ import {
   Loader2,
   MapPin,
   RefreshCw,
+  Rows3,
   Search,
   Store,
+  X,
+  Check,
 } from "lucide-react";
 import type {
   CompatibleDuplicateGroup,
@@ -48,6 +51,18 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { MetricCard } from "@/components/shared/metric-card";
+import {
+  ClearFiltersButton,
+  TablePagination,
+  useTablePrefs,
+} from "@/components/shared/data-table";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { formatCurrencyValue } from "@/lib/pricing/currency";
 import { cn } from "@/lib/utils";
 
 interface LocationOption {
@@ -96,15 +111,7 @@ function formatMoney(value: unknown, currency?: string | null): string {
   if (value === null || value === undefined || value === "") return "—";
   const num = Number(value);
   if (!Number.isFinite(num)) return "—";
-  try {
-    return new Intl.NumberFormat("en-US", {
-      style: "currency",
-      currency: (currency || "USD").toUpperCase(),
-      maximumFractionDigits: 2,
-    }).format(num);
-  } catch {
-    return `${(currency || "USD").toUpperCase()} ${num.toFixed(2)}`;
-  }
+  return formatCurrencyValue(num, currency || "USD");
 }
 
 function locationLinesText(record: MergeInventoryRecord): string {
@@ -135,6 +142,14 @@ export function DuplicateManagementView({
   const [showInternalIds, setShowInternalIds] = useState<Set<string>>(new Set());
   const [bulkSelectedKeys, setBulkSelectedKeys] = useState<Set<string>>(new Set());
   const [search, setSearch] = useState("");
+  const [matchFilter, setMatchFilter] = useState<"all" | "exact_match" | "needs_review">("all");
+  const [sortBy, setSortBy] = useState<"card" | "rows" | "qty" | "locations">("card");
+  const [tablePage, setTablePage] = useState(1);
+  const tablePrefs = useTablePrefs(
+    "duplicates",
+    [{ id: "groups", label: "Groups", locked: true }],
+    { defaultPageSize: 10 }
+  );
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
@@ -200,8 +215,11 @@ export function DuplicateManagementView({
 
   const visibleGroups = useMemo(() => {
     const query = search.trim().toLowerCase();
-    if (!query) return groups;
-    return groups.filter((group) => {
+    const filtered = groups.filter((group) => {
+      if (matchFilter !== "all" && group.matchStatus !== matchFilter) {
+        return false;
+      }
+      if (!query) return true;
       const haystack = [
         group.cardName,
         group.setName ?? "",
@@ -215,7 +233,32 @@ export function DuplicateManagementView({
         .toLowerCase();
       return haystack.includes(query);
     });
-  }, [groups, search]);
+    const sorted = [...filtered];
+    sorted.sort((a, b) => {
+      if (sortBy === "rows") return b.recordCount - a.recordCount;
+      if (sortBy === "qty") {
+        const qtyA = a.records.reduce((sum, r) => sum + Math.max(0, Number(r.quantity) || 0), 0);
+        const qtyB = b.records.reduce((sum, r) => sum + Math.max(0, Number(r.quantity) || 0), 0);
+        return qtyB - qtyA;
+      }
+      if (sortBy === "locations") return b.locationCount - a.locationCount;
+      return a.cardName.localeCompare(b.cardName, undefined, {
+        numeric: true,
+        sensitivity: "base",
+      });
+    });
+    return sorted;
+  }, [groups, search, matchFilter, sortBy]);
+
+  const pageCount = Math.max(
+    1,
+    Math.ceil(visibleGroups.length / tablePrefs.pageSize)
+  );
+  const safePage = Math.min(tablePage, pageCount);
+  const pagedGroups = visibleGroups.slice(
+    (safePage - 1) * tablePrefs.pageSize,
+    safePage * tablePrefs.pageSize
+  );
 
   // Only Exact Match groups with every record selected can be combined in bulk.
   const isBulkEligible = (group: CompatibleDuplicateGroup): boolean => {
@@ -575,15 +618,114 @@ export function DuplicateManagementView({
                 <Search className="absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted-foreground" />
                 <Input
                   className="h-8 pl-8 text-xs"
-                  placeholder="Filter by card name, set, collector number, finish, or condition..."
+                  placeholder="Search card name, set, number, finish, or condition..."
                   aria-label="Filter duplicate groups"
                   value={search}
-                  onChange={(event) => setSearch(event.target.value)}
+                  onChange={(event) => {
+                    setSearch(event.target.value);
+                    setTablePage(1);
+                  }}
                 />
+                {search && (
+                  <button
+                    type="button"
+                    onClick={() => setSearch("")}
+                    aria-label="Clear duplicate search"
+                    className="absolute right-2.5 top-2.5 text-muted-foreground hover:text-foreground"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                <Select
+                  value={matchFilter}
+                  onValueChange={(v) => {
+                    if (v) {
+                      setMatchFilter(v as "all" | "exact_match" | "needs_review");
+                      setTablePage(1);
+                    }
+                  }}
+                >
+                  <SelectTrigger
+                    className="h-8 w-full text-xs sm:w-40"
+                    aria-label="Filter duplicate groups by match type"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All match types</SelectItem>
+                    <SelectItem value="exact_match">Exact matches</SelectItem>
+                    <SelectItem value="needs_review">Needs review</SelectItem>
+                  </SelectContent>
+                </Select>
+                <Select
+                  value={sortBy}
+                  onValueChange={(v) => {
+                    if (v) {
+                      setSortBy(v as "card" | "rows" | "qty" | "locations");
+                      setTablePage(1);
+                    }
+                  }}
+                >
+                  <SelectTrigger
+                    className="h-8 w-full text-xs sm:w-44"
+                    aria-label="Sort duplicate groups"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="card">Sort: Card name</SelectItem>
+                    <SelectItem value="rows">Sort: Most rows</SelectItem>
+                    <SelectItem value="qty">Sort: Highest qty</SelectItem>
+                    <SelectItem value="locations">Sort: Most locations</SelectItem>
+                  </SelectContent>
+                </Select>
+                <ClearFiltersButton
+                  show={Boolean(search) || matchFilter !== "all"}
+                  onClick={() => {
+                    setSearch("");
+                    setMatchFilter("all");
+                    setTablePage(1);
+                  }}
+                />
+                <DropdownMenu>
+                  <DropdownMenuTrigger
+                    render={
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-8 gap-1.5 text-xs"
+                      />
+                    }
+                  >
+                    <Rows3 className="h-3.5 w-3.5" />
+                    Density
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" className="w-40">
+                    <DropdownMenuItem
+                      onClick={() => tablePrefs.setDensity("comfortable")}
+                      className="justify-between"
+                    >
+                      Comfortable
+                      {tablePrefs.density === "comfortable" && (
+                        <Check className="h-3.5 w-3.5" />
+                      )}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      onClick={() => tablePrefs.setDensity("compact")}
+                      className="justify-between"
+                    >
+                      Compact
+                      {tablePrefs.density === "compact" && (
+                        <Check className="h-3.5 w-3.5" />
+                      )}
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
                 <label
-                  className="flex cursor-pointer items-center gap-2 rounded-md border bg-muted/30 px-2.5 py-1.5 text-xs font-medium"
+                  className="flex cursor-pointer items-center gap-2 rounded-lg border bg-muted/30 px-2.5 py-1.5 text-xs font-medium transition-colors duration-150 hover:bg-muted/50"
                   title="Only Exact Match groups can be combined in bulk."
                 >
                   <input
@@ -623,12 +765,34 @@ export function DuplicateManagementView({
           </CardHeader>
 
           <CardContent className="space-y-2.5 pt-0">
+            {groups.length > 0 && (
+              <p className="text-[11px] text-muted-foreground">
+                Showing {visibleGroups.length.toLocaleString()} of{" "}
+                {groups.length.toLocaleString()} compatible group
+                {groups.length === 1 ? "" : "s"}.
+              </p>
+            )}
             {visibleGroups.length === 0 ? (
-              <div className="rounded-lg border border-dashed p-8 text-center text-xs text-muted-foreground">
-                No compatible duplicate groups match &ldquo;{search}&rdquo;.
+              <div className="rounded-xl border border-dashed border-border/80 bg-muted/20 px-4 py-8 text-center text-xs text-muted-foreground">
+                <p>No compatible duplicate groups match your filters.</p>
+                {(search || matchFilter !== "all") && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    className="mt-3"
+                    onClick={() => {
+                      setSearch("");
+                      setMatchFilter("all");
+                      setTablePage(1);
+                    }}
+                  >
+                    Clear filters
+                  </Button>
+                )}
               </div>
             ) : (
-              visibleGroups.map((group) => {
+              pagedGroups.map((group) => {
                 const expanded = expandedKeys.has(group.key);
                 const selectedIds = new Set(
                   selections[group.key] ?? group.records.map((r) => r.id)
@@ -647,14 +811,19 @@ export function DuplicateManagementView({
                   <div
                     key={group.key}
                     className={cn(
-                      "overflow-hidden rounded-lg border transition-colors",
+                      "overflow-hidden rounded-xl border shadow-xs transition-all duration-200 ease-out hover:shadow-sm",
                       bulkSelectedKeys.has(group.key)
                         ? "border-primary/40 bg-primary/[0.02]"
-                        : "bg-card"
+                        : "border-border/70 bg-card hover:border-primary/25"
                     )}
                   >
                     {/* Main Group Row */}
-                    <div className="flex flex-wrap items-center gap-3 p-3.5">
+                    <div
+                      className={cn(
+                        "flex flex-wrap items-center gap-3",
+                        tablePrefs.density === "compact" ? "p-2" : "p-3"
+                      )}
+                    >
                       <input
                         type="checkbox"
                         checked={bulkSelectedKeys.has(group.key)}
@@ -686,7 +855,10 @@ export function DuplicateManagementView({
                       {/* Card Identity */}
                       <div className="min-w-0 flex-1 space-y-1">
                         <div className="flex flex-wrap items-center gap-2">
-                          <p className="truncate text-sm font-semibold">
+                          <p
+                            className="break-words text-sm font-semibold"
+                            title={group.cardName}
+                          >
                             {group.cardName}
                           </p>
                           <Badge
@@ -703,7 +875,7 @@ export function DuplicateManagementView({
                             </Badge>
                           )}
                         </div>
-                        <p className="truncate text-xs text-muted-foreground">
+                        <p className="break-words text-xs text-muted-foreground">
                           {[
                             group.setName,
                             group.cardNumber ? `#${group.cardNumber}` : null,
@@ -728,11 +900,13 @@ export function DuplicateManagementView({
                               ? `/${group.recordCount}`
                               : ""}
                           </p>
-                          <p className="text-[11px] text-muted-foreground">Records</p>
+                          <p className="text-[11px] text-muted-foreground">
+                            Row{group.recordCount === 1 ? "" : "s"}
+                          </p>
                         </div>
                         <div className="text-center">
                           <p className="font-semibold tabular-nums">{selectedQty}</p>
-                          <p className="text-[11px] text-muted-foreground">Combined Qty</p>
+                          <p className="text-[11px] text-muted-foreground">Qty</p>
                         </div>
                         <div className="text-center">
                           <p className="font-semibold tabular-nums">
@@ -884,6 +1058,18 @@ export function DuplicateManagementView({
                 );
               })
             )}
+            <TablePagination
+              page={safePage}
+              pageCount={pageCount}
+              pageSize={tablePrefs.pageSize}
+              total={visibleGroups.length}
+              onPageChange={setTablePage}
+              onPageSizeChange={(size) => {
+                tablePrefs.setPageSize(size);
+                setTablePage(1);
+              }}
+              pageSizeOptions={[5, 10, 25, 50]}
+            />
           </CardContent>
         </Card>
       )}

@@ -54,7 +54,7 @@ export function PricingSection({
             <div className="mt-6 flex justify-center">
               <Link
                 href="/settings?section=billing"
-                className="inline-flex h-10 items-center justify-center rounded-full border border-white/15 bg-white/[0.04] px-5 text-sm font-normal text-zinc-200 transition-colors hover:border-white/30 hover:bg-white/[0.08] hover:text-white"
+                className="inline-flex h-10 items-center justify-center rounded-full border border-white/15 bg-white/[0.04] px-5 text-sm font-normal text-zinc-200 transition-colors hover:border-white/30 hover:bg-white/[0.08] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70 focus-visible:ring-offset-2 focus-visible:ring-offset-black"
               >
                 Manage Billing
               </Link>
@@ -104,7 +104,7 @@ export function PricingSection({
                     </span>
                     <span className="text-sm text-zinc-500">/mo</span>
                   </p>
-                  <p className="mt-1.5 break-words text-xs text-zinc-500">
+                  <p className="mt-1.5 break-words text-xs text-zinc-400">
                     or{" "}
                     <span className="text-zinc-300">
                       ${plan.annualMonthlyPrice.toFixed(2)}/mo
@@ -125,7 +125,7 @@ export function PricingSection({
                   <Link
                     href={action.href}
                     className={cn(
-                      "mt-6 inline-flex h-11 items-center justify-center gap-2 rounded-full px-5 text-sm font-medium transition-all",
+                      "mt-6 inline-flex h-11 items-center justify-center gap-2 rounded-full px-5 text-sm font-medium transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70 focus-visible:ring-offset-2 focus-visible:ring-offset-black",
                       plan.popular
                         ? "bg-white text-black hover:bg-zinc-200"
                         : "border border-white/15 bg-white/[0.04] text-white hover:border-white/30 hover:bg-white/[0.08]"

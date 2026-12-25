@@ -6,6 +6,7 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import type { InventoryLocationRecord } from "@/lib/inventory/helpers";
 import { LocationsWorkspace } from "@/components/inventory/locations-workspace";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { PageLoadingSkeleton } from "@/components/shared/loading-skeleton";
 
 export const metadata = { title: "Inventory Locations" };
 
@@ -69,13 +70,7 @@ async function LocationsContent() {
 
 export default function LocationsPage() {
   return (
-    <Suspense
-      fallback={
-        <div className="py-12 text-center text-sm text-muted-foreground">
-          Loading locations...
-        </div>
-      }
-    >
+    <Suspense fallback={<PageLoadingSkeleton cards={2} />}>
       <LocationsContent />
     </Suspense>
   );

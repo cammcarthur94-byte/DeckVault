@@ -4,6 +4,7 @@ import { AlertTriangle } from "lucide-react";
 import { getTenantContext } from "@/lib/tenant/context";
 import { ListingStudio } from "@/components/listings/listing-studio";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { PageLoadingSkeleton } from "@/components/shared/loading-skeleton";
 
 export const metadata = { title: "Listing Studio" };
 
@@ -47,13 +48,7 @@ export default function ListingStudioPage({
   searchParams: Promise<{ sessionId?: string; ids?: string }>;
 }) {
   return (
-    <Suspense
-      fallback={
-        <div className="py-12 text-center text-sm text-muted-foreground">
-          Loading Listing Studio...
-        </div>
-      }
-    >
+    <Suspense fallback={<PageLoadingSkeleton cards={3} />}>
       <ListingStudioContent searchParams={searchParams} />
     </Suspense>
   );

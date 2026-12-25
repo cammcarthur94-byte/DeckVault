@@ -40,6 +40,7 @@ function makeExtraction(
 }
 
 const ORIGINAL_GEMINI_KEY = process.env.GEMINI_API_KEY;
+const ORIGINAL_OPENAI_KEY = process.env.OPENAI_API_KEY;
 
 beforeEach(() => {
   process.env.GEMINI_API_KEY = "test-gemini-key";
@@ -50,6 +51,11 @@ afterEach(() => {
     delete process.env.GEMINI_API_KEY;
   } else {
     process.env.GEMINI_API_KEY = ORIGINAL_GEMINI_KEY;
+  }
+  if (ORIGINAL_OPENAI_KEY === undefined) {
+    delete process.env.OPENAI_API_KEY;
+  } else {
+    process.env.OPENAI_API_KEY = ORIGINAL_OPENAI_KEY;
   }
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -169,6 +175,51 @@ describe("Gemini retry failures", () => {
     const decision = evaluateRecognitionDecision(extraction, [], "none");
     expect(decision.status).toBe("failed");
     expect(decision.diagnosticReason).toBe("Vision timeout");
+  });
+});
+
+describe("OpenAI Vision fallback usage", () => {
+  it("returns API call count and token usage from the OpenAI response", async () => {
+    delete process.env.GEMINI_API_KEY;
+    process.env.OPENAI_API_KEY = "test-openai-key";
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  gameSlug: "mtg",
+                  cardName: "Lightning Bolt",
+                  cardNumber: "146",
+                  setName: "Foundations",
+                  setCode: "FDN",
+                  language: "en",
+                  uncertainFields: [],
+                  identifierLines: [],
+                  isGraded: false,
+                  isAdequateForCondition: true,
+                  conditionEstimate: "near_mint",
+                }),
+              },
+            },
+          ],
+          usage: { prompt_tokens: 321, completion_tokens: 45 },
+        }),
+        { status: 200 }
+      )
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const extraction = await extractCardWithVision({
+      frontImageBase64: Buffer.from("fake-card").toString("base64"),
+      frontMimeType: "image/jpeg",
+    });
+
+    expect(extraction.provider).toBe("openai");
+    expect(extraction.cardName).toBe("Lightning Bolt");
+    expect(extraction.apiCalls).toBe(1);
+    expect(extraction.usage).toEqual({ inputTokens: 321, outputTokens: 45 });
   });
 });
 

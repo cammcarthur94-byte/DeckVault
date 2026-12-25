@@ -157,18 +157,14 @@ export function HelpWorkspace({
     <div className="space-y-4">
       <PageHeader
         title="Help & Support"
-        description={`${businessName} · Search guidance for scanning, inventory, selling, and workspace setup, or open the existing documentation.`}
-        breadcrumbs={[
-          { label: "Dashboard", href: "/dashboard" },
-          { label: "Help & Support" },
-        ]}
+        description={`${businessName} · Find guides for scanning, inventory, selling, and workspace setup.`}
       />
 
       <Card className="shadow-xs">
         <CardContent className="space-y-2 p-3">
           <div className="flex items-center gap-1.5">
             <CheckCircle2 className="h-3.5 w-3.5 text-primary" />
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+            <h3 className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
               Getting started
             </h3>
           </div>
@@ -182,7 +178,7 @@ export function HelpWorkspace({
               <Link
                 key={href}
                 href={href}
-                className="flex items-center justify-between gap-2 rounded-md border px-2.5 py-2 font-medium hover:bg-muted/40"
+                className="flex items-center justify-between gap-2 rounded-xl bg-muted/40 px-3 py-2.5 font-medium transition-colors duration-150 hover:bg-muted hover:text-primary"
               >
                 {label}
                 <ArrowUpRight className="h-3 w-3 shrink-0 text-muted-foreground" />
@@ -223,7 +219,7 @@ export function HelpWorkspace({
               type="button"
               onClick={() => setCategory("all")}
               aria-pressed={category === "all"}
-              className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+              className={`rounded-full border px-3 py-1.5 text-[11px] font-medium transition-colors duration-150 ${
                 category === "all"
                   ? "border-primary bg-primary text-primary-foreground"
                   : "bg-background text-muted-foreground hover:bg-muted hover:text-foreground"
@@ -237,7 +233,7 @@ export function HelpWorkspace({
                 type="button"
                 onClick={() => setCategory(cat)}
                 aria-pressed={category === cat}
-                className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                className={`rounded-full border px-3 py-1.5 text-[11px] font-medium transition-colors duration-150 ${
                   category === cat
                     ? "border-primary bg-primary text-primary-foreground"
                     : "bg-background text-muted-foreground hover:bg-muted hover:text-foreground"
@@ -266,7 +262,7 @@ export function HelpWorkspace({
         <section aria-label="Documentation" className="space-y-2">
           <div className="flex items-center gap-1.5">
             <BookOpen className="h-3.5 w-3.5 text-muted-foreground" />
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+            <h3 className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
               Existing Documentation
             </h3>
           </div>
@@ -300,7 +296,7 @@ export function HelpWorkspace({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1.5">
             <LifeBuoy className="h-3.5 w-3.5 text-muted-foreground" />
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+            <h3 className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
               Help Topics & Troubleshooting
             </h3>
           </div>

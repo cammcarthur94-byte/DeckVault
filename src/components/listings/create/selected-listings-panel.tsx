@@ -164,7 +164,7 @@ export function SelectedListingsPanel({
     <section
       id="review-publish-panel"
       aria-labelledby="step-review-heading"
-      className="rounded-xl border bg-card shadow-sm"
+      className="overflow-hidden rounded-xl bg-card shadow-xs"
     >
       {/* Header */}
       <div className="border-b px-4 py-3">
@@ -175,7 +175,7 @@ export function SelectedListingsPanel({
             </span>
             <h3
               id="step-review-heading"
-              className="text-sm font-semibold tracking-tight sm:text-base"
+              className="text-sm font-semibold tracking-tight"
             >
               Review &amp; Publish
             </h3>
@@ -451,7 +451,7 @@ export function SelectedListingsPanel({
                   return (
                     <div
                       key={item.id}
-                      className="rounded-lg border bg-background p-2"
+                      className="rounded-xl border bg-background p-2"
                     >
                       <div className="flex items-start gap-2">
                         <ListingCardImage
@@ -708,7 +708,7 @@ export function SelectedListingsPanel({
                   <button
                     type="button"
                     onClick={() => setShowAllSelected((v) => !v)}
-                    className="w-full rounded-lg border border-dashed px-2.5 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                    className="w-full rounded-xl border border-dashed px-2.5 py-2 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground"
                   >
                     {showAllSelected
                       ? "Show fewer selected cards"
@@ -740,7 +740,7 @@ export function SelectedListingsPanel({
             </button>
 
             {showBulkPricing && (
-              <div className="mt-2.5 space-y-3 rounded-lg border bg-muted/30 p-3">
+              <div className="mt-2.5 space-y-3 rounded-xl border bg-muted/30 p-3">
                 {/* Listing template */}
                 <div className="space-y-1">
                   <label
@@ -753,7 +753,7 @@ export function SelectedListingsPanel({
                     id="listing-template-select"
                     value={templateId}
                     onChange={(e) => onTemplateChange(e.target.value)}
-                    className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs outline-none focus-visible:border-ring"
+                    className="h-8 w-full rounded-lg border border-input bg-background px-2 text-xs outline-none focus-visible:border-ring"
                   >
                     <option value="auto">Auto — best match per card</option>
                     {templates.map((tpl) => (
@@ -775,7 +775,7 @@ export function SelectedListingsPanel({
                     onChange={(e) =>
                       setBulkStrategy(e.target.value as StudioPricingStrategy)
                     }
-                    className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs outline-none focus-visible:border-ring"
+                    className="h-8 w-full rounded-lg border border-input bg-background px-2 text-xs outline-none focus-visible:border-ring"
                   >
                     {(
                       Object.entries(STUDIO_PRICING_STRATEGY_LABELS) as Array<
@@ -813,7 +813,7 @@ export function SelectedListingsPanel({
                         setBulkRound(e.target.value as "none" | "99" | "95")
                       }
                       className={cn(
-                        "h-8 rounded-md border border-input bg-background px-2 text-xs outline-none focus-visible:border-ring",
+                        "h-8 rounded-lg border border-input bg-background px-2 text-xs outline-none focus-visible:border-ring",
                         bulkStrategy === "match_market" && "col-span-2"
                       )}
                     >
@@ -913,7 +913,7 @@ export function SelectedListingsPanel({
                       {outcomes.map((outcome, idx) => (
                         <li
                           key={`${outcome.connectionId}-${outcome.inventoryItemId}-${idx}`}
-                          className="flex items-start gap-2 rounded-lg border bg-background p-2 text-[11px]"
+                          className="flex items-start gap-2 rounded-xl border bg-background p-2 text-[11px]"
                         >
                           {outcome.status === "failed" ? (
                             <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-destructive" />

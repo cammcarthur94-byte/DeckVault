@@ -36,12 +36,12 @@ function simpleStatus(health: DashboardMarketplaceHealthItem["healthStatus"]): {
 
 export function MarketplaceHealthSection({ accounts, onRunDiagnostics }: MarketplaceHealthSectionProps) {
   return (
-    <Card className="shadow-xs gap-2.5 py-3">
-      <CardHeader className="flex flex-row items-center justify-between gap-2 px-3 pb-0">
+    <Card className="shadow-xs gap-2.5 py-3 h-full">
+      <CardHeader className="flex flex-row items-center justify-between gap-2 px-4 pb-0">
         <div>
           <CardTitle className="text-sm font-semibold">Marketplace Status</CardTitle>
           <CardDescription className="text-xs">
-            One line per connected account.
+            Account connection and latest data sync.
           </CardDescription>
         </div>
         <Link href="/marketplaces" className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline">
@@ -50,9 +50,9 @@ export function MarketplaceHealthSection({ accounts, onRunDiagnostics }: Marketp
         </Link>
       </CardHeader>
 
-      <CardContent className="px-3 pt-0">
+      <CardContent className="px-4 pt-0">
         {accounts.length === 0 ? (
-          <div className="flex flex-col items-center justify-center rounded-lg border border-dashed bg-muted/15 px-4 py-6 text-center">
+          <div className="flex flex-col items-center justify-center rounded-xl bg-muted/30 px-4 py-6 text-center">
             <Store className="h-4 w-4 text-muted-foreground" />
             <p className="mt-2 text-xs font-medium">No marketplaces connected</p>
             <Button size="xs" variant="outline" className="mt-3" nativeButton={false} render={<Link href="/marketplaces" />}>
@@ -61,39 +61,61 @@ export function MarketplaceHealthSection({ accounts, onRunDiagnostics }: Marketp
             </Button>
           </div>
         ) : (
-          <div className="divide-y">
+          <div>
             {accounts.map((acct) => {
               const status = simpleStatus(acct.healthStatus);
+              const neverSynced = !acct.lastSyncedAt;
+              const syncText = neverSynced ? "Not synced yet" : formatRelativeSync(acct.lastSyncedAt);
               return (
-                <div key={acct.connectionId} className="flex items-center justify-between gap-2.5 py-2 first:pt-0 last:pb-0">
+                <div
+                  key={acct.connectionId}
+                  className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border-b border-border/60 px-1 py-2.5 transition-colors duration-150 first:pt-1 last:border-b-0 last:pb-1 hover:bg-muted/30"
+                >
                   <div className="flex min-w-0 items-center gap-2.5">
                     <MarketplaceIcon provider={asProvider(acct.provider)} size="sm" />
                     <div className="min-w-0">
-                      <p className="truncate text-xs font-semibold">
+                      <p className="break-words text-xs font-semibold leading-snug">
                         {getProviderDisplayName(acct.provider)}
                         <span className="ml-1.5 font-normal text-muted-foreground">
                           {acct.accountLabel}
                         </span>
                       </p>
-                      <p className="truncate text-[11px] text-muted-foreground">
-                        {formatRelativeSync(acct.lastSyncedAt)}
+                      <p
+                        className={cn(
+                          "break-words text-[11px]",
+                          neverSynced &&
+                            acct.healthStatus === "connected"
+                            ? "text-amber-700 dark:text-amber-400"
+                            : "text-muted-foreground"
+                        )}
+                      >
+                        {neverSynced ? "Sync: " : ""}
+                        {syncText}
                       </p>
                     </div>
                   </div>
                   <div className="flex shrink-0 items-center gap-2">
-                    <span className={cn("inline-flex items-center gap-1.5 text-[11px] font-medium", status.text)}>
+                    <span
+                      className={cn(
+                        "inline-flex items-center gap-1.5 text-[11px] font-medium",
+                        status.text
+                      )}
+                      title="Connection status: shows whether the account sign-in is valid"
+                    >
                       <span className={cn("h-1.5 w-1.5 rounded-full", status.dot)} />
                       {status.label}
                     </span>
                     <Button
                       type="button"
-                      size="icon-xs"
-                      variant="ghost"
+                      size="xs"
+                      variant="outline"
                       onClick={() => onRunDiagnostics(acct)}
                       aria-label={`Run diagnostics for ${acct.accountLabel}`}
                       title="Run diagnostics"
+                      className="h-6 gap-1 px-2 text-[10px]"
                     >
-                      <Stethoscope className="h-3.5 w-3.5 text-muted-foreground hover:text-foreground" />
+                      <Stethoscope className="h-3 w-3" />
+                      Diagnose
                     </Button>
                   </div>
                 </div>

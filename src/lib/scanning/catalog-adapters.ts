@@ -13,6 +13,8 @@ import {
   searchTcgcsv,
 } from "@/lib/scanning/tcgcsv";
 import { searchSportsCatalog } from "@/lib/scanning/sports-catalog";
+import { getGameDefinition } from "@/lib/scanning/game-registry";
+import type { SupportedGameSlug } from "@/lib/config/games";
 
 export interface CatalogSearchParams {
   gameSlug: string;
@@ -610,6 +612,7 @@ function mapScryfallCard(
     rarity: c.rarity ?? null,
     raritySymbol: null,
     language: c.lang ?? "en",
+    language_source: c.lang ? "provider_verified" : "provider_default",
     printing: printingTags.length > 0 ? printingTags.join(", ") : "standard",
     finish: selectedFinish,
     edition: null,
@@ -1246,8 +1249,13 @@ async function searchPokemonTcgdex(
   params: CatalogSearchParams
 ): Promise<CatalogSearchResponse> {
   const supportedDexLangs = new Set(["en", "ja", "fr", "de", "es", "it", "pt"]);
-  const requestedLang = (params.language ?? "en").toLowerCase();
+  const requestedRaw = (params.language ?? "").trim().toLowerCase();
+  const requestedLang = requestedRaw || "en";
   const lang = supportedDexLangs.has(requestedLang) ? requestedLang : "en";
+  const languageSource: "provider_verified" | "provider_default" =
+    requestedRaw && supportedDexLangs.has(requestedRaw)
+      ? "provider_verified"
+      : "provider_default";
   const page = Math.max(1, params.page ?? 1);
   const limit = Math.min(50, Math.max(1, params.limit ?? 12));
   const numOnly = params.cardNumber
@@ -1460,6 +1468,7 @@ async function searchPokemonTcgdex(
       rarity: cleanRarity,
       raritySymbol: null,
       language: lang,
+      language_source: languageSource,
       printing: inferTcgdexPrinting(cleanRarity),
       finish,
       edition,
@@ -1714,6 +1723,7 @@ async function searchPokemonTcg(
       rarity: c.rarity ?? null,
       raritySymbol: null,
       language: "en",
+      language_source: "provider_default",
       printing: c.rarity?.toLowerCase().includes("illustration")
         ? "alt_art"
         : c.rarity?.toLowerCase().includes("promo")
@@ -1913,8 +1923,9 @@ async function searchYugioh(
         if (!matchesFinishFilter([finish], finish, params.finish)) continue;
       }
 
+      const setCodeLang = extractYugiohLanguageFromSetCode(s.set_code);
       const detectedSetLang =
-        extractYugiohLanguageFromSetCode(s.set_code) ??
+        setCodeLang ??
         (params.language && params.language !== "all" ? params.language : "en");
 
       allResults.push({
@@ -1929,6 +1940,7 @@ async function searchYugioh(
         rarity: s.set_rarity || null,
         raritySymbol: null,
         language: detectedSetLang,
+        language_source: setCodeLang ? "provider_verified" : "provider_default",
         printing:
           (card.card_images?.length ?? 1) > 1 ? "multi_artwork" : "standard",
         finish,
@@ -2064,6 +2076,7 @@ async function searchDigimon(
         rarity: rarityVal,
         raritySymbol: null,
         language: "en",
+        language_source: "provider_default",
         printing: "standard",
         finish: "normal",
         edition: null,
@@ -2224,6 +2237,7 @@ async function searchLorcanaLorcast(
         rarity: c.rarity ? c.rarity.replace(/_/g, " ") : null,
         raritySymbol: null,
         language: c.lang ?? "en",
+        language_source: c.lang ? "provider_verified" : "provider_default",
         printing,
         finish,
         edition: null,
@@ -2368,6 +2382,7 @@ async function searchStarWarsUnlimited(
         rarity: c.Rarity ?? null,
         raritySymbol: null,
         language: "en",
+        language_source: "provider_default",
         printing,
         finish,
         edition: null,
@@ -2601,6 +2616,7 @@ async function searchOnePieceOptcg(
         rarity: c.rarity || null,
         raritySymbol: c.rarity || null,
         language: "en",
+        language_source: "provider_default",
         printing,
         finish: isFoilTier ? "foil" : "non-foil",
         edition: null,
@@ -2751,7 +2767,10 @@ async function searchRiftboundOpenRift(
       null;
     const setName = s?.name || setCode || "Riftbound";
     const cardNumber = p.publicCode || p.shortCode || null;
-    const language = (p.language || "en").toLowerCase();
+    const providerLanguage = (p.language || "").trim().toLowerCase();
+    const language = providerLanguage || "en";
+    const languageSource: "provider_verified" | "provider_default" =
+      providerLanguage ? "provider_verified" : "provider_default";
 
     if (numNeedle && cardNumber) {
       const queryNorm = normalizeTcgcsvNumber(params.cardNumber);
@@ -2806,6 +2825,7 @@ async function searchRiftboundOpenRift(
       rarity: p.rarity ?? null,
       raritySymbol: null,
       language,
+      language_source: languageSource,
       printing: printingTags.length > 0 ? printingTags.join(", ") : "standard",
       finish: resolvedFinish,
       edition: null,
@@ -3029,6 +3049,7 @@ async function searchFleshAndBloodGoAgain(
         rarity: rarityLabel,
         raritySymbol: p.rarity || null,
         language: "en",
+        language_source: "provider_default",
         printing: artVar || "standard",
         finish: finishLabel,
         edition: editionLabel,
@@ -3062,6 +3083,28 @@ async function searchFleshAndBloodGoAgain(
     pageSize: limit,
     hasMore: start + paged.length < totalCount,
   };
+}
+
+const CATALOG_ADAPTERS: Record<
+  SupportedGameSlug,
+  ((params: CatalogSearchParams) => Promise<CatalogSearchResponse>) | null
+> = {
+  pokemon: searchPokemonTcg,
+  mtg: searchScryfall,
+  yugioh: searchYugioh,
+  riftbound: searchRiftbound,
+  lorcana: searchLorcana,
+  "one-piece": searchOnePieceOptcg,
+  naruto: null,
+  "star-wars-unlimited": searchStarWarsUnlimited,
+  "flesh-and-blood": searchFleshAndBloodGoAgain,
+  digimon: searchDigimon,
+  "dragon-ball-super": searchDragonBallSuper,
+  sports: searchSportsCatalog,
+};
+
+export function hasCatalogAdapter(gameSlug: string): boolean {
+  return Boolean(CATALOG_ADAPTERS[gameSlug as SupportedGameSlug]);
 }
 
 export async function searchCatalogByGame(
@@ -3098,54 +3141,24 @@ export async function searchCatalogByGame(
   }
 
   const requestPromise = (async (): Promise<CatalogSearchResponse> => {
-    let response: CatalogSearchResponse;
-    switch (params.gameSlug) {
-      case "mtg":
-        response = await searchScryfall(params);
-        break;
-      case "pokemon":
-        response = await searchPokemonTcg(params);
-        break;
-      case "yugioh":
-        response = await searchYugioh(params);
-        break;
-      case "digimon":
-        response = await searchDigimon(params);
-        break;
-      case "lorcana":
-        response = await searchLorcana(params);
-        break;
-      case "star-wars-unlimited":
-        response = await searchStarWarsUnlimited(params);
-        break;
-      case "one-piece":
-        response = await searchOnePieceOptcg(params);
-        break;
-      case "riftbound":
-        response = await searchRiftbound(params);
-        break;
-      case "dragon-ball-super":
-        response = await searchDragonBallSuper(params);
-        break;
-      case "sports":
-        response = await searchSportsCatalog(params);
-        break;
-      case "flesh-and-blood":
-        response = await searchFleshAndBloodGoAgain(params);
-        break;
-      default:
-        return {
-          gameSlug: params.gameSlug,
-          provider: "unconfigured_adapter",
-          providerStatus: "not_connected",
-          cards: [],
-          totalCount: 0,
-          page: params.page ?? 1,
-          pageSize: params.limit ?? 12,
-          hasMore: false,
-          message: `No free commercially-permitted catalog API is configured for "${params.gameSlug}". Use manual recognition or review.`,
-        };
+    const adapter =
+      CATALOG_ADAPTERS[params.gameSlug as SupportedGameSlug] ?? null;
+    if (!adapter) {
+      const def = getGameDefinition(params.gameSlug);
+      const label = def?.label ?? params.gameSlug;
+      return {
+        gameSlug: params.gameSlug,
+        provider: "unconfigured_adapter",
+        providerStatus: "not_connected",
+        cards: [],
+        totalCount: 0,
+        page: params.page ?? 1,
+        pageSize: params.limit ?? 12,
+        hasMore: false,
+        message: `unconfigured_adapter: Manual selection required - auto-catalog not yet enabled for ${label}.`,
+      };
     }
+    const response = await adapter(params);
 
     if (response.providerStatus === "ok") {
       if (searchCache.size >= MAX_CACHE_ENTRIES) {

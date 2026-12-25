@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   ArrowDown,
@@ -12,11 +12,11 @@ import {
   ChevronLeft,
   ChevronRight,
   Columns3,
-  Copy,
   Download,
   Filter,
   GitMerge,
   History,
+  ImageOff,
   Layers,
   Loader2,
   MapPin,
@@ -69,14 +69,17 @@ import {
   getEffectivePrice,
 } from "@/lib/pricing/effective-price";
 import { StatusBadge } from "@/components/shared/status-badge";
+import { FxIndicator } from "@/components/shared/fx-indicator";
+import {
+  formatCurrencyValue,
+  formatWorkspaceMoney,
+  getFxRate,
+} from "@/lib/pricing/currency";
 import { TableEmptyRow } from "@/components/shared/table-empty-row";
 import { formatConditionLabel } from "@/components/scanning/types";
 import {
   DEFAULT_INVENTORY_LAYOUT,
   formatConditionText,
-  formatListingPriceSummary,
-  formatMoney,
-  formatOptionalMoney,
   getInventoryColumnDef,
   getListingPriceSummary,
   getRowListings,
@@ -183,6 +186,7 @@ interface InventoryBrowserProps {
   onSortChange: (next: InventorySortState) => void;
   layout: InventoryTableLayout;
   setLayout: React.Dispatch<React.SetStateAction<InventoryTableLayout>>;
+  baseCurrency: string;
   savedViews: SavedInventoryView[];
   onSaveView: (name: string) => void;
   onApplyView: (view: SavedInventoryView) => void;
@@ -271,6 +275,7 @@ export function InventoryBrowser({
   onSortChange,
   layout,
   setLayout,
+  baseCurrency,
   savedViews,
   onSaveView,
   onApplyView,
@@ -295,8 +300,63 @@ export function InventoryBrowser({
 }: InventoryBrowserProps) {
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [columnsOpen, setColumnsOpen] = useState(false);
-  const [saveViewOpen, setSaveViewOpen] = useState(false);
+  const [savedViewsOpen, setSavedViewsOpen] = useState(false);
   const [viewName, setViewName] = useState("");
+  const savedViewsRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!savedViewsOpen) return;
+    function handlePointerDown(event: PointerEvent) {
+      if (!savedViewsRef.current?.contains(event.target as Node)) {
+        setSavedViewsOpen(false);
+      }
+    }
+    window.addEventListener("pointerdown", handlePointerDown);
+    return () => window.removeEventListener("pointerdown", handlePointerDown);
+  }, [savedViewsOpen]);
+
+  /** Formats money in the workspace currency and marks converted amounts. */
+  function moneyParts(
+    value: number | null | undefined,
+    sourceCurrency: string | null | undefined
+  ) {
+    if (value === null || value === undefined || !Number.isFinite(value)) {
+      return { text: "—", converted: false, fromCurrency: null as string | null };
+    }
+    const fx = formatWorkspaceMoney(value, {
+      workspaceCurrency: baseCurrency,
+      sourceCurrency,
+    });
+    if (fx.converted && fx.fromCurrency) {
+      return {
+        text: fx.text,
+        converted: true,
+        fromCurrency: fx.fromCurrency,
+      };
+    }
+    if (!fx.converted && sourceCurrency) {
+      // Unknown FX rate: show the stored value in its own currency.
+      const rate = getFxRate(sourceCurrency, baseCurrency);
+      if (rate === null) {
+        return {
+          text: formatCurrencyValue(value, sourceCurrency),
+          converted: false,
+          fromCurrency: null as string | null,
+        };
+      }
+    }
+    return { text: fx.text, converted: false, fromCurrency: null as string | null };
+  }
+
+  function moneyText(
+    value: number | null | undefined,
+    sourceCurrency: string | null | undefined
+  ): string {
+    const parts = moneyParts(value, sourceCurrency);
+    return parts.converted && parts.fromCurrency
+      ? `${parts.text} ≈${parts.fromCurrency}`
+      : parts.text;
+  }
 
   // Inline quick edit
   const [quickEditId, setQuickEditId] = useState<string | null>(null);
@@ -626,7 +686,7 @@ export function InventoryBrowser({
       setCostEditId(null);
       onInfo(
         parsed !== null
-          ? `Updated cost basis for ${row.sku} to ${formatMoney(parsed, row.currency)}.`
+          ? `Updated cost basis for ${row.sku} to ${moneyText(parsed, row.currency)}.`
           : `Cleared cost basis for ${row.sku}.`
       );
       await onRefresh();
@@ -635,13 +695,12 @@ export function InventoryBrowser({
     }
   }
 
-  function handleSaveView(e: React.FormEvent) {
-    e.preventDefault();
+  function handleSaveView() {
     const name = viewName.trim();
     if (!name) return;
     onSaveView(name);
     setViewName("");
-    setSaveViewOpen(false);
+    setSavedViewsOpen(false);
   }
 
   const activeChips = useMemo(() => {
@@ -871,25 +930,44 @@ export function InventoryBrowser({
 
   function renderListingPriceCell(row: InventoryRow) {
     const summary = getListingPriceSummary(row);
-    const lines = formatListingPriceSummary(summary);
     if (summary.source === "none") {
       return <span className="text-xs text-muted-foreground">Not set</span>;
     }
     const isRange = summary.entries.some((entry) => entry.min !== entry.max);
     const multipleCurrencies = summary.entries.length > 1;
+    // Listing prices are stored per currency. Show them in the workspace currency.
+    const lines = summary.entries.map((entry) => {
+      const min = moneyParts(entry.min, entry.currency);
+      const max = moneyParts(entry.max, entry.currency);
+      const text = entry.min === entry.max ? min.text : `${min.text} – ${max.text}`;
+      return {
+        key: `${entry.currency}-${entry.min}-${entry.max}`,
+        converted: min.converted,
+        fromCurrency: min.fromCurrency,
+        node: (
+          <>
+            {text}
+            {min.converted && min.fromCurrency && (
+              <FxIndicator from={min.fromCurrency} to={baseCurrency} />
+            )}
+          </>
+        ),
+      };
+    });
+    const anyConverted = lines.some((line) => line.converted);
     return (
       <div className="flex flex-col items-end gap-0.5">
         {lines.slice(0, 2).map((line) => (
           <span
-            key={line}
+            key={line.key}
             className="whitespace-nowrap font-medium tabular-nums text-foreground"
           >
-            {line}
+            {line.node}
           </span>
         ))}
         {lines.length > 2 && (
           <span className="text-[10px] text-muted-foreground">
-            +{lines.length - 2} more currencies
+            +{lines.length - 2} more
           </span>
         )}
         <span className="whitespace-nowrap text-[10px] text-muted-foreground">
@@ -898,8 +976,12 @@ export function InventoryBrowser({
             : isRange
               ? "Price range"
               : multipleCurrencies
-                ? "By currency"
-                : "Listed price"}
+                ? anyConverted
+                  ? "Converted"
+                  : "By currency"
+                : anyConverted
+                  ? "Converted"
+                  : "Listed price"}
         </span>
       </div>
     );
@@ -921,7 +1003,7 @@ export function InventoryBrowser({
     const listings = getRowListings(row);
     const marketEstimate =
       effectivePrice(row) !== null
-        ? formatOptionalMoney(effectivePrice(row), row.currency)
+        ? moneyText(effectivePrice(row), row.currency)
         : PRICE_UNAVAILABLE_LABEL;
     return (
       <div className="grid gap-3 md:grid-cols-2">
@@ -1008,7 +1090,13 @@ export function InventoryBrowser({
                     </span>
                     <span className="shrink-0 text-right">
                       <span className="block font-medium tabular-nums">
-                        {formatOptionalMoney(listing.listing_price, listing.currency)}
+                        {moneyText(
+                          listing.listing_price === null ||
+                            listing.listing_price === undefined
+                            ? null
+                            : Number(listing.listing_price),
+                          listing.currency || row.currency
+                        )}
                       </span>
                       <span className="block text-[11px] capitalize text-muted-foreground">
                         {(listing.status || "unknown").replace(/_/g, " ")} · Qty{" "}
@@ -1194,7 +1282,7 @@ export function InventoryBrowser({
               <span className="whitespace-nowrap text-[10px] text-muted-foreground">
                 Market:{" "}
                 {effectivePrice(row) !== null
-                  ? formatOptionalMoney(effectivePrice(row), row.currency)
+                  ? moneyText(effectivePrice(row), row.currency)
                   : PRICE_UNAVAILABLE_LABEL}
               </span>
             </div>
@@ -1276,20 +1364,31 @@ export function InventoryBrowser({
             className="group/cost inline-flex flex-col items-end rounded px-1.5 py-0.5 -mr-1.5 text-right transition-colors hover:bg-muted focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             {row.acquisition_cost !== null ? (
-              <>
-                <span className="whitespace-nowrap font-medium tabular-nums text-foreground">
-                  {formatMoney(Number(row.acquisition_cost), row.currency)}
-                </span>
-                {row.quantity > 1 && (
-                  <span className="whitespace-nowrap text-[10px] tabular-nums text-muted-foreground">
-                    Total:{" "}
-                    {formatMoney(
-                      Number(row.acquisition_cost) * row.quantity,
-                      row.currency
+              (() => {
+                const unit = moneyParts(row.acquisition_cost, row.currency);
+                const total = moneyParts(
+                  Number(row.acquisition_cost) * row.quantity,
+                  row.currency
+                );
+                return (
+                  <>
+                    <span className="whitespace-nowrap font-medium tabular-nums text-foreground">
+                      {unit.text}
+                      {unit.converted && unit.fromCurrency && (
+                        <FxIndicator from={unit.fromCurrency} to={baseCurrency} />
+                      )}
+                    </span>
+                    {row.quantity > 1 && (
+                      <span className="whitespace-nowrap text-[10px] tabular-nums text-muted-foreground">
+                        Total: {total.text}
+                        {total.converted && total.fromCurrency && (
+                          <FxIndicator from={total.fromCurrency} to={baseCurrency} />
+                        )}
+                      </span>
                     )}
-                  </span>
-                )}
-              </>
+                  </>
+                );
+              })()
             ) : (
               <span className="inline-flex items-center gap-1 whitespace-nowrap text-xs text-muted-foreground group-hover/cost:text-foreground">
                 Not set
@@ -1337,10 +1436,10 @@ export function InventoryBrowser({
             </Select>
           );
         }
-        if (allocations.length > 1) {
+        if (allocations.length > 0) {
           return (
             <span
-              className="inline-flex flex-col gap-0.5 font-mono text-[11px]"
+              className="flex flex-wrap items-center gap-1"
               title={allocations
                 .map(
                   (alloc) =>
@@ -1351,41 +1450,30 @@ export function InventoryBrowser({
               {allocations.slice(0, 2).map((alloc, index) => (
                 <span
                   key={`${alloc.location_id ?? "none"}-${index}`}
-                  className="inline-flex items-center gap-1 whitespace-nowrap"
+                  className="inline-flex items-center gap-0.5 whitespace-nowrap rounded-full bg-muted px-1.5 py-0.5 font-mono text-[10px] leading-none"
                 >
-                  <MapPin className="h-3 w-3 shrink-0 text-muted-foreground" />
-                  {alloc.location?.code || "Unassigned"}{" "}
+                  <MapPin className="h-2.5 w-2.5 shrink-0 text-muted-foreground" />
+                  {alloc.location?.code || "Unassigned"}
                   <span className="text-muted-foreground">
-                    ({alloc.quantity})
+                    ×{alloc.quantity}
                   </span>
                 </span>
               ))}
               {allocations.length > 2 && (
-                <span className="text-[10px] text-muted-foreground">
-                  +{allocations.length - 2} more
+                <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] leading-none text-muted-foreground">
+                  +{allocations.length - 2}
                 </span>
               )}
-            </span>
-          );
-        }
-        if (allocations.length === 1) {
-          return (
-            <span
-              className="inline-flex items-center gap-1 whitespace-nowrap font-mono text-[11px]"
-              title={allocations[0].location?.path}
-            >
-              <MapPin className="h-3 w-3 shrink-0 text-muted-foreground" />
-              {allocations[0].location?.code || "Unassigned"}
             </span>
           );
         }
         if (row.location) {
           return (
             <span
-              className="inline-flex items-center gap-1 whitespace-nowrap font-mono text-[11px]"
+              className="inline-flex items-center gap-0.5 whitespace-nowrap rounded-full bg-muted px-1.5 py-0.5 font-mono text-[10px] leading-none"
               title={row.location.path}
             >
-              <MapPin className="h-3 w-3 shrink-0 text-muted-foreground" />
+              <MapPin className="h-2.5 w-2.5 shrink-0 text-muted-foreground" />
               {row.location.code}
             </span>
           );
@@ -1407,11 +1495,11 @@ export function InventoryBrowser({
 
   return (
     <>
-      <Card className="shadow-xs">
-        <CardHeader className="space-y-2.5 pb-3">
+      <Card className="gap-0">
+        <CardHeader className="space-y-2.5 pb-3 pt-(--card-spacing)">
           {/* Primary filter bar */}
           <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-12">
-            <div className="relative sm:col-span-2 lg:col-span-3">
+            <div className="relative sm:col-span-2 lg:col-span-2">
               <Search className="absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted-foreground" />
               <Input
                 className="h-8 pl-8 pr-7 text-xs"
@@ -1526,7 +1614,7 @@ export function InventoryBrowser({
                 </SelectContent>
               </Select>
             </div>
-            <div className="flex items-center gap-1.5 lg:col-span-1 lg:justify-end">
+            <div className="flex items-center gap-1.5 lg:col-span-2 lg:justify-end">
               <Button
                 type="button"
                 size="sm"
@@ -1543,6 +1631,100 @@ export function InventoryBrowser({
                   </span>
                 )}
               </Button>
+              <div className="relative" ref={savedViewsRef}>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-8 whitespace-nowrap px-2 text-xs"
+                  aria-haspopup="menu"
+                  aria-expanded={savedViewsOpen}
+                  onClick={() => setSavedViewsOpen((open) => !open)}
+                >
+                  <Bookmark className="mr-1 h-3.5 w-3.5" />
+                  Saved Views
+                  <ChevronDown className="ml-1 h-3 w-3" />
+                </Button>
+                {savedViewsOpen && (
+                  <div
+                    role="menu"
+                    aria-label="Saved Views"
+                    className="animate-soft-panel-in absolute right-0 top-full z-50 mt-1 w-64 rounded-xl border border-border/60 bg-popover p-2 text-popover-foreground shadow-lg"
+                  >
+                    <p className="px-1 pb-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                      Saved Views
+                    </p>
+                    {savedViews.length > 0 ? (
+                      <div className="max-h-48 space-y-0.5 overflow-y-auto">
+                        {savedViews.map((view) => {
+                          const isActive = matchingSavedView?.id === view.id;
+                          return (
+                            <div
+                              key={view.id}
+                              className={`flex items-center justify-between gap-1 rounded-md px-1.5 py-1 hover:bg-accent/50 ${
+                                isActive ? "bg-primary/10" : ""
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onClick={() => {
+                                  onApplyView(view);
+                                  setSavedViewsOpen(false);
+                                }}
+                                className={`min-w-0 flex-1 truncate text-left text-xs font-medium hover:text-primary ${
+                                  isActive ? "text-primary" : ""
+                                }`}
+                                title="Apply saved view"
+                              >
+                                {view.name}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onDeleteView(view.id)}
+                                aria-label={`Delete saved view ${view.name}`}
+                                className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-destructive"
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <p className="px-1.5 pb-1 text-[11px] text-muted-foreground">
+                        No saved views yet. Save the current search and filters below.
+                      </p>
+                    )}
+                    <div className="mt-1.5 flex items-center gap-1 border-t pt-1.5">
+                      <input
+                        value={viewName}
+                        onChange={(e) => setViewName(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            handleSaveView();
+                          }
+                        }}
+                        maxLength={40}
+                        placeholder="Name this view…"
+                        aria-label="Saved view name"
+                        className="h-7 min-w-0 flex-1 rounded-md border bg-background px-2 text-[11px] shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      />
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={!viewName.trim()}
+                        onClick={handleSaveView}
+                      >
+                        <Save className="mr-1 h-3 w-3" />
+                        Save
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </div>
               <Button
                 type="button"
                 size="icon"
@@ -1559,7 +1741,7 @@ export function InventoryBrowser({
 
           {/* Advanced filters panel */}
           {advancedOpen && (
-            <div className="rounded-lg border bg-muted/20 p-3">
+            <div className="rounded-xl border border-border/70 bg-muted/20 p-3">
               <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
                 <div className="space-y-1">
                   <Label htmlFor="inv-filter-set" className="text-[11px]">
@@ -1858,56 +2040,6 @@ export function InventoryBrowser({
                 {quick.label}
               </button>
             ))}
-            <span className="mx-1 hidden h-4 w-px bg-border sm:inline-block" />
-            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
-              <Bookmark className="h-3 w-3" />
-              Saved views
-            </span>
-            {savedViews.length === 0 ? (
-              <span className="text-[11px] text-muted-foreground">
-                Save a search and filter combination for quick access.
-              </span>
-            ) : (
-              savedViews.map((view) => {
-                const isActive = matchingSavedView?.id === view.id;
-                return (
-                  <span
-                    key={view.id}
-                    className={`inline-flex items-center overflow-hidden rounded-full border text-[11px] ${
-                      isActive
-                        ? "border-primary/40 bg-primary/10 text-primary"
-                        : "bg-background text-muted-foreground"
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => onApplyView(view)}
-                      className="px-2 py-0.5 font-medium hover:text-foreground"
-                    >
-                      {view.name}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onDeleteView(view.id)}
-                      aria-label={`Delete saved view ${view.name}`}
-                      className="px-1 py-0.5 hover:text-destructive"
-                    >
-                      <X className="h-3 w-3" />
-                    </button>
-                  </span>
-                );
-              })
-            )}
-            <Button
-              type="button"
-              size="xs"
-              variant="outline"
-              className="h-6 text-[11px]"
-              onClick={() => setSaveViewOpen(true)}
-            >
-              <Save className="mr-1 h-3 w-3" />
-              Save current view
-            </Button>
             {activeFilters && (
               <Button
                 type="button"
@@ -1920,29 +2052,6 @@ export function InventoryBrowser({
                 Clear all filters
               </Button>
             )}
-            <div className="ml-auto flex items-center gap-1.5">
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="h-7 text-xs"
-                nativeButton={false}
-                render={<Link href="/inventory/cleanup" />}
-              >
-                Cleanup
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="h-7 text-xs"
-                nativeButton={false}
-                render={<Link href="/inventory/duplicates" />}
-              >
-                <Copy className="mr-1.5 h-3.5 w-3.5" />
-                Find Duplicates
-              </Button>
-            </div>
           </div>
 
           {/* Active filter chips */}
@@ -2071,7 +2180,7 @@ export function InventoryBrowser({
 
         <CardContent className="p-0">
           {/* Desktop table */}
-          <div className="hidden overflow-x-auto max-h-[70vh] overflow-y-auto md:block">
+          <div className="table-scroll hidden max-h-[70vh] overflow-y-auto md:block">
             <table
               className="w-full table-fixed border-separate border-spacing-0 text-xs"
               style={{ minWidth: tableMinWidth }}
@@ -2302,7 +2411,9 @@ export function InventoryBrowser({
                           className="h-12 w-9 shrink-0 rounded border object-cover"
                         />
                       ) : (
-                        <div className="h-12 w-9 shrink-0 rounded border bg-muted/70" />
+                        <div className="flex h-12 w-9 shrink-0 items-center justify-center rounded border bg-muted/70 text-muted-foreground">
+                          <ImageOff className="h-4 w-4" aria-hidden="true" />
+                        </div>
                       )}
                       <div className="min-w-0 flex-1">
                         <p className="truncate text-xs font-semibold" title={row.card_name}>
@@ -2336,20 +2447,28 @@ export function InventoryBrowser({
                       <div className="min-w-0">
                         <p className="text-muted-foreground">Listing price</p>
                         <p className="whitespace-nowrap font-medium tabular-nums">
-                          {formatListingPriceSummary(
-                            getListingPriceSummary(row)
-                          ).join(" · ")}
+                          {getListingPriceSummary(row).source === "none"
+                            ? "Not set"
+                            : getListingPriceSummary(row)
+                                .entries.map((entry) => {
+                                  const min = moneyParts(entry.min, entry.currency);
+                                  const max = moneyParts(entry.max, entry.currency);
+                                  return entry.min === entry.max
+                                    ? min.text
+                                    : `${min.text} – ${max.text}`;
+                                })
+                                .join(" · ")}
                         </p>
                       </div>
                       <div className="text-right">
                         <p className="text-muted-foreground">Market / Cost</p>
                         <p className="whitespace-nowrap tabular-nums">
                           {effectivePrice(row) !== null
-                            ? formatOptionalMoney(effectivePrice(row), row.currency)
+                            ? moneyText(effectivePrice(row), row.currency)
                             : PRICE_UNAVAILABLE_LABEL}
                         </p>
                         <p className="whitespace-nowrap tabular-nums text-muted-foreground">
-                          {formatOptionalMoney(row.acquisition_cost, row.currency)}
+                          {moneyText(row.acquisition_cost, row.currency)}
                         </p>
                       </div>
                     </div>
@@ -2503,53 +2622,6 @@ export function InventoryBrowser({
         </DialogContent>
       </Dialog>
 
-      {/* Save view dialog */}
-      <Dialog open={saveViewOpen} onOpenChange={setSaveViewOpen}>
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>Save Inventory View</DialogTitle>
-            <DialogDescription>
-              Save the current search, filters, and sort order for quick reuse.
-            </DialogDescription>
-          </DialogHeader>
-          <form onSubmit={handleSaveView} className="space-y-3">
-            <div className="space-y-1">
-              <Label htmlFor="inventory-view-name" className="text-xs">
-                View name
-              </Label>
-              <Input
-                id="inventory-view-name"
-                required
-                maxLength={40}
-                placeholder="e.g. Unlisted Pokemon stock"
-                value={viewName}
-                onChange={(e) => setViewName(e.target.value)}
-              />
-            </div>
-            <p className="text-[11px] text-muted-foreground">
-              Saves: search {filters.q.trim() ? `"${filters.q.trim()}"` : "(empty)"}
-              , game {gameItems[filters.game] ?? filters.game}, status{" "}
-              {STATUS_FILTER_ITEMS[filters.status] ?? filters.status}, location{" "}
-              {locationItems[filters.locationId] ?? filters.locationId}, sort{" "}
-              {sortItems[sort.key] ?? sort.key} ({sort.direction}), plus{" "}
-              {advancedFilterCount} advanced filter(s).
-            </p>
-            <DialogFooter>
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => setSaveViewOpen(false)}
-              >
-                Cancel
-              </Button>
-              <Button type="submit" disabled={!viewName.trim()}>
-                <Save className="mr-1.5 h-4 w-4" />
-                Save View
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
     </>
   );
 }

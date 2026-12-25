@@ -5,6 +5,7 @@ import { getTenantContext } from "@/lib/tenant/context";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { InventoryWorkspace } from "@/components/inventory/inventory-workspace";
 import { DEFAULT_USER_PREFERENCES } from "@/lib/settings/preferences";
+import type { InventoryMissingDataKey } from "@/lib/inventory/table";
 import { PageLoadingSkeleton } from "@/components/shared/loading-skeleton";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 
@@ -13,9 +14,11 @@ export const metadata = { title: "Inventory" };
 async function InventoryContent({
   initialDuplicatesOpen,
   initialSearch,
+  initialMissing,
 }: {
   initialDuplicatesOpen: boolean;
   initialSearch: string;
+  initialMissing: InventoryMissingDataKey[];
 }) {
   const tenant = await getTenantContext();
   if (tenant.status !== "ready" || !tenant.activeBusiness) {
@@ -53,6 +56,7 @@ async function InventoryContent({
       userId={tenant.user?.id ?? "anonymous"}
       initialDuplicatesOpen={initialDuplicatesOpen}
       initialSearch={initialSearch}
+      initialMissing={initialMissing}
     />
   );
 }
@@ -60,16 +64,23 @@ async function InventoryContent({
 async function InventoryPageContent({
   searchParams,
 }: {
-  searchParams: Promise<{ duplicates?: string; q?: string }>;
+  searchParams: Promise<{ duplicates?: string; q?: string; missing?: string }>;
 }) {
   const params = await searchParams;
   const initialDuplicatesOpen =
     params?.duplicates === "1" || params?.duplicates === "true";
   const initialSearch = (params?.q ?? "").trim();
+  const initialMissing = (params?.missing ?? "")
+    .split(",")
+    .map((value) => value.trim())
+    .filter((value): value is InventoryMissingDataKey =>
+      ["cost", "market", "listing", "location", "image"].includes(value)
+    );
   return (
     <InventoryContent
       initialDuplicatesOpen={initialDuplicatesOpen}
       initialSearch={initialSearch}
+      initialMissing={initialMissing}
     />
   );
 }
@@ -77,7 +88,7 @@ async function InventoryPageContent({
 export default function InventoryPage({
   searchParams,
 }: {
-  searchParams: Promise<{ duplicates?: string; q?: string }>;
+  searchParams: Promise<{ duplicates?: string; q?: string; missing?: string }>;
 }) {
   return (
     <Suspense fallback={<PageLoadingSkeleton cards={4} />}>

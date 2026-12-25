@@ -1,5 +1,6 @@
 import { Suspense } from "react";
 import { AuthForm } from "@/components/auth/auth-form";
+import { AuthLoadingFallback } from "@/components/auth/auth-loading-fallback";
 import { getPublicEnv } from "@/lib/config/env";
 
 export const metadata = {
@@ -31,13 +32,7 @@ export default function LoginPage({
   searchParams: Promise<{ next?: string }>;
 }) {
   return (
-    <Suspense
-      fallback={
-        <div className="min-h-screen flex items-center justify-center bg-muted/30 text-sm text-muted-foreground">
-          Loading sign-in workspace...
-        </div>
-      }
-    >
+    <Suspense fallback={<AuthLoadingFallback />}>
       <LoginContent searchParams={searchParams} />
     </Suspense>
   );

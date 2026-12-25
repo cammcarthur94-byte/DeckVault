@@ -12,7 +12,6 @@ import {
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
-  ScanLine,
   Sun,
 } from "lucide-react";
 import {
@@ -20,9 +19,14 @@ import {
   NAV_SECTION_ORDER,
   SIDEBAR_NAVIGATION,
   findActiveNavItem,
+  getBadgeActionHref,
   type NavBadgeKey,
   type NavSection,
 } from "@/lib/config/navigation";
+import { getRemainingBadgeCount } from "@/lib/navigation/badge-clearing";
+import {
+  useBadgeBaselines,
+} from "@/components/layout/use-badge-baselines";
 import type { TenantContext } from "@/types/database";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 import {
@@ -36,7 +40,6 @@ import { GlobalSearch } from "@/components/layout/global-search";
 import { QuickCreateMenu } from "@/components/layout/quick-create-menu";
 import { useTheme } from "@/components/shared/theme-provider";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import {
   DropdownMenu,
@@ -101,6 +104,7 @@ function SidebarContent({
   tenant,
   activeItemId,
   badges,
+  clearedBadges,
   collapsedSections,
   onToggleSection,
   collapsed = false,
@@ -110,6 +114,7 @@ function SidebarContent({
   tenant: TenantContext;
   activeItemId: string | null;
   badges: BadgeCounts;
+  clearedBadges: Partial<Record<NavBadgeKey, number>>;
   collapsedSections: Record<string, boolean>;
   onToggleSection: (section: NavSection) => void;
   collapsed?: boolean;
@@ -130,7 +135,7 @@ function SidebarContent({
           className="flex items-center gap-2.5 min-w-0"
           onClick={onNavigate}
         >
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground shadow-xs">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-primary text-primary-foreground shadow-xs">
             <Layers className="h-4 w-4" />
           </div>
           {!collapsed && (
@@ -149,7 +154,7 @@ function SidebarContent({
           <button
             type="button"
             onClick={onToggleCollapse}
-            className="hidden lg:inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground transition-colors"
+            className="hidden lg:inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground transition-colors duration-150 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
             title="Collapse sidebar"
             aria-label="Collapse sidebar"
           >
@@ -212,7 +217,7 @@ function SidebarContent({
                       : undefined
                   }
                   className={cn(
-                    "group/section flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
+                    "group/section flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-[10px] font-semibold uppercase tracking-wider transition-colors duration-150 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
                     sectionHasActive
                       ? "text-foreground"
                       : "text-muted-foreground/80"
@@ -252,66 +257,88 @@ function SidebarContent({
                   <div className="space-y-0.5 pt-0.5">
                     {items.map((item) => {
                       const isActive = activeItemId === item.id;
-                      const badgeCount = item.badgeKey
+                      const rawBadgeCount = item.badgeKey
                         ? badges[item.badgeKey] ?? 0
                         : 0;
+                      const badgeCount = item.badgeKey
+                        ? getRemainingBadgeCount(
+                            rawBadgeCount,
+                            clearedBadges[item.badgeKey]
+                          )
+                        : 0;
+                      const badgeHref =
+                        item.badgeKey && badgeCount > 0
+                          ? getBadgeActionHref(item.badgeKey)
+                          : null;
                       return (
-                        <Link
-                          key={item.id}
-                          href={item.href}
-                          title={
-                            collapsed
-                              ? `${item.label}${badgeCount > 0 ? ` (${badgeCount}${item.badgeTitle ? ` ${item.badgeTitle}` : ""})` : ""}`
-                              : undefined
-                          }
-                          onClick={onNavigate}
-                          tabIndex={sectionOpen ? undefined : -1}
-                          aria-hidden={sectionOpen ? undefined : true}
-                          aria-current={isActive ? "page" : undefined}
-                          className={cn(
-                            "group relative flex items-center rounded-md text-[13px] font-medium transition-all duration-150",
-                            collapsed
-                              ? "justify-center p-2"
-                              : "gap-2.5 px-2.5 py-1.5",
-                            isActive
-                              ? "bg-primary text-primary-foreground shadow-2xs"
-                              : "text-muted-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
-                          )}
-                        >
-                          <NavIcon
-                            name={item.icon}
+                        <div key={item.id} className="relative">
+                          <Link
+                            href={item.href}
+                            title={
+                              collapsed
+                                ? `${item.label}${badgeCount > 0 ? ` (${badgeCount}${item.badgeTitle ? ` ${item.badgeTitle}` : ""})` : ""}`
+                                : undefined
+                            }
+                            onClick={onNavigate}
+                            tabIndex={sectionOpen ? undefined : -1}
+                            aria-hidden={sectionOpen ? undefined : true}
+                            aria-current={isActive ? "page" : undefined}
                             className={cn(
-                              "h-4 w-4 shrink-0 transition-transform duration-150",
-                              !isActive && "group-hover:scale-105"
+                              "group relative flex items-center rounded-lg text-[13px] font-medium transition-all duration-200 ease-out",
+                              collapsed
+                                ? "justify-center p-2"
+                                : "gap-2.5 px-2.5 py-1.5",
+                              badgeCount > 0 && !collapsed && "pr-11",
+                              isActive
+                                ? "bg-primary text-primary-foreground shadow-2xs"
+                                : "text-muted-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
                             )}
-                          />
-                          {!collapsed && (
-                            <span className="truncate">{item.label}</span>
-                          )}
-                          {badgeCount > 0 && !collapsed && (
-                            <span
+                          >
+                            <NavIcon
+                              name={item.icon}
                               className={cn(
-                                "ml-auto min-w-5 rounded-full px-1.5 py-0.5 text-center text-[10px] font-semibold leading-none tabular-nums",
-                                isActive
-                                  ? "bg-primary-foreground/20 text-primary-foreground"
-                                  : "bg-amber-500/15 text-amber-800 dark:text-amber-200"
+                                "h-4 w-4 shrink-0 transition-transform duration-150",
+                                !isActive && "group-hover:scale-105"
                               )}
-                              title={`${badgeCount} ${item.badgeTitle ?? ""}`}
-                            >
-                              {formatBadgeCount(badgeCount)}
-                              <span className="sr-only">
-                                {" "}
-                                {item.badgeTitle}
-                              </span>
-                            </span>
-                          )}
-                          {badgeCount > 0 && collapsed && (
-                            <span
-                              className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-amber-500"
-                              title={`${badgeCount} ${item.badgeTitle ?? ""}`}
                             />
+                            {!collapsed && (
+                              <span className="truncate">{item.label}</span>
+                            )}
+                            {badgeCount > 0 && collapsed && (
+                              <span
+                                className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-amber-500"
+                                aria-hidden="true"
+                              />
+                            )}
+                          </Link>
+                          {badgeHref && (
+                            <Link
+                              href={badgeHref}
+                              onClick={onNavigate}
+                              tabIndex={sectionOpen ? undefined : -1}
+                              aria-hidden={sectionOpen ? undefined : true}
+                              title={`${badgeCount} ${item.badgeTitle ?? ""}. Open Action Center.`}
+                              aria-label={`Open Action Center: ${badgeCount} ${item.badgeTitle ?? "issues"}`}
+                              className={cn(
+                                "absolute top-1/2 z-10 -translate-y-1/2 rounded-full font-semibold leading-none tabular-nums transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                                collapsed
+                                  ? "right-0.5 h-4 w-4"
+                                  : "right-1.5 min-w-6 px-1.5 py-1 text-center text-[10px]",
+                                isActive
+                                  ? "bg-primary-foreground/20 text-primary-foreground hover:bg-primary-foreground/30"
+                                  : "bg-amber-500/15 text-amber-800 hover:bg-amber-500/25 dark:text-amber-200"
+                              )}
+                            >
+                              {collapsed ? (
+                                <span className="sr-only">
+                                  {badgeCount} {item.badgeTitle}
+                                </span>
+                              ) : (
+                                formatBadgeCount(badgeCount)
+                              )}
+                            </Link>
                           )}
-                        </Link>
+                        </div>
                       );
                     })}
                   </div>
@@ -328,7 +355,7 @@ function SidebarContent({
           <button
             type="button"
             onClick={onToggleCollapse}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground transition-colors"
+            className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-muted-foreground transition-colors duration-150 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
             title="Expand sidebar"
             aria-label="Expand sidebar"
           >
@@ -346,6 +373,9 @@ export function DashboardShell({ tenant, children }: DashboardShellProps) {
   const { resolvedTheme, toggleTheme } = useTheme();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [badges, setBadges] = useState<BadgeCounts>(ZERO_BADGES);
+  const { baselines: clearedBadges, syncBaselines } = useBadgeBaselines(
+    tenant.activeBusiness?.id
+  );
   const [collapsedSections, setCollapsedSections] = useState<
     Record<string, boolean>
   >(() => readCollapsedSections());
@@ -365,13 +395,15 @@ export function DashboardShell({ tenant, children }: DashboardShellProps) {
       .then((res) => (res.ok ? res.json() : null))
       .then((json) => {
         if (cancelled || !json?.badges) return;
-        setBadges({ ...ZERO_BADGES, ...json.badges });
+        const nextBadges = { ...ZERO_BADGES, ...json.badges } as BadgeCounts;
+        if (json.complete !== false) syncBaselines(nextBadges);
+        setBadges(nextBadges);
       })
       .catch(() => null);
     return () => {
       cancelled = true;
     };
-  }, [pathname, tenant.activeBusiness?.id]);
+  }, [pathname, tenant.activeBusiness?.id, syncBaselines]);
 
   // Open the target section when navigating to a new page inside a collapsed
   // section. Skip the initial mount so saved collapse preferences survive a
@@ -446,6 +478,7 @@ export function DashboardShell({ tenant, children }: DashboardShellProps) {
           tenant={tenant}
           activeItemId={activeItemId}
           badges={badges}
+          clearedBadges={clearedBadges}
           collapsedSections={collapsedSections}
           onToggleSection={handleToggleSection}
           collapsed={collapsed}
@@ -460,11 +493,11 @@ export function DashboardShell({ tenant, children }: DashboardShellProps) {
           collapsed ? "lg:pl-16" : "lg:pl-60"
         )}
       >
-        <header className="sticky top-0 z-20 flex h-14 items-center justify-between gap-3 border-b bg-background/90 px-4 backdrop-blur supports-[backdrop-filter]:bg-background/70 lg:px-6 print:hidden">
+        <header className="sticky top-0 z-20 flex h-14 items-center justify-between gap-3 border-b border-border/60 bg-background/85 px-4 shadow-[0_1px_0_rgba(15,23,42,0.02)] backdrop-blur-md supports-[backdrop-filter]:bg-background/70 lg:px-6 print:hidden">
           <div className="flex items-center gap-3 min-w-0">
             <Sheet open={mobileOpen} onOpenChange={setMobileOpen}>
               <SheetTrigger
-                className="inline-flex h-8 w-8 items-center justify-center rounded-md border bg-background hover:bg-accent lg:hidden"
+                className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-border/70 bg-background transition-colors duration-150 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring lg:hidden"
                 aria-label="Open navigation menu"
               >
                 <Menu className="h-4 w-4" />
@@ -477,6 +510,7 @@ export function DashboardShell({ tenant, children }: DashboardShellProps) {
                   tenant={tenant}
                   activeItemId={activeItemId}
                   badges={badges}
+                  clearedBadges={clearedBadges}
                   collapsedSections={collapsedSections}
                   onToggleSection={handleToggleSection}
                   onNavigate={() => setMobileOpen(false)}
@@ -484,19 +518,11 @@ export function DashboardShell({ tenant, children }: DashboardShellProps) {
               </SheetContent>
             </Sheet>
 
-            {/* Breadcrumb Header */}
-            <div className="flex items-center gap-1.5 min-w-0 text-sm">
-              {tenant.activeBusiness && (
-                <>
-                  <span className="hidden sm:inline truncate max-w-[160px] text-muted-foreground">
-                    {tenant.activeBusiness.name}
-                  </span>
-                  <ChevronRight className="hidden sm:inline h-3.5 w-3.5 text-muted-foreground/60 shrink-0" />
-                </>
-              )}
-              <h1 className="truncate font-semibold tracking-tight text-foreground">
-                {activeNav?.label ?? "DeckLedger"}
-              </h1>
+            {/* Workspace label. Page titles live in each page header. */}
+            <div className="flex min-w-0 items-center gap-2 text-sm">
+              <span className="truncate font-semibold tracking-tight text-foreground">
+                {tenant.activeBusiness?.name ?? "DeckLedger"}
+              </span>
             </div>
           </div>
 
@@ -504,22 +530,11 @@ export function DashboardShell({ tenant, children }: DashboardShellProps) {
             <GlobalSearch canMutate={canMutate} />
             <QuickCreateMenu canMutate={canMutate} />
 
-            {pathname !== "/scanning" && pathname !== "/dashboard" && (
-              <Button
-                size="sm"
-                className="hidden sm:inline-flex h-8 text-xs"
-                nativeButton={false}
-                render={<Link href="/scanning" />}
-              >
-                <ScanLine className="mr-1.5 h-3.5 w-3.5" />
-                Start Scanning
-              </Button>
-            )}
-
             <Button
               type="button"
               size="icon-sm"
               variant="ghost"
+              className="h-9 w-9 rounded-lg sm:h-8 sm:w-8"
               onClick={toggleTheme}
               title={`Switch to ${resolvedTheme === "dark" ? "light" : "dark"} mode`}
               aria-label="Toggle color theme"
@@ -531,19 +546,10 @@ export function DashboardShell({ tenant, children }: DashboardShellProps) {
               )}
             </Button>
 
-            {tenant.status === "ready" && tenant.activeRole && (
-              <Badge
-                variant="secondary"
-                className="hidden md:inline-flex capitalize text-[11px]"
-              >
-                {tenant.activeRole}
-              </Badge>
-            )}
-
             {tenant.user ? (
               <DropdownMenu>
-                <DropdownMenuTrigger className="flex items-center gap-2 rounded-full focus:outline-none">
-                  <Avatar className="h-8 w-8 border">
+                <DropdownMenuTrigger className="flex h-10 w-10 items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:h-9 sm:w-9" aria-label="Open account menu">
+                  <Avatar className="h-8 w-8 border sm:h-9 sm:w-9">
                     {tenant.user.avatarUrl ? (
                       <AvatarImage
                         src={tenant.user.avatarUrl}

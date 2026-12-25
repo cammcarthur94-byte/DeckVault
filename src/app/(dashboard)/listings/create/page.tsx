@@ -4,6 +4,7 @@ import { AlertTriangle } from "lucide-react";
 import { getTenantContext } from "@/lib/tenant/context";
 import { CreateListingsWorkspace } from "@/components/listings/create-listings-workspace";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { PageLoadingSkeleton } from "@/components/shared/loading-skeleton";
 
 export const metadata = { title: "Create Listings" };
 
@@ -73,13 +74,7 @@ export default function CreateListingsPage({
   }>;
 }) {
   return (
-    <Suspense
-      fallback={
-        <div className="py-12 text-center text-sm text-muted-foreground">
-          Loading create listing workspace...
-        </div>
-      }
-    >
+    <Suspense fallback={<PageLoadingSkeleton cards={3} />}>
       <CreateListingsPageContent searchParams={searchParams} />
     </Suspense>
   );

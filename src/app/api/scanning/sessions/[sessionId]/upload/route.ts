@@ -4,6 +4,7 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { getTenantContext } from "@/lib/tenant/context";
 import { canMutateOperationalData } from "@/lib/tenant/permissions";
 import { runHybridRecognitionPipeline } from "@/lib/scanning/pipeline";
+import { detectDevicePlatform } from "@/lib/scanning/telemetry";
 import { persistRecognitionResult, recomputeSessionCounters } from "@/lib/scanning/persist";
 import {
   enqueueScanRecognitionJob,
@@ -376,6 +377,7 @@ export async function POST(
             ? null
             : tenant.user?.preferences.defaultLanguage ?? null,
         conditionMode: tenant.user?.preferences.conditionMode,
+        devicePlatform: detectDevicePlatform(request.headers.get("user-agent")),
       },
       idempotencyKey: contentHash,
     });
@@ -443,6 +445,9 @@ export async function POST(
   let decision: RecognitionDecision;
   try {
     decision = await runHybridRecognitionPipeline({
+      scanItemId: itemId,
+      sessionId,
+      devicePlatform: detectDevicePlatform(request.headers.get("user-agent")),
       frontImageBase64: frontBuffer.toString("base64"),
       frontMimeType: frontMime,
       backImageBase64: backBuffer ? backBuffer.toString("base64") : null,

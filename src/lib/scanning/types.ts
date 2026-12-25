@@ -98,6 +98,7 @@ export interface CatalogCardResult {
   rarity: string | null;
   raritySymbol: string | null;
   language: string;
+  language_source?: "provider_verified" | "provider_default" | "unknown";
   printing: string | null;
   finish: string | null;
   edition: string | null;
@@ -192,6 +193,11 @@ export interface VisionExtractionResult {
   conditionEstimate: ConditionEstimate;
   imageQuality: ImageQualityAssessment;
   raw?: unknown;
+  usage?: {
+    inputTokens?: number | null;
+    outputTokens?: number | null;
+  } | null;
+  apiCalls?: number;
   error?: string;
   diagnosticReason?: string;
 }

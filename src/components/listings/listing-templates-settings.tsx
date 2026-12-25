@@ -10,8 +10,10 @@ import {
   Plus,
   RotateCcw,
   Save,
+  Search,
   Star,
   Trash2,
+  X,
 } from "lucide-react";
 import { SUPPORTED_GAMES } from "@/lib/config/games";
 import {
@@ -30,6 +32,16 @@ import {
   type TemplateProductStatus,
 } from "@/lib/listings/templates";
 import { PageHeader } from "@/components/shared/page-header";
+import { ConfirmationDialog } from "@/components/shared/confirmation-dialog";
+import {
+  ClearFiltersButton,
+  SortableHeader,
+  TableColumnsMenu,
+  TablePagination,
+  useSortableRows,
+  useTablePrefs,
+  type TableColumnDef,
+} from "@/components/shared/data-table";
 import { ListingSettingsNav } from "@/components/listings/listing-settings-nav";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -71,6 +83,14 @@ interface PreviewPayload {
     imageUrl: string | null;
   };
 }
+
+const TEMPLATE_COLUMNS: TableColumnDef[] = [
+  { id: "template", label: "Template", locked: true },
+  { id: "marketplace", label: "Marketplace" },
+  { id: "game", label: "Game" },
+  { id: "scope", label: "Scope / Priority" },
+  { id: "default", label: "Default" },
+];
 
 const MARKETPLACE_OPTIONS = [
   { value: "all", label: "All Marketplaces" },
@@ -202,6 +222,11 @@ export function ListingTemplatesSettings() {
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [templateSearch, setTemplateSearch] = useState("");
+  const [templatePage, setTemplatePage] = useState(1);
+  const templatePrefs = useTablePrefs("listing-templates", TEMPLATE_COLUMNS, {
+    defaultPageSize: 25,
+  });
   const [draft, setDraft] = useState<SavedListingTemplate>(EMPTY_DRAFT);
   const [activeField, setActiveField] = useState<BuilderField>("titlePattern");
 
@@ -437,11 +462,11 @@ export function ListingTemplatesSettings() {
     }
   }
 
-  async function handleDelete(tpl: SavedListingTemplate) {
-    if (
-      typeof window !== "undefined" &&
-      !window.confirm(`Delete template "${tpl.name}"? This cannot be undone.`)
-    ) {
+  const [deleteTarget, setDeleteTarget] = useState<SavedListingTemplate | null>(null);
+
+  async function handleDelete(tpl: SavedListingTemplate, confirmed = false) {
+    if (!confirmed) {
+      setDeleteTarget(tpl);
       return;
     }
     setBusyAction(`delete-${tpl.id}`);
@@ -467,13 +492,69 @@ export function ListingTemplatesSettings() {
     }
   }
 
+  const normalizedTemplates = useMemo(
+    () => templates.map((tpl) => normalizeSavedTemplate(tpl)),
+    [templates]
+  );
+  const filteredTemplates = useMemo(() => {
+    const q = templateSearch.trim().toLowerCase();
+    if (!q) return normalizedTemplates;
+    return normalizedTemplates.filter((tpl) =>
+      [
+        tpl.name,
+        tpl.marketplace,
+        tpl.gameSlug,
+        tpl.condition,
+        tpl.setName,
+        tpl.rarity,
+        tpl.finish,
+        tpl.connectionId,
+      ]
+        .join(" ")
+        .toLowerCase()
+        .includes(q)
+    );
+  }, [normalizedTemplates, templateSearch]);
+  const templateAccessors = useMemo(
+    () => ({
+      template: (tpl: SavedListingTemplate) => tpl.name,
+      marketplace: (tpl: SavedListingTemplate) => tpl.marketplace,
+      game: (tpl: SavedListingTemplate) => tpl.gameSlug,
+      scope: (tpl: SavedListingTemplate) =>
+        `${tpl.connectionId} ${tpl.setName} ${tpl.priority}`,
+      default: (tpl: SavedListingTemplate) => (tpl.isDefault ? 1 : 0),
+    }),
+    []
+  );
+  const {
+    sortedRows: sortedTemplates,
+    sortKey: templateSortKey,
+    sortDirection: templateSortDir,
+    toggleSort: toggleTemplateSort,
+  } = useSortableRows<SavedListingTemplate>(filteredTemplates, templateAccessors);
+  const templatePageCount = Math.max(
+    1,
+    Math.ceil(sortedTemplates.length / templatePrefs.pageSize)
+  );
+  const templateSafePage = Math.min(templatePage, templatePageCount);
+  const pagedTemplates = sortedTemplates.slice(
+    (templateSafePage - 1) * templatePrefs.pageSize,
+    templateSafePage * templatePrefs.pageSize
+  );
+  const templateHiddenColClasses = TEMPLATE_COLUMNS.map((col, idx) => {
+    if (templatePrefs.isVisible(col.id)) return "";
+    const n = idx + 1;
+    return `[&_th:nth-child(${n})]:hidden [&_td:nth-child(${n})]:hidden`;
+  }).join(" ");
+  const hasTemplateFilters = Boolean(templateSearch.trim());
+
   const generated = preview?.generated ?? null;
   const titleLength = generated?.title.length ?? 0;
   const titleLimit = generated?.titleLimit ?? (draft.marketplace === "ebay" ? 80 : 255);
   const availableVersions = [...(draft.versions ?? [])].reverse();
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       <PageHeader
         title="Listing Templates"
         description="Build reusable marketplace templates with inventory variables, live preview, assignment rules, and version history."
@@ -517,27 +598,77 @@ export function ListingTemplatesSettings() {
               <Loader2 className="h-4 w-4 animate-spin" /> Loading templates...
             </div>
           ) : (
-            <div className="overflow-x-auto rounded-md border">
+            <div>
+              <div className="mb-2 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                <div className="relative w-full sm:max-w-xs">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    value={templateSearch}
+                    onChange={(e) => {
+                      setTemplateSearch(e.target.value);
+                      setTemplatePage(1);
+                    }}
+                    placeholder="Search templates…"
+                    aria-label="Search listing templates"
+                    className="h-8 pl-8 pr-7 text-xs"
+                  />
+                  {templateSearch && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTemplateSearch("");
+                        setTemplatePage(1);
+                      }}
+                      aria-label="Clear template search"
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <ClearFiltersButton
+                    show={hasTemplateFilters}
+                    onClick={() => {
+                      setTemplateSearch("");
+                      setTemplatePage(1);
+                    }}
+                  />
+                  <TableColumnsMenu columns={TEMPLATE_COLUMNS} prefs={templatePrefs} />
+                </div>
+              </div>
+            <div
+              className={`table-scroll max-h-[640px] overflow-y-auto rounded-xl border ${
+                templatePrefs.density === "compact" ? "[&_tbody_td]:!py-1.5" : ""
+              } ${templateHiddenColClasses}`}
+            >
               <table className="w-full min-w-[720px] text-left text-xs">
-                <thead className="bg-muted/50 text-[11px] uppercase tracking-wide text-muted-foreground">
+                <thead className="sticky top-0 z-10 border-b bg-muted/95 text-[11px] text-muted-foreground backdrop-blur">
                   <tr>
-                    <th className="px-3 py-2 font-medium">Template</th>
-                    <th className="px-3 py-2 font-medium">Marketplace</th>
-                    <th className="px-3 py-2 font-medium">Game</th>
-                    <th className="px-3 py-2 font-medium">Scope / Priority</th>
-                    <th className="px-3 py-2 font-medium">Default</th>
-                    <th className="px-3 py-2 text-right font-medium">Actions</th>
+                    <SortableHeader label="Template" columnKey="template" sortKey={templateSortKey} sortDirection={templateSortDir} onSort={toggleTemplateSort} />
+                    <SortableHeader label="Marketplace" columnKey="marketplace" sortKey={templateSortKey} sortDirection={templateSortDir} onSort={toggleTemplateSort} />
+                    <SortableHeader label="Game" columnKey="game" sortKey={templateSortKey} sortDirection={templateSortDir} onSort={toggleTemplateSort} />
+                    <SortableHeader label="Scope / Priority" columnKey="scope" sortKey={templateSortKey} sortDirection={templateSortDir} onSort={toggleTemplateSort} />
+                    <SortableHeader label="Default" columnKey="default" sortKey={templateSortKey} sortDirection={templateSortDir} onSort={toggleTemplateSort} />
+                    <th className="bg-muted/40 px-3 py-2 text-right font-medium">Actions</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {templates.map((rawTpl) => {
-                    const tpl = normalizeSavedTemplate(rawTpl);
+                  {pagedTemplates.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="px-3 py-8 text-center text-xs text-muted-foreground">
+                        {hasTemplateFilters
+                          ? "No templates match this search. Clear the search to see all templates."
+                          : "No templates yet. Create a template to get started."}
+                      </td>
+                    </tr>
+                  ) : pagedTemplates.map((tpl) => {
                     const builtin = isBuiltinTemplate(tpl);
                     const isCurrent = editingId === tpl.id;
                     return (
                       <tr
                         key={tpl.id}
-                        className={`border-t align-top ${isCurrent ? "bg-primary/5" : ""}`}
+                        className={`border-t align-top transition-colors hover:bg-muted/30 ${isCurrent ? "bg-primary/5" : ""}`}
                       >
                         <td className="px-3 py-2.5">
                           <div className="flex flex-wrap items-center gap-1.5">
@@ -646,6 +777,20 @@ export function ListingTemplatesSettings() {
                   })}
                 </tbody>
               </table>
+            </div>
+            {sortedTemplates.length > 0 && (
+              <TablePagination
+                page={templateSafePage}
+                pageCount={templatePageCount}
+                pageSize={templatePrefs.pageSize}
+                total={sortedTemplates.length}
+                onPageChange={setTemplatePage}
+                onPageSizeChange={(size) => {
+                  templatePrefs.setPageSize(size);
+                  setTemplatePage(1);
+                }}
+              />
+            )}
             </div>
           )}
         </CardContent>
@@ -1598,6 +1743,26 @@ export function ListingTemplatesSettings() {
           </Card>
         </div>
       )}
+      <ConfirmationDialog
+        open={deleteTarget !== null}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) setDeleteTarget(null);
+        }}
+        title="Delete template?"
+        description={
+          deleteTarget
+            ? `Delete template "${deleteTarget.name}"? This cannot be undone.`
+            : "This cannot be undone."
+        }
+        confirmLabel="Delete template"
+        destructive
+        busy={deleteTarget !== null && busyAction === `delete-${deleteTarget.id}`}
+        onConfirm={() => {
+          const target = deleteTarget;
+          setDeleteTarget(null);
+          if (target) void handleDelete(target, true);
+        }}
+      />
     </div>
   );
 }

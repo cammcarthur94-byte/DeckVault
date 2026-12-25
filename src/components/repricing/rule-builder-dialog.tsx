@@ -10,6 +10,8 @@ import {
   type RepricingRuleRecord,
   type RepricingStrategy,
 } from "@/lib/repricing/engine";
+import type { MarketplacePricingSummary } from "@/lib/repricing/marketplace-pricing";
+import type { RuleBuilderPrefill } from "@/components/repricing/marketplace-pricing-rules";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
@@ -121,8 +123,17 @@ function str(value: unknown): string {
   return String(value);
 }
 
-function formFromRule(rule: RepricingRuleRecord | null): RuleDraftForm {
-  if (!rule) return DEFAULT_FORM;
+function formFromRule(
+  rule: RepricingRuleRecord | null,
+  prefill?: RuleBuilderPrefill | null
+): RuleDraftForm {
+  if (!rule) {
+    return {
+      ...DEFAULT_FORM,
+      marketplace: prefill?.marketplace || DEFAULT_FORM.marketplace,
+      connection_id: prefill?.connection_id || DEFAULT_FORM.connection_id,
+    };
+  }
   return {
     name: rule.name ?? "",
     is_active: Boolean(rule.is_active),
@@ -172,6 +183,11 @@ function num(value: string): number | null {
 function nullableStr(value: string): string | null {
   const v = value.trim();
   return v ? v : null;
+}
+
+function fmtMoney(value: number | null): string {
+  if (value === null) return "—";
+  return `$${value.toFixed(2)}`;
 }
 
 function buildPayload(form: RuleDraftForm) {
@@ -286,7 +302,9 @@ function SelectInput({
   return (
     <Select value={value} onValueChange={(v) => v && onChange(v)}>
       <SelectTrigger className="h-8 w-full text-xs">
-        <SelectValue />
+        <SelectValue>
+          {options.find((o) => o.value === value)?.label ?? value}
+        </SelectValue>
       </SelectTrigger>
       <SelectContent>
         {options.map((o) => (
@@ -304,16 +322,20 @@ export function RuleBuilderDialog({
   onOpenChange,
   connections,
   initialRule,
+  prefill = null,
+  marketplacePricing = [],
   onSaved,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   connections: ConnectionOption[];
   initialRule: RepricingRuleRecord | null;
+  prefill?: RuleBuilderPrefill | null;
+  marketplacePricing?: MarketplacePricingSummary[];
   onSaved: (message: string) => void | Promise<void>;
 }) {
   const [step, setStep] = useState(1);
-  const [form, setForm] = useState<RuleDraftForm>(() => formFromRule(initialRule));
+  const [form, setForm] = useState<RuleDraftForm>(() => formFromRule(initialRule, prefill));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -367,6 +389,13 @@ export function RuleBuilderDialog({
   const providers = Array.from(new Set(connections.map((c) => c.provider))).sort();
   const filteredConnections = connections.filter(
     (c) => form.marketplace === "all" || c.provider === form.marketplace
+  );
+  const ruleFeeSummaries = marketplacePricing.filter((s) =>
+    form.connection_id !== "all"
+      ? s.connectionId === form.connection_id
+      : form.marketplace !== "all"
+        ? s.provider === form.marketplace
+        : true
   );
   const set = <K extends keyof RuleDraftForm>(key: K, value: RuleDraftForm[K]) =>
     setForm((current) => ({ ...current, [key]: value }));
@@ -423,7 +452,7 @@ export function RuleBuilderDialog({
       <DialogContent className="max-h-[92vh] overflow-y-auto sm:max-w-4xl">
         <DialogHeader>
           <DialogTitle>
-            {initialRule ? "Edit Repricing Rule" : "New Repricing Rule"}
+            {initialRule ? "Edit Pricing Rule" : "New Pricing Rule"}
           </DialogTitle>
           <DialogDescription>
             Four guided steps. Manual approval is the default; automatic rules
@@ -834,6 +863,44 @@ export function RuleBuilderDialog({
                   </Field>
                 )}
               </div>
+
+              {ruleFeeSummaries.length > 0 && (
+                <div className="rounded-md border bg-muted/30 px-3 py-2 text-[11px]">
+                  <p className="font-medium">Estimated fees and cost basis</p>
+                  <div className="mt-1 space-y-1">
+                    {ruleFeeSummaries.map((s) => (
+                      <p key={s.connectionId} className="leading-snug text-muted-foreground">
+                        <span className="font-medium text-foreground">
+                          {s.providerName}
+                          {s.label ? ` · ${s.label}` : ""}:
+                        </span>{" "}
+                        {s.feeStatus === "estimated" && s.estimatedFees !== null
+                          ? `${fmtMoney(s.estimatedFees)} est. fees${
+                              s.effectiveFeeRatePct !== null
+                                ? ` (${s.effectiveFeeRatePct.toFixed(1)}%)`
+                                : ""
+                            } at ${fmtMoney(s.referencePrice)} market ref`
+                          : `Fee estimate unavailable${s.feeUnavailableReason ? ` (${s.feeUnavailableReason})` : ""}`}
+                        {s.feeRateSummary ? ` · ${s.feeRateSummary}` : ""}
+                        {s.costBasis !== null
+                          ? ` · Cost basis ${fmtMoney(s.costBasis)}`
+                          : " · No cost basis yet"}
+                        {s.estimatedProfit !== null
+                          ? ` · Profit ${fmtMoney(s.estimatedProfit)}${
+                              s.estimatedMarginPct !== null
+                                ? ` (${s.estimatedMarginPct.toFixed(1)}% margin)`
+                                : ""
+                            }`
+                          : ""}
+                      </p>
+                    ))}
+                  </div>
+                  <p className="mt-1 text-[10px] text-muted-foreground">
+                    Market-based strategies use the Estimated Market price as the reference.
+                    Target margin uses cost basis plus fees. The price floor still applies to every strategy.
+                  </p>
+                </div>
+              )}
 
               <div className="grid gap-3 sm:grid-cols-4">
                 <Field label="Price floor ($)" hint="Never price below this.">

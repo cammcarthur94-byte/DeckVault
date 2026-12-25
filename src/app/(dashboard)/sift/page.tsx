@@ -5,6 +5,7 @@ import { getTenantContext } from "@/lib/tenant/context";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { detectRuleConflicts } from "@/lib/sift/engine";
 import { buildSiftCatalogOptions } from "@/lib/sift/catalog";
+import { MARKETPLACE_REGISTRY } from "@/lib/marketplaces/registry";
 import {
   extractRuleSetsFromMetadata,
   normalizeRuleSets,
@@ -38,7 +39,15 @@ async function SiftContent() {
   const businessId = tenant.activeBusiness.id;
   const supabase = await createSupabaseServerClient();
 
-  const [rulesRes, sessionsRes, gamesRes, cardsRes, locationsRes, userRes] = supabase
+  const [
+    rulesRes,
+    sessionsRes,
+    gamesRes,
+    cardsRes,
+    locationsRes,
+    connectionsRes,
+    userRes,
+  ] = supabase
     ? await Promise.all([
         supabase
           .from("sift_rules")
@@ -68,9 +77,16 @@ async function SiftContent() {
           .eq("is_archived", false)
           .order("name", { ascending: true })
           .limit(100),
+        supabase
+          .from("marketplace_connections")
+          .select("id, provider, status, account_identifier, shop_domain")
+          .eq("business_id", businessId)
+          .in("status", ["connected", "csv_only"])
+          .order("provider", { ascending: true }),
         supabase.auth.getUser(),
       ])
     : [
+        { data: [] },
         { data: [] },
         { data: [] },
         { data: [] },
@@ -81,6 +97,36 @@ async function SiftContent() {
 
   const rules = (rulesRes.data as SiftRuleRecord[] | null) ?? [];
   const conflicts = detectRuleConflicts(rules);
+  const marketplaceDefs = new Map<string, (typeof MARKETPLACE_REGISTRY)[number]>(
+    MARKETPLACE_REGISTRY.map((def) => [def.provider, def])
+  );
+  const marketplaces = (
+    (connectionsRes.data as Array<{
+      id: string;
+      provider: string;
+      status: string;
+      account_identifier: string | null;
+      shop_domain: string | null;
+    }> | null) ?? []
+  ).map((connection) => {
+    const def = marketplaceDefs.get(connection.provider);
+    const name = def?.name ?? connection.provider;
+    // Only connected providers with live listing support publish right away.
+    // All other connections save drafts, so the bin confirmation can warn.
+    const livePublish =
+      connection.status === "connected" && def?.capabilities.productListing === true;
+    const account = connection.account_identifier || connection.shop_domain || "";
+    const suffix = account
+      ? ` · ${account}`
+      : connection.status === "csv_only"
+        ? " · CSV export"
+        : "";
+    return {
+      id: connection.id,
+      label: `${name}${suffix}`,
+      ...(livePublish ? {} : { csvOnly: true }),
+    };
+  });
   const catalogOptions = buildSiftCatalogOptions({
     games: (gamesRes.data as Array<{ slug: string; name: string }> | null) ?? [],
     cards:
@@ -100,6 +146,7 @@ async function SiftContent() {
         code?: string | null;
         path?: string | null;
       }> | null) ?? [],
+    marketplaces,
   });
   const rawManifest = extractRuleSetsFromMetadata(
     userRes?.data?.user?.user_metadata as Record<string, unknown> | undefined,

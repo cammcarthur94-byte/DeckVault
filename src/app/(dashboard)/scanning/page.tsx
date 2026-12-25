@@ -8,13 +8,14 @@ import { DEFAULT_USER_PREFERENCES } from "@/lib/settings/preferences";
 import { ScanningWorkspace } from "@/components/scanning/scanning-workspace";
 import type { ScanSessionRecord } from "@/components/scanning/types";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { PageLoadingSkeleton } from "@/components/shared/loading-skeleton";
 
 export const metadata = { title: "Scanning" };
 
 async function ScanningContent({
   searchParams,
 }: {
-  searchParams: Promise<{ session?: string }>;
+  searchParams: Promise<{ session?: string; item?: string }>;
 }) {
   const [tenant, resolvedParams] = await Promise.all([
     getTenantContext(),
@@ -47,10 +48,32 @@ async function ScanningContent({
         .limit(50)
     : { data: [] };
 
+  let initialSessions = (sessions as ScanSessionRecord[] | null) ?? [];
+  const requestedSessionId = resolvedParams?.session ?? null;
+  if (
+    supabase &&
+    requestedSessionId &&
+    !initialSessions.some((session) => session.id === requestedSessionId)
+  ) {
+    const { data: requestedSession } = await supabase
+      .from("scan_sessions")
+      .select("*")
+      .eq("id", requestedSessionId)
+      .eq("business_id", tenant.activeBusiness.id)
+      .maybeSingle();
+    if (requestedSession) {
+      initialSessions = [
+        requestedSession as ScanSessionRecord,
+        ...initialSessions,
+      ];
+    }
+  }
+
   return (
     <ScanningWorkspace
-      initialSessions={(sessions as ScanSessionRecord[] | null) ?? []}
+      initialSessions={initialSessions}
       initialSessionId={resolvedParams?.session ?? null}
+      initialItemId={resolvedParams?.item ?? null}
       visionProvider={getConfiguredVisionProvider()}
       businessName={tenant.activeBusiness.name}
       preferences={tenant.user?.preferences ?? DEFAULT_USER_PREFERENCES}
@@ -61,16 +84,10 @@ async function ScanningContent({
 export default function ScanningPage({
   searchParams,
 }: {
-  searchParams: Promise<{ session?: string }>;
+  searchParams: Promise<{ session?: string; item?: string }>;
 }) {
   return (
-    <Suspense
-      fallback={
-        <div className="py-12 text-center text-sm text-muted-foreground">
-          Loading scanning workspace...
-        </div>
-      }
-    >
+    <Suspense fallback={<PageLoadingSkeleton cards={4} />}>
       <ScanningContent searchParams={searchParams} />
     </Suspense>
   );

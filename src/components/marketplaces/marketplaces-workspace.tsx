@@ -234,10 +234,8 @@ function ConnectionTileCard({
   return (
     <div
       className={cn(
-        "flex flex-col overflow-hidden rounded-xl border bg-card shadow-2xs transition-all",
-        isInactive
-          ? "border-border/80 bg-muted/15"
-          : "hover:border-primary/30 hover:shadow-xs"
+        "flex flex-col overflow-hidden rounded-xl bg-card shadow-xs transition-all",
+        isInactive ? "bg-muted/15" : "hover:shadow-sm"
       )}
     >
       {/* Card Body */}
@@ -430,9 +428,10 @@ function ConnectionTileCard({
             variant="outline"
             disabled={busy}
             onClick={onDiagnostics}
+            title="Run connection diagnostics"
           >
             <Stethoscope className="mr-1 h-3 w-3" />
-            Run Diagnostics
+            Diagnose
           </Button>
 
           <Button
@@ -472,7 +471,7 @@ function DirectoryChannelCard({
   ).length;
 
   return (
-    <div className="flex flex-col justify-between rounded-xl border bg-card p-4 shadow-2xs transition-all hover:border-primary/30 hover:shadow-xs">
+    <div className="flex flex-col justify-between rounded-xl bg-card p-4 shadow-xs transition-all hover:shadow-sm">
       <div className="space-y-2.5">
         <div className="flex items-start justify-between gap-2.5">
           <div className="flex min-w-0 items-center gap-2.5">
@@ -1051,7 +1050,7 @@ export function MarketplacesWorkspace({
   );
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
       <PageHeader
         title="Marketplaces"
         description={`${businessName} · Manage connected accounts, storefronts, and CSV export channels.`}
@@ -1122,7 +1121,7 @@ export function MarketplacesWorkspace({
       )}
 
       {/* 1. Your Connections */}
-      <section className="space-y-3">
+      <section className="space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <h3 className="text-sm font-semibold">Your Connections</h3>
@@ -1159,7 +1158,7 @@ export function MarketplacesWorkspace({
         </div>
 
         {filteredConnections.length > 0 ? (
-          <div className="grid gap-3.5 md:grid-cols-2">
+          <div className="grid gap-3 md:grid-cols-2">
             {filteredConnections.map((conn) => (
               <ConnectionTileCard
                 key={conn.id}
@@ -1214,7 +1213,7 @@ export function MarketplacesWorkspace({
       </section>
 
       {/* 2. Channel Directory */}
-      <section className="space-y-3.5 pt-1">
+      <section className="space-y-2.5 pt-1">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
           <div>
             <h3 className="text-sm font-semibold">Channel Directory</h3>
@@ -1263,7 +1262,7 @@ export function MarketplacesWorkspace({
         </div>
 
         {visibleChannels.length > 0 ? (
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
             {visibleChannels.map((def) => (
               <DirectoryChannelCard
                 key={def.provider}
@@ -1294,8 +1293,22 @@ export function MarketplacesWorkspace({
             ))}
           </div>
         ) : (
-          <div className="rounded-xl border border-dashed bg-muted/20 py-8 text-center text-xs text-muted-foreground">
-            No channels match &ldquo;{channelSearch}&rdquo;.
+          <div className="flex flex-col items-center gap-2 rounded-xl border border-dashed bg-muted/20 px-4 py-8 text-center">
+            <p className="text-sm font-medium text-foreground">No channels match</p>
+            <p className="max-w-md text-xs text-muted-foreground">
+              No channels match &ldquo;{channelSearch}&rdquo;. Clear the search
+              or pick another category.
+            </p>
+            {channelSearch.trim() !== "" && (
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                onClick={() => setChannelSearch("")}
+              >
+                Clear search
+              </Button>
+            )}
           </div>
         )}
       </section>

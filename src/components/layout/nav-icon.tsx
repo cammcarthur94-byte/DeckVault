@@ -6,6 +6,7 @@ import {
   ClipboardList,
   Filter,
   History,
+  Inbox,
   LayoutDashboard,
   MapPin,
   ScanLine,
@@ -28,6 +29,8 @@ export function NavIcon({
   switch (name) {
     case "layout-dashboard":
       return <LayoutDashboard className={className} />;
+    case "inbox":
+      return <Inbox className={className} />;
     case "bar-chart-3":
       return <BarChart3 className={className} />;
     case "scan-line":

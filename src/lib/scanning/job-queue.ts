@@ -19,6 +19,7 @@ export interface ScanJobPayload {
   gameHint?: string | null;
   languageHint?: string | null;
   conditionMode?: ConditionMode;
+  devicePlatform?: string | null;
 }
 
 export async function enqueueScanRecognitionJob(
@@ -192,6 +193,8 @@ export async function processQueuedScanJobs(
 
         const decision = await runHybridRecognitionPipeline({
           scanItemId: payload.scanItemId,
+          sessionId: payload.sessionId,
+          devicePlatform: payload.devicePlatform ?? null,
           frontImageBase64: frontBuf.toString("base64"),
           frontMimeType: frontBlob.type || "image/jpeg",
           backImageBase64: backBuf ? backBuf.toString("base64") : null,

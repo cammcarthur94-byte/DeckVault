@@ -45,8 +45,10 @@ function parseEnvInt(name: string, fallback: number, minimum = 1): number {
 export function getRateLimitConfig(scope: RateLimitScope): RateLimitConfig {
   switch (scope) {
     case "scan_upload":
+      // Auto-capture runs at a 2200ms minimum gap (~27/min), so leave headroom
+      // for manual captures and retries.
       return {
-        limit: parseEnvInt("RATE_LIMIT_SCAN_UPLOADS_PER_MINUTE", 30),
+        limit: parseEnvInt("RATE_LIMIT_SCAN_UPLOADS_PER_MINUTE", 60),
         windowSeconds: 60,
       };
     case "scan_jobs":

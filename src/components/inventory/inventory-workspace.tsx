@@ -6,6 +6,7 @@ import {
   AlertTriangle,
   Boxes,
   CheckCircle2,
+  ChevronDown,
   CircleDollarSign,
   Download,
   History,
@@ -43,6 +44,7 @@ import {
   normalizePersistedInventoryState,
   type InventoryFilterOptions,
   type InventoryFilterState,
+  type InventoryMissingDataKey,
   type InventorySortState,
   type InventoryTableLayout,
   type SavedInventoryView,
@@ -69,6 +71,13 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { formatWorkspaceMoney, normalizeCurrency } from "@/lib/pricing/currency";
 
 interface LocationOption {
   id: string;
@@ -147,6 +156,7 @@ interface InventoryWorkspaceProps {
   userId?: string;
   initialDuplicatesOpen?: boolean;
   initialSearch?: string;
+  initialMissing?: InventoryMissingDataKey[];
 }
 
 interface InventorySummary {
@@ -162,6 +172,13 @@ interface InventorySummary {
   valueCurrency: string;
 }
 
+/** Subtle FX marker for text-only contexts (for example metric subtext). */
+function fxMarker(sourceCurrency: string, workspaceCurrency: string): string {
+  return normalizeCurrency(sourceCurrency) === normalizeCurrency(workspaceCurrency)
+    ? ""
+    : ` ≈${normalizeCurrency(sourceCurrency)}`;
+}
+
 const CONDITION_ITEMS: Record<string, string> = {
   near_mint: "Near Mint",
   lightly_played: "Lightly Played",
@@ -171,18 +188,6 @@ const CONDITION_ITEMS: Record<string, string> = {
 };
 
 
-function formatSummaryMoney(value: number, currency: string): string {
-  try {
-    return new Intl.NumberFormat("en-US", {
-      style: "currency",
-      currency,
-      maximumFractionDigits: 2,
-    }).format(value);
-  } catch {
-    return `${currency} ${value.toFixed(2)}`;
-  }
-}
-
 export function InventoryWorkspace({
   locations,
   businessName,
@@ -191,6 +196,7 @@ export function InventoryWorkspace({
   userId = "anonymous",
   initialDuplicatesOpen = false,
   initialSearch = "",
+  initialMissing = [],
 }: InventoryWorkspaceProps) {
   const orderedGames = orderGamesByPreference(preferences.preferredGames);
   const gameItems = useMemo<Record<string, string>>(
@@ -225,6 +231,7 @@ export function InventoryWorkspace({
   const [filters, setFilters] = useState<InventoryFilterState>(() => ({
     ...DEFAULT_INVENTORY_FILTERS,
     q: initialSearch,
+    missing: [...initialMissing],
   }));
   const [sort, setSort] = useState<InventorySortState>(DEFAULT_INVENTORY_SORT);
   const [layout, setLayout] = useState<InventoryTableLayout>(
@@ -353,7 +360,7 @@ export function InventoryWorkspace({
         const raw = window.localStorage.getItem(storageKey);
         if (raw) {
           const persisted = normalizePersistedInventoryState(JSON.parse(raw));
-          if (!initialSearch) setFilters(persisted.filters);
+          if (!initialSearch && initialMissing.length === 0) setFilters(persisted.filters);
           setSort(persisted.sort);
           setLayout(persisted.layout);
           if (persisted.savedViews.length > 0) setSavedViews(persisted.savedViews);
@@ -411,7 +418,7 @@ export function InventoryWorkspace({
       setPrefsReady(true);
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [storageKey, legacyViewsKey, initialSearch]);
+  }, [storageKey, legacyViewsKey, initialSearch, initialMissing.length]);
 
   // Persist preferences and saved views per user + workspace.
   useEffect(() => {
@@ -740,25 +747,30 @@ export function InventoryWorkspace({
         actions={
           !isEmptyInventory ? (
             <div className="flex flex-wrap gap-2">
-              <Button
-                size="sm"
-                variant="outline"
-                className="h-9"
-                onClick={() => setImportOpen(true)}
-              >
-                <Upload className="mr-1.5 h-3.5 w-3.5" />
-                Import Inventory
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                className="h-9"
-                onClick={() => handleExportCsv("all")}
-                disabled={totalCount === 0}
-              >
-                <Download className="mr-1.5 h-3.5 w-3.5" />
-                Export CSV
-              </Button>
+              <DropdownMenu>
+                <DropdownMenuTrigger
+                  render={
+                    <Button size="sm" variant="outline" className="h-9">
+                      <Upload className="mr-1.5 h-3.5 w-3.5" />
+                      Import / Export
+                      <ChevronDown className="ml-1 h-3 w-3" />
+                    </Button>
+                  }
+                />
+                <DropdownMenuContent align="end" className="w-48">
+                  <DropdownMenuItem onClick={() => setImportOpen(true)}>
+                    <Upload className="h-3.5 w-3.5" />
+                    Import Inventory
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    disabled={totalCount === 0}
+                    onClick={() => void handleExportCsv("all")}
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Export CSV
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
               <Button
                 size="sm"
                 variant="outline"
@@ -823,16 +835,23 @@ export function InventoryWorkspace({
           <MetricCard
             compact
             label="Inventory Value (Cost Basis)"
-            value={formatSummaryMoney(
-              summary.costBasisValue ?? summary.estimatedValue,
-              summary.valueCurrency
-            )}
+            value={
+              formatWorkspaceMoney(
+                summary.costBasisValue ?? summary.estimatedValue,
+                { workspaceCurrency: baseCurrency, sourceCurrency: summary.valueCurrency }
+              ).text
+            }
             subtext={
               `${
                 summary.missingCostBasisUnits > 0
                   ? `${summary.missingCostBasisUnits.toLocaleString()} unit(s) missing cost · `
-                  : `Total paid in ${summary.valueCurrency} · `
-              }Est. mkt ${formatSummaryMoney(summary.estimatedMarketValue ?? 0, summary.valueCurrency)}${
+                  : `Total paid · `
+              }Est. mkt ${
+                formatWorkspaceMoney(summary.estimatedMarketValue ?? 0, {
+                  workspaceCurrency: baseCurrency,
+                  sourceCurrency: summary.valueCurrency,
+                }).text
+              }${fxMarker(summary.valueCurrency, baseCurrency)}${
                 summary.unpricedUnits > 0
                   ? ` (excludes ${summary.unpricedUnits.toLocaleString()} unpriced card${summary.unpricedUnits === 1 ? "" : "s"})`
                   : ""
@@ -857,7 +876,7 @@ export function InventoryWorkspace({
       )}
 
       {isEmptyInventory ? (
-        <Card className="shadow-xs">
+        <Card>
           <CardContent className="p-6 sm:p-10">
             <div className="mx-auto max-w-lg text-center">
               <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-xl bg-primary/10 text-primary">
@@ -913,6 +932,7 @@ export function InventoryWorkspace({
         onSortChange={handleSortChange}
         layout={layout}
         setLayout={setLayout}
+        baseCurrency={baseCurrency}
         savedViews={savedViews}
         onSaveView={handleSaveView}
         onApplyView={handleApplyView}

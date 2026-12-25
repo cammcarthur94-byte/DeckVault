@@ -23,6 +23,12 @@ export interface CatalogLocationRow {
   path?: string | null;
 }
 
+export interface CatalogMarketplaceRow {
+  id: string;
+  label: string;
+  csvOnly?: boolean;
+}
+
 export const DEFAULT_SIFT_CATEGORIES = [
   "Singles",
   "Bulk",
@@ -42,8 +48,9 @@ export function buildSiftCatalogOptions(input: {
   games: CatalogGameRow[];
   cards: CatalogCardRow[];
   locations: CatalogLocationRow[];
+  marketplaces?: CatalogMarketplaceRow[];
 }): SiftCatalogOptions {
-  const { games, cards, locations } = input;
+  const { games, cards, locations, marketplaces } = input;
 
   const raritiesByGame: Record<string, string[]> = {};
   for (const card of cards) {
@@ -90,5 +97,10 @@ export function buildSiftCatalogOptions(input: {
       label: l.path ? `${l.path} (${l.code ?? l.name})` : l.name,
     })),
     categories: [...DEFAULT_SIFT_CATEGORIES],
+    marketplaces: (marketplaces ?? []).map((m) => ({
+      value: m.id,
+      label: m.label,
+      ...(m.csvOnly ? { csvOnly: true } : {}),
+    })),
   };
 }

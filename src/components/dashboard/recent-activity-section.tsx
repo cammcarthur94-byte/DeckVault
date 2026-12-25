@@ -33,6 +33,13 @@ function EventIcon({ kind }: { kind: DashboardActivityEvent["kind"] }) {
   }
 }
 
+const STATUS_PILL_STYLES: Record<DashboardActivityEvent["status"], string> = {
+  success: "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400",
+  warning: "bg-amber-500/12 text-amber-700 dark:text-amber-400",
+  error: "bg-destructive/10 text-destructive",
+  info: "bg-sky-500/10 text-sky-700 dark:text-sky-400",
+};
+
 function formatRelative(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "—";
@@ -48,8 +55,8 @@ export function RecentActivitySection({ events }: RecentActivitySectionProps) {
   const shown = events.slice(0, 3);
 
   return (
-    <Card className="shadow-xs gap-2.5 py-3">
-      <CardHeader className="flex flex-row items-center justify-between gap-2 px-3 pb-0">
+    <Card className="shadow-xs gap-2.5 py-3 h-full">
+      <CardHeader className="flex flex-row items-center justify-between gap-2 px-4 pb-0">
         <div>
           <CardTitle className="text-sm font-semibold">Recent Activity</CardTitle>
           <CardDescription className="text-xs">Last three workspace events.</CardDescription>
@@ -58,19 +65,19 @@ export function RecentActivitySection({ events }: RecentActivitySectionProps) {
           View all
         </Link>
       </CardHeader>
-      <CardContent className="px-3 pt-0">
+      <CardContent className="px-4 pt-0">
         {shown.length === 0 ? (
-          <div className="flex items-center gap-2 rounded-lg border border-dashed bg-muted/15 px-3 py-4 text-xs text-muted-foreground">
+          <div className="flex items-center gap-2 rounded-xl bg-muted/30 px-3 py-4 text-xs text-muted-foreground">
             <Activity className="h-4 w-4" />
             No activity yet.
           </div>
         ) : (
-          <div className="divide-y">
+          <div>
             {shown.map((event) => (
               <Link
                 key={event.id}
                 href={event.href}
-                className="flex items-start justify-between gap-3 py-2 first:pt-0 last:pb-0 hover:text-primary"
+                className="group -mx-2 flex items-start justify-between gap-2 rounded-lg border-b border-border/60 px-2 py-2 transition-colors duration-150 first:pt-1 last:border-b-0 last:pb-1 hover:bg-muted/40 hover:text-primary"
               >
                 <span className="flex min-w-0 items-start gap-2">
                   <span className="mt-0.5 shrink-0">
@@ -81,12 +88,22 @@ export function RecentActivitySection({ events }: RecentActivitySectionProps) {
                     )}
                   </span>
                   <span className="min-w-0">
-                    <span className="block truncate text-xs font-medium">{event.title}</span>
-                    <span className="block truncate text-[11px] text-muted-foreground">{event.summary}</span>
+                    <span className="block break-words text-xs font-medium leading-snug">{event.title}</span>
+                    <span className="mt-0.5 block break-words text-[11px] leading-snug text-muted-foreground">{event.summary}</span>
                   </span>
                 </span>
-                <span className={cn("shrink-0 text-[10px] text-muted-foreground", event.status === "error" && "text-destructive")}>
-                  {formatRelative(event.timestamp)}
+                <span className="flex shrink-0 flex-col items-end gap-1">
+                  <span
+                    className={cn(
+                      "rounded-full px-1.5 py-0.5 text-[10px] font-medium leading-none",
+                      STATUS_PILL_STYLES[event.status] ?? STATUS_PILL_STYLES.info
+                    )}
+                  >
+                    {event.statusLabel}
+                  </span>
+                  <span className="text-[10px] text-muted-foreground">
+                    {formatRelative(event.timestamp)}
+                  </span>
                 </span>
               </Link>
             ))}

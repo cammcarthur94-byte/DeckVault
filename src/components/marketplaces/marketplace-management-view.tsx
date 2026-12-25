@@ -678,9 +678,9 @@ export function MarketplaceManagementView({
     : null;
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
       {/* Header */}
-      <div className="rounded-2xl border bg-card p-5 shadow-sm sm:p-6">
+      <div className="rounded-xl bg-card p-4 shadow-xs sm:p-5">
         <div className="flex flex-col gap-5 lg:flex-row lg:items-start lg:justify-between">
           <div className="flex min-w-0 items-start gap-4">
             <Button
@@ -876,7 +876,7 @@ export function MarketplaceManagementView({
       <div
         role="tablist"
         aria-label="Marketplace management sections"
-        className="flex flex-wrap items-center gap-1 rounded-xl border bg-card p-1.5"
+        className="flex flex-wrap items-center gap-1 rounded-xl bg-card p-1.5 shadow-xs"
       >
         {TABS.map((item) => (
           <button
@@ -1035,9 +1035,9 @@ export function MarketplaceManagementView({
           ) : (
             <>
               {/* Desktop table */}
-              <div className="hidden overflow-hidden rounded-xl border bg-card lg:block">
-                <table className="w-full table-fixed">
-                  <thead className="border-b bg-muted/40 text-left text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+              <div className="hidden overflow-x-auto rounded-2xl border border-border/60 bg-card shadow-xs lg:block">
+                <table className="w-full min-w-[880px] table-fixed">
+                  <thead className="sticky top-0 z-10 bg-muted/95 text-left text-[11px] font-semibold uppercase tracking-wide text-muted-foreground backdrop-blur-xs">
                     <tr>
                       <th className="w-[38%] px-5 py-3.5">Product</th>
                       <th className="w-[15%] px-4 py-3.5">DeckLedger Available</th>

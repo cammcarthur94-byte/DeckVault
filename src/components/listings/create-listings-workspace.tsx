@@ -1083,7 +1083,7 @@ export function CreateListingsWorkspace({
           ]}
         />
         {/* Step 1 skeleton */}
-        <div className="rounded-xl border bg-card p-4 shadow-sm">
+        <div className="rounded-2xl border border-border/60 bg-card p-4 shadow-xs">
           <div className="h-5 w-48 animate-pulse rounded bg-muted" />
           <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
             {Array.from({ length: 4 }).map((_, i) => (
@@ -1093,13 +1093,13 @@ export function CreateListingsWorkspace({
         </div>
         {/* Step 2 & 3 skeleton */}
         <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_390px]">
-          <div className="rounded-xl border bg-card shadow-sm">
+          <div className="rounded-2xl border border-border/60 bg-card shadow-xs">
             <div className="border-b p-4">
               <div className="h-9 w-full animate-pulse rounded-lg bg-muted" />
             </div>
             <InventoryBrowserSkeleton viewMode="grid" />
           </div>
-          <div className="h-80 animate-pulse rounded-xl border bg-card shadow-sm" />
+          <div className="h-80 animate-pulse rounded-2xl bg-card shadow-xs" />
         </div>
       </div>
     );
@@ -1149,7 +1149,7 @@ export function CreateListingsWorkspace({
         {/* STEP 2 — SELECT INVENTORY */}
         <section
           aria-labelledby="step-inventory-heading"
-          className="min-w-0 rounded-xl border bg-card shadow-sm"
+          className="min-w-0 overflow-hidden rounded-2xl border border-border/60 bg-card shadow-xs"
         >
           <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3">
             <div className="flex min-w-0 items-center gap-2.5">
@@ -1159,7 +1159,7 @@ export function CreateListingsWorkspace({
               <div className="min-w-0">
                 <h3
                   id="step-inventory-heading"
-                  className="text-sm font-semibold tracking-tight sm:text-base"
+                  className="text-sm font-semibold tracking-tight"
                 >
                   Select Inventory
                 </h3>
@@ -1177,7 +1177,7 @@ export function CreateListingsWorkspace({
                 type="button"
                 variant="outline"
                 size="sm"
-                className="h-7.5 px-2.5 text-xs"
+                className="h-8 px-2.5 text-xs"
                 onClick={
                   allVisibleEligibleSelected
                     ? handleDeselectAllVisible
@@ -1193,7 +1193,7 @@ export function CreateListingsWorkspace({
                 type="button"
                 variant="ghost"
                 size="sm"
-                className="h-7.5 px-2 text-xs"
+                className="h-8 px-2 text-xs"
                 onClick={handleClearSelection}
                 disabled={selectedItemIds.size === 0}
               >

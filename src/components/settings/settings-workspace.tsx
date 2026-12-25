@@ -43,6 +43,7 @@ import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 import { useTheme } from "@/components/shared/theme-provider";
 import { useToast } from "@/components/shared/toast-provider";
 import { PageHeader } from "@/components/shared/page-header";
+import { ConfirmationDialog } from "@/components/shared/confirmation-dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -622,7 +623,7 @@ function ProfileSection({
                       </Button>
                     </div>
                   ) : (
-                    <p className="rounded-md border bg-muted/30 px-2.5 py-2 text-[11px] text-muted-foreground">
+                    <p className="rounded-xl border bg-muted/30 px-2.5 py-2 text-[11px] text-muted-foreground">
                       Managed by your sign-in provider.
                     </p>
                   )}
@@ -888,7 +889,7 @@ function SecuritySection({
               No sign-in methods were found for this account.
             </p>
           ) : (
-            <div className="divide-y rounded-md border">
+            <div className="divide-y rounded-xl border">
               {providers.map((provider) => (
                 <div
                   key={provider.key}
@@ -1060,7 +1061,7 @@ function AppearanceSection() {
                 role="radio"
                 aria-checked={selected}
                 onClick={() => setTheme(option.value)}
-                className={`flex items-center gap-2.5 rounded-md border px-3 py-2.5 text-left transition-colors ${
+                className={`flex items-center gap-2.5 rounded-xl border px-3 py-2.5 text-left transition-colors ${
                   selected
                     ? "border-primary bg-primary/5 ring-1 ring-primary/30"
                     : "hover:bg-muted/40"
@@ -1115,7 +1116,7 @@ function NotificationsSection() {
           {items.map((item) => (
             <div
               key={item}
-              className="flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-[11px] text-muted-foreground"
+              className="flex items-center justify-between gap-2 rounded-xl border px-2.5 py-1.5 text-[11px] text-muted-foreground"
             >
               <span>{item}</span>
               <Badge variant="outline" className="shrink-0 text-[10px]">
@@ -1286,7 +1287,7 @@ function ScanningSection({
 
             <div className="border-t pt-3">
               <h4 className="mb-1.5 text-xs font-semibold">Scanning behavior</h4>
-              <div className="divide-y rounded-md border">
+              <div className="divide-y rounded-xl border">
                 {[
                   {
                     id: "scan-continuous",
@@ -1410,7 +1411,7 @@ function ScanningSection({
                       type="button"
                       aria-pressed={selected}
                       onClick={() => toggleGame(game.slug)}
-                      className={`flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-left text-[11px] transition-colors ${
+                      className={`flex items-center justify-between gap-2 rounded-xl border px-2.5 py-1.5 text-left text-[11px] transition-colors ${
                         selected
                           ? "border-primary/40 bg-primary/8 text-foreground"
                           : "hover:bg-muted/40"
@@ -1661,7 +1662,7 @@ function InventorySection({
 
             <div className="space-y-1.5 border-t pt-3">
               <h4 className="text-xs font-semibold">Business-managed rules</h4>
-              <div className="space-y-1.5 rounded-md border bg-muted/20 p-2.5 text-[11px]">
+              <div className="space-y-1.5 rounded-xl border bg-muted/20 p-2.5 text-[11px]">
                 <div className="flex items-start gap-2">
                   <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
                   <p className="text-muted-foreground">
@@ -2024,11 +2025,11 @@ function TeamSection({
         </CardHeader>
         <CardContent className="space-y-2 px-4 pb-4 pt-0">
           {members.length === 0 ? (
-            <p className="rounded-md border border-dashed px-3 py-5 text-center text-xs text-muted-foreground">
+            <p className="rounded-xl border border-dashed px-3 py-5 text-center text-xs text-muted-foreground">
               No workspace members were returned for this account.
             </p>
           ) : (
-            <div className="divide-y rounded-md border">
+            <div className="divide-y rounded-xl border">
               {members.map((member) => (
                 <div
                   key={member.id}
@@ -2095,7 +2096,7 @@ function TeamSection({
           {roleDescriptions.map((item) => (
             <div
               key={item.role}
-              className="flex flex-col gap-1 rounded-md border px-2.5 py-2 sm:flex-row sm:items-start sm:gap-3"
+              className="flex flex-col gap-1 rounded-xl border px-2.5 py-2 sm:flex-row sm:items-start sm:gap-3"
             >
               <Badge
                 variant="secondary"
@@ -2272,14 +2273,14 @@ function BillingSection({
         </CardHeader>
         <CardContent className="space-y-3 px-4 pb-4 pt-0">
           <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
-            <div className="rounded-md border p-2.5">
+            <div className="rounded-xl border p-2.5">
               <p className="text-[10px] text-muted-foreground">Current Plan</p>
               <p className="mt-0.5 text-xs font-semibold">{plan.planName}</p>
               <p className="text-[10px] capitalize text-muted-foreground">
                 Plan: {plan.planKey.replace(/_/g, " ")} · {plan.status.replace(/_/g, " ")}
               </p>
             </div>
-            <div className="rounded-md border p-2.5">
+            <div className="rounded-xl border p-2.5">
               <p className="text-[10px] text-muted-foreground">
                 AI Scans This Month
               </p>
@@ -2296,7 +2297,7 @@ function BillingSection({
                   : ""}
               </p>
             </div>
-            <div className="rounded-md border p-2.5">
+            <div className="rounded-xl border p-2.5">
               <p className="text-[10px] text-muted-foreground">
                 Connected Marketplaces
               </p>
@@ -2307,7 +2308,7 @@ function BillingSection({
                 {memberCount.toLocaleString()} workspace member{memberCount === 1 ? "" : "s"}
               </p>
             </div>
-            <div className="rounded-md border p-2.5">
+            <div className="rounded-xl border p-2.5">
               <p className="text-[10px] text-muted-foreground">Quota Resets</p>
               <p className="mt-0.5 text-xs font-semibold">{resetsLabel}</p>
               <p className="text-[10px] text-muted-foreground">UTC monthly period</p>
@@ -2410,8 +2411,8 @@ function BillingSection({
                     key={definition.key}
                     className={
                       current
-                        ? "rounded-md border border-primary/60 bg-primary/5 p-3"
-                        : "rounded-md border p-3"
+                        ? "rounded-xl border border-primary/60 bg-primary/5 p-3"
+                        : "rounded-xl border p-3"
                     }
                   >
                     <div className="flex items-center justify-between gap-2">
@@ -2467,7 +2468,7 @@ function BillingSection({
             </div>
 
             {billingAvailable && canManageBusiness ? (
-              <div className="mt-3 rounded-md border p-3">
+              <div className="mt-3 rounded-xl border p-3">
                 <p className="text-[11px] font-medium">Extra Scans</p>
                 <p className="mt-0.5 text-[10px] text-muted-foreground">
                   Top-up packs roll over while your paid plan is active.
@@ -2548,6 +2549,7 @@ export function SettingsWorkspace({
     normalizeUserPreferences(initialPreferences)
   );
   const [searchQuery, setSearchQuery] = useState("");
+  const [pendingSection, setPendingSection] = useState<SettingsSection | null>(null);
 
   // Open a specific section from a link (e.g. the privacy request banner).
   useEffect(() => {
@@ -2587,14 +2589,19 @@ export function SettingsWorkspace({
 
   function selectSection(next: SettingsSection) {
     if (next === section) return;
-    if (
-      anyDirty &&
-      !window.confirm("You have unsaved changes. Leave this section without saving?")
-    ) {
+    if (anyDirty) {
+      setPendingSection(next);
       return;
     }
     setDirtyMap({});
     setSection(next);
+  }
+
+  function confirmSectionChange() {
+    if (!pendingSection) return;
+    setDirtyMap({});
+    setSection(pendingSection);
+    setPendingSection(null);
   }
 
   const filteredItems = useMemo(() => {
@@ -2644,7 +2651,7 @@ export function SettingsWorkspace({
   }
 
   return (
-    <div className="mx-auto w-full max-w-5xl space-y-3">
+    <div className="mx-auto w-full max-w-5xl space-y-4">
       <PageHeader
         title="Settings"
         description="Profile, preferences, and business configuration."
@@ -2674,11 +2681,11 @@ export function SettingsWorkspace({
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search settings..."
               aria-label="Search settings"
-              className="h-8 pl-7 text-xs"
+              className="h-9 pl-7 text-xs"
             />
           </div>
 
-          <div className="hidden rounded-lg border bg-card p-1.5 shadow-xs lg:block">
+          <div className="hidden rounded-xl border border-border/60 bg-card p-1.5 shadow-xs lg:block">
             <div role="tablist" aria-label="Settings sections" className="space-y-2">
               {groups.map((group) => {
                 const items = filteredItems.filter((item) => item.group === group);
@@ -2726,25 +2733,19 @@ export function SettingsWorkspace({
           </div>
         </div>
 
-        <div className="min-w-0 space-y-2.5" role="tabpanel">
-          <div className="space-y-0.5">
+        <div className="min-w-0 space-y-3" role="tabpanel">
+          <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="text-base font-semibold tracking-tight">
                 {SECTION_TITLES[section]}
               </h3>
-              {anyDirty && (
-                <span className="inline-flex items-center gap-1 text-[10px] font-medium text-amber-700 dark:text-amber-300">
-                  <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
-                  Unsaved changes
-                </span>
-              )}
               {section === "business" && role && (
                 <Badge variant="secondary" className="text-[10px] capitalize">
                   {role}
                 </Badge>
               )}
             </div>
-            <p className="text-[11px] text-muted-foreground">
+            <p className="text-xs text-muted-foreground">
               {SECTION_DESCRIPTIONS[section]}
             </p>
           </div>
@@ -2810,6 +2811,18 @@ export function SettingsWorkspace({
           )}
         </div>
       </div>
+
+      <ConfirmationDialog
+        open={pendingSection !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingSection(null);
+        }}
+        title="Leave this section?"
+        description="You have unsaved changes in the current section. If you leave now, those changes will be lost."
+        confirmLabel="Discard and leave"
+        destructive
+        onConfirm={confirmSectionChange}
+      />
     </div>
   );
 }

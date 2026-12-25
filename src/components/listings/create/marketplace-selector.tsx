@@ -51,7 +51,7 @@ export function MarketplaceSelector({
   return (
     <section
       aria-labelledby="step-marketplaces-heading"
-      className="rounded-xl border bg-card shadow-sm"
+      className="overflow-hidden rounded-2xl border border-border/60 bg-card shadow-xs"
     >
       <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3">
         <div className="flex min-w-0 items-center gap-2.5">
@@ -62,7 +62,7 @@ export function MarketplaceSelector({
             <div className="flex flex-wrap items-center gap-2">
               <h3
                 id="step-marketplaces-heading"
-                className="text-sm font-semibold tracking-tight sm:text-base"
+                className="text-sm font-semibold tracking-tight"
               >
                 Choose Marketplaces
               </h3>
@@ -107,7 +107,7 @@ export function MarketplaceSelector({
       {connections.length === 0 ? (
         <div className="flex flex-col items-center justify-center gap-2 px-4 py-7 text-center sm:flex-row sm:justify-between sm:text-left">
           <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-muted">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-muted">
               <Store className="h-4 w-4 text-muted-foreground" />
             </div>
             <div>
@@ -149,7 +149,7 @@ export function MarketplaceSelector({
                   aria-checked={selected}
                   onClick={() => onToggleConnection(conn.id)}
                   className={cn(
-                    "group flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-left transition-colors outline-none focus-visible:ring-3 focus-visible:ring-ring/50",
+                    "group flex w-full items-center gap-2.5 rounded-xl border px-3 py-2.5 text-left transition-all duration-200 ease-out outline-none hover:border-primary/30 hover:shadow-xs focus-visible:ring-3 focus-visible:ring-ring/50",
                     selected
                       ? "border-primary bg-primary/[0.06] ring-1 ring-primary/25"
                       : "border-border bg-background hover:border-primary/40 hover:bg-muted/40"
@@ -229,7 +229,7 @@ export function MarketplaceSelector({
               return (
                 <div
                   key={conn.id}
-                  className="flex items-center gap-2.5 rounded-lg border border-dashed bg-muted/20 px-3 py-2"
+                  className="flex items-center gap-2.5 rounded-xl border border-dashed bg-muted/20 px-3 py-2.5"
                 >
                   <MarketplaceIcon
                     provider={asProvider(conn.provider)}

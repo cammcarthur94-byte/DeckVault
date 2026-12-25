@@ -199,6 +199,127 @@ describe("real PostgreSQL inventory integrity", () => {
     expect(scan.rows[0].inventory_item_id).toBeTruthy();
   });
 
+  it("merges two concurrent scan saves for the same card variant into one stock row", async () => {
+    const owner = await createUser();
+    const businessId = await createBusiness(owner);
+    const locationId = await createLocation(businessId, "VARIANT-1");
+    const catalogId = await createCatalogCard();
+    const scanA = await createScanItem({ businessId, catalogId });
+    const scanB = await createScanItem({ businessId, catalogId });
+
+    const add = (scanItemId: string, sku: string) =>
+      harness.withAuth({ role: "authenticated", userId: owner }, (client) =>
+        client.query<{
+          result: { status: string; inventory_item_id: string; quantity: number };
+        }>(
+          `select public.add_scan_item_to_inventory(
+             $1::uuid, $2::uuid, $3::uuid, null, $4::jsonb, 1, $5::uuid, $6
+           ) as result`,
+          [
+            businessId,
+            owner,
+            scanItemId,
+            newScanItemPayload(sku),
+            locationId,
+            "concurrent variant save",
+          ]
+        )
+      );
+
+    const [first, second] = await Promise.all([
+      add(scanA.scanItemId, "VARIANT-A"),
+      add(scanB.scanItemId, "VARIANT-B"),
+    ]);
+    expect(first.rows[0].result.status).toBe("added");
+    expect(second.rows[0].result.status).toBe("added");
+    expect(first.rows[0].result.inventory_item_id).toBe(
+      second.rows[0].result.inventory_item_id
+    );
+
+    const inventory = await harness.query<{
+      id: string;
+      quantity: number;
+      scan_variant_key: string | null;
+    }>(
+      "select id, quantity, scan_variant_key from public.inventory_items where business_id = $1::uuid",
+      [businessId]
+    );
+    expect(inventory.rows).toHaveLength(1);
+    expect(inventory.rows[0].quantity).toBe(2);
+    expect(inventory.rows[0].scan_variant_key).toBeTruthy();
+
+    const scans = await harness.query<{
+      status: string;
+      inventory_item_id: string | null;
+    }>(
+      "select status, inventory_item_id from public.scan_items where id = any($1::uuid[])",
+      [[scanA.scanItemId, scanB.scanItemId]]
+    );
+    expect(scans.rows).toHaveLength(2);
+    for (const row of scans.rows) {
+      expect(row.status).toBe("added_to_inventory");
+      expect(row.inventory_item_id).toBe(inventory.rows[0].id);
+    }
+
+    const movements = await harness.query<{ count: string }>(
+      `select count(*) from public.inventory_movements
+       where business_id = $1::uuid and reference_type = 'scan_item'
+         and reference_id = any($2::uuid[])`,
+      [businessId, [scanA.scanItemId, scanB.scanItemId]]
+    );
+    expect(Number(movements.rows[0].count)).toBe(2);
+  });
+
+  it("blocks duplicate scan variant keys but keeps manual duplicates for combine", async () => {
+    const owner = await createUser();
+    const businessId = await createBusiness(owner);
+    const catalogId = await createCatalogCard();
+    const scan = await createScanItem({ businessId, catalogId });
+
+    await harness.withAuth({ role: "authenticated", userId: owner }, (client) =>
+      client.query(
+        `select public.add_scan_item_to_inventory(
+           $1::uuid, $2::uuid, $3::uuid, null, $4::jsonb, 1, null, 'scan key seed'
+         )`,
+        [businessId, owner, scan.scanItemId, newScanItemPayload("KEY-SEED")]
+      )
+    );
+    const seeded = await harness.query<{ scan_variant_key: string }>(
+      "select scan_variant_key from public.inventory_items where business_id = $1::uuid",
+      [businessId]
+    );
+    expect(seeded.rows[0].scan_variant_key).toBeTruthy();
+
+    // A second scan-created row with the same variant key is rejected.
+    await expect(
+      harness.query(
+        `insert into public.inventory_items
+          (business_id, sku, card_name, game_slug, set_name, card_number,
+           language, rarity, finish, condition, quantity, reserved_quantity,
+           currency, listing_status, scan_variant_key)
+         values ($1::uuid, 'KEY-DUP', 'Pikachu', 'pokemon', 'Test Set', '25/100',
+           'en', 'Rare', 'holofoil', 'near_mint', 1, 0, 'USD', 'unlisted', $2)`,
+        [businessId, seeded.rows[0].scan_variant_key]
+      )
+    ).rejects.toMatchObject({ code: "23505" });
+
+    // Manual rows stay unkeyed, so legacy duplicates and combine still work.
+    const manualA = await createInventoryItem({
+      businessId,
+      sku: "MANUAL-A",
+      quantity: 1,
+      finish: "reverse_holo",
+    });
+    const manualB = await createInventoryItem({
+      businessId,
+      sku: "MANUAL-B",
+      quantity: 1,
+      finish: "reverse_holo",
+    });
+    expect(manualA).toBeTruthy();
+    expect(manualB).toBeTruthy();
+  });
+
   it("applies duplicate marketplace stock events only once concurrently", async () => {
     const owner = await createUser();
     const businessId = await createBusiness(owner);

@@ -157,17 +157,8 @@ export function ActivityLogWorkspace({
     <div className="space-y-4">
       <PageHeader
         title="Activity Log"
-        description={`${businessName} · Recorded inventory, scanning, marketplace, and order events from this workspace.`}
-        breadcrumbs={[
-          { label: "Dashboard", href: "/dashboard" },
-          { label: "Activity Log" },
-        ]}
+        description={`${businessName} · Recorded inventory, scanning, marketplace, and order events. Only real workspace events appear; history is not backfilled.`}
       />
-
-      <div className="rounded-lg border bg-muted/30 px-3 py-2 text-[11px] text-muted-foreground">
-        This log shows only events recorded by DeckLedger in this workspace. No
-        historical activity is generated or backfilled.
-      </div>
 
       <Card className="shadow-xs">
         <CardContent className="space-y-3 p-3">
@@ -250,7 +241,7 @@ export function ActivityLogWorkspace({
                 setPage(1);
               }}
               aria-pressed={category === "all"}
-              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[11px] font-medium transition-colors duration-150 ${
                 category === "all"
                   ? "border-primary bg-primary text-primary-foreground"
                   : "bg-background text-muted-foreground hover:bg-muted hover:text-foreground"
@@ -268,7 +259,7 @@ export function ActivityLogWorkspace({
                   setPage(1);
                 }}
                 aria-pressed={category === id}
-                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[11px] font-medium transition-colors duration-150 ${
                   category === id
                     ? "border-primary bg-primary text-primary-foreground"
                     : "bg-background text-muted-foreground hover:bg-muted hover:text-foreground"
@@ -291,13 +282,26 @@ export function ActivityLogWorkspace({
 
       {events.length === 0 ? (
         <Card className="border-dashed shadow-none">
-          <CardContent className="px-4 py-12 text-center">
-            <Clock className="mx-auto h-6 w-6 text-muted-foreground" />
-            <p className="mt-2 text-sm font-semibold">No activity recorded yet</p>
-            <p className="mx-auto mt-1 max-w-md text-xs text-muted-foreground">
-              Inventory additions, scan sessions, listing changes, and orders
-              will appear here as they are recorded.
-            </p>
+          <CardContent className="flex flex-col items-center gap-3 px-4 py-12 text-center">
+            <div className="flex h-10 w-10 items-center justify-center rounded-full bg-primary/10 text-primary">
+              <Clock className="h-5 w-5" />
+            </div>
+            <div className="space-y-1">
+              <p className="text-sm font-semibold">No activity recorded yet</p>
+              <p className="mx-auto max-w-md text-xs text-muted-foreground">
+                Inventory additions, scan sessions, listing changes, and orders
+                will appear here as they are recorded.
+              </p>
+            </div>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-9 text-xs"
+              nativeButton={false}
+              render={<Link href="/inventory" />}
+            >
+              Open Inventory
+            </Button>
           </CardContent>
         </Card>
       ) : filtered.length === 0 ? (
@@ -311,7 +315,7 @@ export function ActivityLogWorkspace({
               type="button"
               size="sm"
               variant="outline"
-              className="h-8 text-xs"
+              className="h-9 text-xs"
               onClick={resetFilters}
             >
               <RotateCcw className="mr-1 h-3 w-3" />
@@ -326,11 +330,11 @@ export function ActivityLogWorkspace({
               {visible.map((event) => (
                 <div
                   key={event.id}
-                  className="flex flex-col gap-1.5 p-3 sm:flex-row sm:items-start sm:justify-between"
+                  className="flex flex-col gap-1.5 px-3 py-2.5 transition-colors hover:bg-muted/20 sm:flex-row sm:items-start sm:justify-between"
                 >
                   <div className="flex min-w-0 items-start gap-2.5">
                     <span
-                      className={`mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-md ${categoryBadgeClass(event.category)}`}
+                      className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg ${categoryBadgeClass(event.category)}`}
                     >
                       <CategoryIcon category={event.category} />
                     </span>

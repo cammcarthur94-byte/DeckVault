@@ -32,14 +32,17 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   // hydration; restore the stored/system preference right after mount.
   const [theme, setThemeState] = useState<Theme>("system");
   const [systemTheme, setSystemTheme] = useState<"light" | "dark">("light");
+  const [mounted, setMounted] = useState(false);
 
   const resolvedTheme: "light" | "dark" =
     theme === "system" ? systemTheme : theme;
 
   useEffect(() => {
-    const root = document.documentElement;
-    root.classList.toggle("dark", resolvedTheme === "dark");
-  }, [resolvedTheme]);
+    // Wait for the stored/system preference before changing the class, so the
+    // pre-paint theme script is not undone during hydration.
+    if (!mounted) return;
+    document.documentElement.classList.toggle("dark", resolvedTheme === "dark");
+  }, [mounted, resolvedTheme]);
 
   useEffect(() => {
     const initial = window.setTimeout(() => {
@@ -52,6 +55,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
         // Ignore unavailable local storage.
       }
       setSystemTheme(getSystemTheme());
+      setMounted(true);
     }, 0);
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
     const listener = (e: MediaQueryListEvent) =>

@@ -15,6 +15,7 @@ import {
   detectLanguageFromText,
   extractDeterministicOcrSignals,
 } from "@/lib/scanning/ocr-signals";
+import { normalizeLanguageCode } from "@/lib/scanning/language";
 import {
   compareImageSignatures,
   compareImageSignaturesDetailed,
@@ -393,16 +394,20 @@ export function scoreCandidate(
       ...(extraction.independentOcrLines ?? []),
     ].join(" ")
   );
-  const extLang = normalizeText(scriptLang || extraction.language);
-  const catLang = normalizeText(card.language);
-  if (extLang && catLang) {
+  const extLang =
+    normalizeLanguageCode(scriptLang || extraction.language) ??
+    normalizeText(scriptLang || extraction.language);
+  const catLang =
+    normalizeLanguageCode(card.language) ?? normalizeText(card.language);
+  const catalogLanguageIsDefault = card.language_source === "provider_default";
+  if (extLang && catLang && !catalogLanguageIsDefault) {
     if (extLang === catLang) {
       score += 0.06;
-      matchedSignals.push(`Language ${card.language.toUpperCase()}`);
+      matchedSignals.push(`Language ${(catLang || card.language).toUpperCase()}`);
     } else {
       score -= 0.25;
       conflicts.push(
-        `Language mismatch (${extLang.toUpperCase()} vs ${card.language.toUpperCase()})`
+        `Language mismatch (${extLang.toUpperCase()} vs ${catLang.toUpperCase()})`
       );
     }
   }

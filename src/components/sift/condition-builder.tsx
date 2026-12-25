@@ -111,7 +111,7 @@ function MultiValueInput({
   }
 
   return (
-    <div className="flex min-h-8 flex-wrap items-center gap-1 rounded-lg border border-input bg-background px-1.5 py-1 focus-within:border-ring focus-within:ring-3 focus-within:ring-ring/50">
+    <div className="flex min-h-9 flex-wrap items-center gap-1 rounded-lg border border-input bg-background px-1.5 py-1 focus-within:border-ring focus-within:ring-3 focus-within:ring-ring/50">
       {values.map((v) => (
         <span
           key={v}
@@ -487,7 +487,7 @@ export function ConditionBuilder({
           )}
 
           {isSiftConditionGroup(node) ? (
-            <div className="space-y-2 rounded-lg border border-dashed bg-muted/20 p-2.5">
+            <div className="space-y-2 rounded-xl border border-dashed bg-muted/20 p-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5">
                   <span className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">

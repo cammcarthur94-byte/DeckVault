@@ -321,23 +321,23 @@ export function CardmarketSettingsPanel({
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-3">
-              <div className="overflow-hidden rounded-md border">
-                <table className="w-full text-xs">
-                  <thead className="bg-muted/40 text-muted-foreground">
+              <div className="overflow-x-auto rounded-xl border border-border/60">
+                <table className="w-full min-w-[360px] text-xs">
+                  <thead className="bg-muted/40 text-[11px] uppercase tracking-wide text-muted-foreground">
                     <tr>
-                      <th className="px-2.5 py-1.5 text-left font-medium">
+                      <th className="px-3 py-2.5 text-left font-medium">
                         DeckLedger / TCGplayer
                       </th>
-                      <th className="px-2.5 py-1.5 text-left font-medium">
+                      <th className="px-3 py-2.5 text-left font-medium">
                         Cardmarket
                       </th>
                     </tr>
                   </thead>
                   <tbody className="divide-y">
                     {CARDMARKET_CONDITION_MAPPING_ROWS.map((row) => (
-                      <tr key={row.us}>
-                        <td className="px-2.5 py-1.5">{row.us}</td>
-                        <td className="px-2.5 py-1.5 font-medium">
+                      <tr key={row.us} className="table-row-hover hover:bg-muted/30">
+                        <td className="px-3 py-2.5">{row.us}</td>
+                        <td className="break-words px-3 py-2.5 font-medium">
                           {row.us.includes("Heavily")
                             ? CARDMARKET_HP_MAPPING_LABELS[settings.hpMapping]
                             : `${row.cardmarket} (${row.note})`}

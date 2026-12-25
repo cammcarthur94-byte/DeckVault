@@ -14,6 +14,8 @@ import {
   X,
 } from "lucide-react";
 import type { ScanHistorySession } from "@/lib/scanning/history";
+import { formatScanTimestamp } from "@/lib/scanning/format";
+import { formatCurrencyValue } from "@/lib/pricing/currency";
 import { summarizeScanHistory } from "@/lib/scanning/history";
 import { PageHeader } from "@/components/shared/page-header";
 import { MetricCard } from "@/components/shared/metric-card";
@@ -34,6 +36,7 @@ import {
 interface ScanHistoryWorkspaceProps {
   sessions: ScanHistorySession[];
   businessName: string;
+  currency?: string;
 }
 
 const STATUS_ITEMS: Record<string, string> = {
@@ -115,20 +118,13 @@ function itemStatusClass(status: string): string {
 }
 
 function formatDate(value: string): string {
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "—";
-  return date.toLocaleString(undefined, {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  });
+  return formatScanTimestamp(value);
 }
 
 export function ScanHistoryWorkspace({
   sessions,
   businessName,
+  currency = "USD",
 }: ScanHistoryWorkspaceProps) {
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
@@ -456,9 +452,9 @@ export function ScanHistoryWorkspace({
             const expanded = expandedIds.has(session.id);
             const outstanding = session.needsReviewCount + session.failedCount;
             return (
-              <Card key={session.id} className="shadow-xs">
+              <Card key={session.id} className="shadow-xs transition-shadow duration-200 hover:shadow-md">
                 <CardContent className="p-0">
-                  <div className="flex flex-col gap-2 p-3 sm:flex-row sm:items-start sm:justify-between">
+                  <div className="flex flex-col gap-2 p-2.5 sm:flex-row sm:items-start sm:justify-between">
                     <div className="flex min-w-0 items-start gap-2">
                       <button
                         type="button"
@@ -475,7 +471,7 @@ export function ScanHistoryWorkspace({
                       </button>
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
-                          <p className="truncate text-sm font-semibold">
+                          <p className="break-words text-sm font-semibold">
                             {session.name}
                           </p>
                           <span
@@ -496,22 +492,20 @@ export function ScanHistoryWorkspace({
                             <>
                               <span>·</span>
                               <span>
-                                Value $
-                                {session.totalMarketValue.toLocaleString(undefined, {
-                                  minimumFractionDigits: 2,
-                                  maximumFractionDigits: 2,
-                                })}
+                                Value {formatCurrencyValue(session.totalMarketValue, currency)}
                               </span>
                             </>
                           )}
                         </p>
-                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px]">
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px]">
                           <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-emerald-700 dark:text-emerald-300">
                             Recognized {session.recognizedCount}
                           </span>
-                          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-800 dark:text-amber-200">
-                            Needs review {session.needsReviewCount}
-                          </span>
+                          {session.needsReviewCount > 0 && (
+                            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-800 dark:text-amber-200">
+                              Needs review {session.needsReviewCount}
+                            </span>
+                          )}
                           {session.failedCount > 0 && (
                             <span className="rounded bg-destructive/15 px-1.5 py-0.5 text-destructive">
                               Failed {session.failedCount}
@@ -536,7 +530,7 @@ export function ScanHistoryWorkspace({
                         </div>
                       </div>
                     </div>
-                    <div className="flex shrink-0 flex-wrap items-center gap-1.5 sm:pl-2">
+                    <div className="flex shrink-0 flex-wrap items-center gap-1.5 self-start sm:pl-2">
                       <Button
                         size="xs"
                         variant="outline"
@@ -572,9 +566,9 @@ export function ScanHistoryWorkspace({
                         </p>
                       ) : (
                         <>
-                          <div className="overflow-x-auto rounded-md border bg-background">
+                          <div className="table-scroll max-h-[50vh] overflow-y-auto rounded-xl border bg-background">
                             <table className="w-full min-w-[560px] text-xs">
-                              <thead className="border-b bg-muted/40 text-[11px] text-muted-foreground">
+                              <thead className="sticky top-0 z-10 border-b bg-muted/95 text-[11px] text-muted-foreground backdrop-blur">
                                 <tr>
                                   <th className="px-2.5 py-1.5 text-left font-medium">
                                     Card
@@ -592,9 +586,9 @@ export function ScanHistoryWorkspace({
                               </thead>
                               <tbody className="divide-y">
                                 {session.items.map((item) => (
-                                  <tr key={item.id}>
-                                    <td className="px-2.5 py-1.5">
-                                      <p className="font-medium">
+                                  <tr key={item.id} className="table-row-hover hover:bg-muted/30">
+                                    <td className="px-2.5 py-2">
+                                      <p className="font-medium break-words">
                                         {item.cardName || "Unidentified card"}
                                       </p>
                                       <p className="text-[10px] text-muted-foreground">
@@ -617,7 +611,7 @@ export function ScanHistoryWorkspace({
                                     </td>
                                     <td className="px-2.5 py-1.5 tabular-nums text-muted-foreground">
                                       {item.marketValue !== null
-                                        ? `$${item.marketValue.toFixed(2)}`
+                                        ? formatCurrencyValue(item.marketValue, currency)
                                         : "Price unavailable"}
                                     </td>
                                   </tr>

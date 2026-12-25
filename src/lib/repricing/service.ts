@@ -399,7 +399,9 @@ export async function loadRepricingPreview(
       marketValue: marketPrice,
       manualPrice,
       priceStatus: effectivePrice === null ? "unavailable" : manualPrice !== null ? "manual" : "market",
-      priceSource: exactPrice?.price_source ?? (inv.market_price ? "inventory market price" : null),
+      priceSource:
+        exactPrice?.price_source ??
+        (inv.market_price || inv.estimated_market_value ? "estimated market price" : null),
       priceRetrievedAt:
         (inv.price_updated_at as string | null) ??
         exactPrice?.retrieved_at ??

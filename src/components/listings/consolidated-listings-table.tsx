@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   AlertTriangle,
@@ -34,6 +34,11 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { TableEmptyRow } from "@/components/shared/table-empty-row";
+import {
+  TablePagination,
+  useTablePrefs,
+  type TableColumnDef,
+} from "@/components/shared/data-table";
 import { MarketplaceIcon } from "@/components/marketplaces/marketplace-icon";
 import { ListingCardImage } from "@/components/listings/listing-card-image";
 import {
@@ -731,6 +736,40 @@ export function ConsolidatedListingsTable({
   } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ListingRow | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [page, setPage] = useState(1);
+  const tableColumns = useMemo<TableColumnDef[]>(() => {
+    const labels: Record<ListingColumnId, string> = {
+      card: "Card",
+      quantity: "Available",
+      marketplace: "Marketplaces",
+      set: "Set",
+      rarity: "Rarity",
+      finish: "Finish",
+      condition: "Condition",
+      sku: "SKU",
+      marketValue: "Market Value",
+      price: "Price",
+      fees: "Est. Fees",
+      estimatedProfit: "Est. Profit",
+      listingTemplate: "Template",
+      status: "Status",
+      actions: "Actions",
+    };
+    return visibleColumns.map((id) => ({
+      id,
+      label: labels[id] ?? id,
+      locked: true,
+    }));
+  }, [visibleColumns]);
+  const prefs = useTablePrefs("consolidated-listings", tableColumns, {
+    defaultPageSize: 25,
+  });
+  const pageCount = Math.max(1, Math.ceil(groups.length / prefs.pageSize));
+  const safePage = Math.min(page, pageCount);
+  const pagedGroups = groups.slice(
+    (safePage - 1) * prefs.pageSize,
+    safePage * prefs.pageSize
+  );
 
   const hasColumn = (id: ListingColumnId) => visibleColumns.includes(id);
   const toggleExpanded = (id: string) => {
@@ -1032,9 +1071,15 @@ export function ConsolidatedListingsTable({
   return (
     <>
       {/* Desktop Table */}
-      <div className="hidden overflow-x-auto rounded-xl border bg-card shadow-xs lg:block">
-        <table className="w-full min-w-[760px] text-sm">
-          <thead className="border-b bg-muted/40 text-xs text-muted-foreground">
+      <div
+        className={cn(
+          "hidden overflow-hidden rounded-2xl border border-border/60 bg-card shadow-xs lg:block",
+          prefs.density === "compact" && "[&_tbody_td]:py-1.5"
+        )}
+      >
+        <div className="table-scroll max-h-[720px] overflow-y-auto">
+        <table className="w-full min-w-[760px] text-xs">
+          <thead className="sticky top-0 z-10 border-b bg-muted/95 text-[11px] text-muted-foreground backdrop-blur">
             <tr>
               <th className="w-10 px-3 py-2.5 text-left">
                 <input
@@ -1137,7 +1182,7 @@ export function ConsolidatedListingsTable({
                 }
               />
             ) : (
-              groups.map((group) => {
+              pagedGroups.map((group) => {
                 const expanded = expandedIds.has(group.inventoryItemId);
                 const selected = selectedIds.has(group.inventoryItemId);
                 const syncing = syncingItemIds.has(group.inventoryItemId);
@@ -1182,7 +1227,7 @@ export function ConsolidatedListingsTable({
                     <tr
                       onClick={(e) => handleRowClick(e, group)}
                       className={cn(
-                        "cursor-pointer border-b align-middle transition-colors hover:bg-muted/25",
+                        "cursor-pointer border-b align-middle transition-colors hover:bg-muted/30",
                         expanded && "bg-muted/20",
                         selected && "bg-primary/[0.03]",
                         group.hasOversellRisk && "bg-destructive/[0.03]"
@@ -1225,7 +1270,7 @@ export function ConsolidatedListingsTable({
                                 onClick={() =>
                                   toggleExpanded(group.inventoryItemId)
                                 }
-                                className="block max-w-[280px] truncate text-left text-sm font-medium text-foreground hover:underline"
+                                className="block max-w-[280px] truncate text-left text-xs font-medium text-foreground hover:underline"
                               >
                                 {group.inventory.card_name}
                               </button>
@@ -1456,12 +1501,28 @@ export function ConsolidatedListingsTable({
             )}
           </tbody>
         </table>
+        </div>
       </div>
+      {groups.length > 0 && (
+        <div className="hidden overflow-hidden rounded-2xl border border-border/60 bg-card shadow-xs lg:block">
+          <TablePagination
+            page={safePage}
+            pageCount={pageCount}
+            pageSize={prefs.pageSize}
+            total={groups.length}
+            onPageChange={setPage}
+            onPageSizeChange={(size) => {
+              prefs.setPageSize(size);
+              setPage(1);
+            }}
+          />
+        </div>
+      )}
 
       {/* Mobile Card List */}
       <div className="space-y-2.5 lg:hidden">
         {groups.length === 0 ? (
-          <div className="rounded-xl border bg-card p-6 text-center">
+          <div className="rounded-lg border border-dashed bg-card p-6 text-center">
             <p className="text-sm font-medium">
               {allGroupCount === 0 ? "No inventory yet" : "No matching listings"}
             </p>
@@ -1517,7 +1578,7 @@ export function ConsolidatedListingsTable({
                 key={group.inventoryItemId}
                 onClick={(e) => handleRowClick(e, group)}
                 className={cn(
-                  "cursor-pointer rounded-xl border bg-card p-3 shadow-xs",
+                  "cursor-pointer rounded-xl border border-border/60 bg-card p-3 shadow-xs transition-shadow duration-200 hover:shadow-sm",
                   group.hasOversellRisk && "border-destructive/40"
                 )}
               >
@@ -1534,7 +1595,7 @@ export function ConsolidatedListingsTable({
                     <button
                       type="button"
                       onClick={() => toggleExpanded(group.inventoryItemId)}
-                      className="block max-w-full truncate text-left text-sm font-medium hover:underline"
+                      className="block max-w-full truncate text-left text-xs font-medium hover:underline"
                     >
                       {group.inventory.card_name}
                     </button>

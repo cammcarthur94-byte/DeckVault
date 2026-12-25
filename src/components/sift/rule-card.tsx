@@ -223,7 +223,7 @@ export function RuleCard({
         e.preventDefault();
         onDrop();
       }}
-      className={`rounded-lg border bg-card shadow-xs transition-colors ${
+      className={`rounded-2xl border border-border/60 bg-card shadow-xs transition-all duration-200 ease-out hover:border-primary/25 hover:shadow-sm ${
         dragging ? "opacity-50 ring-2 ring-primary/40" : ""
       } ${!rule.is_active ? "bg-muted/20" : ""} ${
         errors.length > 0 ? "border-amber-500/60" : ""

@@ -6,6 +6,8 @@ import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
   Archive,
+  Search,
+  X,
   ArrowLeft,
   ArrowRight,
   CheckCircle2,
@@ -37,7 +39,29 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { FxIndicator } from "@/components/shared/fx-indicator";
+import { TableEmptyRow } from "@/components/shared/table-empty-row";
+import {
+  ClearFiltersButton,
+  SortableHeader,
+  TableColumnsMenu,
+  TablePagination,
+  useSortableRows,
+  useTablePrefs,
+  type TableColumnDef,
+} from "@/components/shared/data-table";
+import { ConfirmationDialog } from "@/components/shared/confirmation-dialog";
+import { formatCurrencyValue, formatWorkspaceMoney } from "@/lib/pricing/currency";
 import { cn } from "@/lib/utils";
+
+const CLEANUP_COLUMNS: TableColumnDef[] = [
+  { id: "card", label: "Card", locked: true },
+  { id: "set", label: "Set" },
+  { id: "qty", label: "Qty" },
+  { id: "location", label: "Location" },
+  { id: "cost", label: "Cost" },
+  { id: "action", label: "Action", locked: true },
+];
 
 const CATEGORY_IDS: CleanupCategoryId[] = [
   "duplicates",
@@ -78,19 +102,6 @@ function isCategoryId(value: string | null | undefined): value is CleanupCategor
   return Boolean(value) && CATEGORY_IDS.includes(value as CleanupCategoryId);
 }
 
-function formatMoney(value: number | null, currency?: string | null): string {
-  if (value === null) return "—";
-  try {
-    return new Intl.NumberFormat("en-US", {
-      style: "currency",
-      currency: (currency || "USD").toUpperCase(),
-      maximumFractionDigits: 2,
-    }).format(value);
-  } catch {
-    return `${(currency || "USD").toUpperCase()} ${value.toFixed(2)}`;
-  }
-}
-
 interface LocationOption {
   id: string;
   code: string;
@@ -101,6 +112,8 @@ interface LocationOption {
 interface InventoryCleanupViewProps {
   report: InventoryCleanupReport;
   initialCategory?: string | null;
+  /** Workspace currency used to display all money values. */
+  baseCurrency?: string | null;
 }
 
 function InlineCostEditor({
@@ -215,8 +228,15 @@ function InlineLocationSelect({
 export function InventoryCleanupView({
   report,
   initialCategory,
+  baseCurrency = "USD",
 }: InventoryCleanupViewProps) {
   const router = useRouter();
+  const workspaceCurrency = (baseCurrency || "USD").toUpperCase();
+  const money = (value: number | null | undefined, sourceCurrency?: string | null) =>
+    formatWorkspaceMoney(value, {
+      workspaceCurrency,
+      sourceCurrency: sourceCurrency ?? workspaceCurrency,
+    });
   const initial: CleanupCategoryId = isCategoryId(initialCategory)
     ? initialCategory
     : report.categories.find((category) => category.count > 0)?.id ??
@@ -224,6 +244,8 @@ export function InventoryCleanupView({
   const [activeCategory, setActiveCategory] =
     useState<CleanupCategoryId>(initial);
   const [fixingIssueId, setFixingIssueId] = useState<string | null>(null);
+  const [tableSearch, setTableSearch] = useState("");
+  const [tablePage, setTablePage] = useState(1);
   const [notice, setNotice] = useState<{
     tone: "success" | "error";
     text: string;
@@ -233,6 +255,12 @@ export function InventoryCleanupView({
   const [bulkLocation, setBulkLocation] = useState("");
   const [bulkCost, setBulkCost] = useState("");
   const [bulkBusy, setBulkBusy] = useState<"location" | "cost" | null>(null);
+  const [pendingBulk, setPendingBulk] = useState<{
+    action: "location" | "cost";
+    label: string;
+    parsedCost: number;
+    itemIds: string[];
+  } | null>(null);
   const [detailRow, setDetailRow] = useState<CleanupAffectedItem | null>(null);
   const [detailBusy, setDetailBusy] = useState(false);
   const [duplicateChoices, setDuplicateChoices] = useState<Record<string, string>>(
@@ -270,6 +298,8 @@ export function InventoryCleanupView({
   function selectCategory(id: CleanupCategoryId) {
     if (id === activeCategory) return;
     setActiveCategory(id);
+    setTablePage(1);
+    setTableSearch("");
     setSelectedIds(new Set());
     setBulkLocation("");
     setBulkCost("");
@@ -415,9 +445,15 @@ export function InventoryCleanupView({
     const label =
       action === "location"
         ? `Assign ${locations.find((l) => l.id === bulkLocation)?.code ?? "location"} to ${itemIds.length} item${itemIds.length === 1 ? "" : "s"}?`
-        : `Set acquisition cost to ${formatMoney(parsedCost, "USD")} for ${itemIds.length} item${itemIds.length === 1 ? "" : "s"}?`;
-    if (typeof window !== "undefined" && !window.confirm(label)) return;
+        : `Set acquisition cost to ${formatCurrencyValue(parsedCost, workspaceCurrency)} for ${itemIds.length} item${itemIds.length === 1 ? "" : "s"}?`;
+    setPendingBulk({ action, label, parsedCost, itemIds });
+  }
 
+  async function runBulk(
+    action: "location" | "cost",
+    itemIds: string[],
+    parsedCost: number
+  ) {
     setBulkBusy(action);
     setNotice(null);
     try {
@@ -603,6 +639,58 @@ export function InventoryCleanupView({
     [report.categories, activeCategory]
   );
   const rows = report.affected[activeCategory] ?? [];
+  const cleanupPrefs = useTablePrefs("inventory-cleanup", CLEANUP_COLUMNS, {
+    defaultPageSize: 25,
+  });
+  const cleanupQuery = tableSearch.trim().toLowerCase();
+  const filteredRows = useMemo(() => {
+    if (!cleanupQuery) return rows;
+    return rows.filter((row) =>
+      [
+        row.cardName,
+        row.sku,
+        row.setName ?? "",
+        row.cardNumber ?? "",
+        row.location ?? "",
+        ...row.reasons,
+      ]
+        .join(" ")
+        .toLowerCase()
+        .includes(cleanupQuery)
+    );
+  }, [rows, cleanupQuery]);
+  const cleanupAccessors = useMemo(
+    () => ({
+      card: (row: CleanupAffectedItem) => row.cardName,
+      set: (row: CleanupAffectedItem) => row.setName ?? "",
+      qty: (row: CleanupAffectedItem) => row.quantity,
+      location: (row: CleanupAffectedItem) => row.location ?? "",
+      cost: (row: CleanupAffectedItem) => row.acquisitionCost ?? -1,
+    }),
+    []
+  );
+  const {
+    sortedRows: sortedCleanupRows,
+    sortKey: cleanupSortKey,
+    sortDirection: cleanupSortDirection,
+    toggleSort: toggleCleanupSort,
+  } = useSortableRows(filteredRows, cleanupAccessors, {
+    key: "card",
+    direction: "asc",
+  });
+  const cleanupPageCount = Math.max(
+    1,
+    Math.ceil(sortedCleanupRows.length / cleanupPrefs.pageSize)
+  );
+  const safeCleanupPage = Math.min(tablePage, cleanupPageCount);
+  const pagedCleanupRows = sortedCleanupRows.slice(
+    (safeCleanupPage - 1) * cleanupPrefs.pageSize,
+    safeCleanupPage * cleanupPrefs.pageSize
+  );
+  const cleanupCellPad =
+    cleanupPrefs.density === "compact" ? "py-1.5" : "py-2.5";
+
+
   const totalIssues = report.categories.reduce(
     (sum, category) => sum + category.count,
     0
@@ -651,7 +739,7 @@ export function InventoryCleanupView({
             <ArrowLeft className="mr-1 h-3.5 w-3.5" />
             Back to Inventory
           </Button>
-          <div className="flex flex-wrap items-center gap-2 rounded-md border bg-card px-3 py-1.5 text-xs shadow-xs">
+          <div className="flex flex-wrap items-center gap-2 rounded-md bg-card px-3 py-1.5 text-xs shadow-[0_1px_2px_rgba(15,23,42,0.06)]">
             <span className="font-semibold">Inventory Health:</span>
             {uniqueAffectedItemCount === 0 ? (
               <span className="inline-flex items-center gap-1 font-medium text-emerald-700 dark:text-emerald-300">
@@ -740,15 +828,23 @@ export function InventoryCleanupView({
                           aria-label={`${category.label} (${category.count})`}
                           onClick={() => selectCategory(category.id)}
                           className={cn(
-                            "flex w-full items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-left text-xs transition-colors",
+                            "flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors",
                             active
-                              ? "border-primary/50 bg-primary/5 font-semibold text-foreground"
-                              : "border-transparent text-muted-foreground hover:border-border hover:bg-muted/40 hover:text-foreground"
+                              ? "bg-primary/10 font-semibold text-foreground"
+                              : category.count > 0
+                                ? "text-foreground hover:bg-muted/50"
+                                : "text-muted-foreground/70 hover:bg-muted/40 hover:text-muted-foreground",
+                            category.count === 0 && !active && "opacity-70"
                           )}
                         >
                           <span className="flex min-w-0 items-center gap-1.5 truncate">
-                            {category.count > 0 && (
+                            {category.count > 0 ? (
                               <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
+                            ) : (
+                              <CheckCircle2
+                                className="h-3 w-3 shrink-0 text-emerald-600/50 dark:text-emerald-400/50"
+                                aria-hidden="true"
+                              />
                             )}
                             {category.label}
                           </span>
@@ -756,8 +852,8 @@ export function InventoryCleanupView({
                             className={cn(
                               "shrink-0 rounded-full px-1.5 py-0.5 text-[10px] tabular-nums",
                               category.count > 0
-                                ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
-                                : "bg-muted text-muted-foreground"
+                                ? "bg-amber-500/15 font-semibold text-amber-700 dark:text-amber-300"
+                                : "text-muted-foreground/70"
                             )}
                           >
                             {category.count.toLocaleString()}
@@ -838,7 +934,7 @@ export function InventoryCleanupView({
                           Consolidated by marketplace account and cause.
                         </span>
                       </div>
-                      <div className="divide-y rounded-lg border bg-background">
+                      <div className="divide-y rounded-lg bg-muted/20">
                         {report.consolidatedMarketplaceIssues.map((issue) => (
                           <div
                             key={issue.id}
@@ -944,7 +1040,7 @@ export function InventoryCleanupView({
                         return (
                           <div
                             key={finding.key}
-                            className="rounded-lg border bg-background p-3"
+                            className="rounded-lg bg-muted/25 p-3"
                           >
                             <div className="flex flex-wrap items-start justify-between gap-2">
                               <div className="min-w-0 space-y-1">
@@ -996,14 +1092,15 @@ export function InventoryCleanupView({
                             <div className="mt-3 grid gap-2 md:grid-cols-2">
                               {finding.listings.map((listing) => {
                                 const selected = keepId === listing.id;
+                                const priceMoney = money(listing.price, listing.currency);
                                 return (
                                   <label
                                     key={listing.id}
                                     className={cn(
-                                      "block cursor-pointer rounded-md border p-2.5 text-xs transition-colors",
+                                      "block cursor-pointer rounded-md p-2.5 text-xs transition-colors",
                                       selected
-                                        ? "border-primary bg-primary/5 ring-1 ring-primary/30"
-                                        : "hover:bg-muted/30"
+                                        ? "bg-primary/5 ring-1 ring-primary/30"
+                                        : "bg-background/60 hover:bg-muted/40"
                                     )}
                                   >
                                     <div className="flex items-start justify-between gap-2">
@@ -1054,10 +1151,14 @@ export function InventoryCleanupView({
                                       <div>
                                         <dt className="text-muted-foreground">Price</dt>
                                         <dd className="tabular-nums">
-                                          {formatMoney(
-                                            listing.price,
-                                            listing.currency
-                                          )}
+                                          {priceMoney.text}
+                                          {priceMoney.converted &&
+                                            priceMoney.fromCurrency && (
+                                              <FxIndicator
+                                                from={priceMoney.fromCurrency}
+                                                to={workspaceCurrency}
+                                              />
+                                            )}
                                         </dd>
                                       </div>
                                       <div>
@@ -1142,11 +1243,53 @@ export function InventoryCleanupView({
                     Nothing to clean up in this category.
                   </div>
                 ) : (
-                  <div className="overflow-x-auto rounded-lg border">
+                  <div className="space-y-2.5">
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                      <div className="relative w-full sm:max-w-xs">
+                        <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted-foreground" />
+                        <Input
+                          className="h-8 pl-8 pr-7 text-xs"
+                          placeholder="Search card, SKU, set, location, reason..."
+                          aria-label="Search this cleanup list"
+                          value={tableSearch}
+                          onChange={(e) => {
+                            setTableSearch(e.target.value);
+                            setTablePage(1);
+                          }}
+                        />
+                        {tableSearch && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTableSearch("");
+                              setTablePage(1);
+                            }}
+                            aria-label="Clear search"
+                            className="absolute right-2.5 top-2 h-4 w-4 text-muted-foreground hover:text-foreground"
+                          >
+                            <X className="h-4 w-4" />
+                          </button>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <ClearFiltersButton
+                          show={Boolean(tableSearch)}
+                          onClick={() => {
+                            setTableSearch("");
+                            setTablePage(1);
+                          }}
+                        />
+                        <TableColumnsMenu
+                          columns={CLEANUP_COLUMNS}
+                          prefs={cleanupPrefs}
+                        />
+                      </div>
+                    </div>
+                  <div className="table-scroll max-h-[70vh] overflow-y-auto rounded-xl bg-muted/10">
                     <table className="w-full min-w-[820px] text-xs">
-                      <thead className="border-b bg-muted/40 text-[11px] text-muted-foreground">
+                      <thead className="sticky top-0 z-10 border-b bg-muted/90 text-[11px] text-muted-foreground backdrop-blur">
                         <tr>
-                          <th className="w-9 px-3 py-2 text-left">
+                          <th className="w-9 bg-muted/40 px-3 py-2 text-left">
                             <input
                               type="checkbox"
                               checked={allRowsSelected}
@@ -1155,27 +1298,92 @@ export function InventoryCleanupView({
                               className="h-3.5 w-3.5 cursor-pointer accent-primary"
                             />
                           </th>
-                          <th className="px-3 py-2 text-left font-medium">Card</th>
-                          <th className="px-3 py-2 text-left font-medium">Set</th>
-                          <th className="w-14 px-3 py-2 text-left font-medium">
-                            Qty
-                          </th>
-                          <th className="px-3 py-2 text-left font-medium">
-                            Location
-                          </th>
-                          <th className="px-3 py-2 text-left font-medium">Cost</th>
-                          <th className="px-3 py-2 text-right font-medium">
+                          <SortableHeader
+                            label="Card"
+                            columnKey="card"
+                            sortKey={cleanupSortKey}
+                            sortDirection={cleanupSortDirection}
+                            onSort={toggleCleanupSort}
+                          />
+                          {cleanupPrefs.isVisible("set") && (
+                            <SortableHeader
+                              label="Set"
+                              columnKey="set"
+                              sortKey={cleanupSortKey}
+                              sortDirection={cleanupSortDirection}
+                              onSort={toggleCleanupSort}
+                            />
+                          )}
+                          {cleanupPrefs.isVisible("qty") && (
+                            <SortableHeader
+                              label="Qty"
+                              columnKey="qty"
+                              sortKey={cleanupSortKey}
+                              sortDirection={cleanupSortDirection}
+                              onSort={toggleCleanupSort}
+                            />
+                          )}
+                          {cleanupPrefs.isVisible("location") && (
+                            <SortableHeader
+                              label="Location"
+                              columnKey="location"
+                              sortKey={cleanupSortKey}
+                              sortDirection={cleanupSortDirection}
+                              onSort={toggleCleanupSort}
+                            />
+                          )}
+                          {cleanupPrefs.isVisible("cost") && (
+                            <SortableHeader
+                              label="Cost"
+                              columnKey="cost"
+                              sortKey={cleanupSortKey}
+                              sortDirection={cleanupSortDirection}
+                              onSort={toggleCleanupSort}
+                            />
+                          )}
+                          <th className="bg-muted/40 px-3 py-2 text-right text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
                             Action
                           </th>
                         </tr>
                       </thead>
                       <tbody className="divide-y">
-                        {rows.map((row) => (
+                        {pagedCleanupRows.length === 0 && (
+                          <TableEmptyRow
+                            colSpan={
+                              3 +
+                              ["set", "qty", "location", "cost"].filter((id) =>
+                                cleanupPrefs.isVisible(id)
+                              ).length
+                            }
+                            icon={<Search className="h-4 w-4" />}
+                            title="No items match this search"
+                            description="Try a different search term or clear the search."
+                            action={
+                              <Button
+                                type="button"
+                                size="xs"
+                                variant="outline"
+                                onClick={() => setTableSearch("")}
+                              >
+                                Clear filters
+                              </Button>
+                            }
+                          />
+                        )}
+                        {pagedCleanupRows.map((row) => {
+                          const recordHref = `/inventory?q=${encodeURIComponent(row.sku)}`;
+                          const costMoney = money(row.acquisitionCost, row.currency);
+                          return (
                           <tr
                             key={row.itemId}
-                            className="align-middle hover:bg-muted/20"
+                            onClick={(e) => {
+                              const target = e.target as HTMLElement;
+                              if (target.closest("a,button,input,select,label,textarea")) return;
+                              router.push(recordHref);
+                            }}
+                            className="table-row-hover cursor-pointer align-middle hover:bg-muted/35"
                           >
-                            <td className="px-3 py-2.5">
+                            <td className={`px-3 ${cleanupCellPad}`}>
                               <input
                                 type="checkbox"
                                 checked={selectedIds.has(row.itemId)}
@@ -1184,26 +1392,38 @@ export function InventoryCleanupView({
                                 className="h-3.5 w-3.5 cursor-pointer accent-primary"
                               />
                             </td>
-                            <td className="max-w-[320px] px-3 py-2.5">
-                              <p className="truncate font-medium text-foreground">
+                            <td className={`max-w-[360px] px-3 ${cleanupCellPad}`}>
+                              <Link
+                                href={recordHref}
+                                className="block truncate font-medium text-foreground underline-offset-2 hover:text-primary hover:underline"
+                                title={`Open ${row.cardName} in Inventory`}
+                              >
                                 {row.cardName}
+                              </Link>
+                              <p className="mt-0.5 font-mono text-[11px] text-muted-foreground">
+                                {row.sku}
                               </p>
-                              <p className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] text-muted-foreground">
-                                <span className="font-mono">{row.sku}</span>
-                                {row.reasons.map((reason) => (
-                                  <span
-                                    key={reason}
-                                    className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-300"
-                                    title={reason}
-                                  >
-                                    <AlertTriangle className="h-3 w-3 shrink-0" />
-                                    <span className="truncate">{reason}</span>
-                                  </span>
-                                ))}
-                              </p>
+                              {row.reasons.length > 0 && (
+                                <div className="mt-1 flex flex-wrap gap-1">
+                                  {row.reasons.map((reason) => (
+                                    <span
+                                      key={reason}
+                                      className="inline-flex max-w-full items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium leading-tight text-amber-700 dark:text-amber-300"
+                                      title={reason}
+                                    >
+                                      <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+                                      <span className="truncate">{reason}</span>
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
                             </td>
-                            <td className="max-w-[180px] px-3 py-2.5">
-                              <p className="truncate text-xs">
+                            {cleanupPrefs.isVisible("set") && (
+                            <td className={`max-w-[180px] px-3 ${cleanupCellPad}`}>
+                              <p
+                                className="break-words text-xs"
+                                title={row.setName || undefined}
+                              >
                                 {row.setName || "—"}
                               </p>
                               {row.cardNumber && (
@@ -1212,10 +1432,14 @@ export function InventoryCleanupView({
                                 </p>
                               )}
                             </td>
-                            <td className="px-3 py-2.5 tabular-nums">
+                            )}
+                            {cleanupPrefs.isVisible("qty") && (
+                            <td className={`px-3 ${cleanupCellPad} tabular-nums`}>
                               {row.quantity}
                             </td>
-                            <td className="px-3 py-2.5">
+                            )}
+                            {cleanupPrefs.isVisible("location") && (
+                            <td className={`px-3 ${cleanupCellPad}`}>
                               {activeCategory === "unassigned_locations" ||
                               !row.locationId ? (
                                 <InlineLocationSelect
@@ -1233,7 +1457,9 @@ export function InventoryCleanupView({
                                 </span>
                               )}
                             </td>
-                            <td className="px-3 py-2.5">
+                            )}
+                            {cleanupPrefs.isVisible("cost") && (
+                            <td className={`px-3 ${cleanupCellPad}`}>
                               {activeCategory === "missing_costs" ||
                               row.acquisitionCost === null ? (
                                 <InlineCostEditor
@@ -1242,45 +1468,62 @@ export function InventoryCleanupView({
                                   onSave={(value) => saveCost(row, value)}
                                 />
                               ) : (
-                                <span className="tabular-nums">
-                                  {formatMoney(row.acquisitionCost, row.currency)}
+                                <span className="whitespace-nowrap tabular-nums">
+                                  {costMoney.text}
+                                  {costMoney.converted &&
+                                    costMoney.fromCurrency && (
+                                      <FxIndicator
+                                        from={costMoney.fromCurrency}
+                                        to={workspaceCurrency}
+                                      />
+                                    )}
                                 </span>
                               )}
                             </td>
-                            <td className="px-3 py-2.5 text-right">
-                              <div className="flex items-center justify-end gap-1">
-                                {activeCategory === "missing_details" && (
+                            )}
+                            <td className={`px-3 ${cleanupCellPad} text-right`}>
+                              <div className="flex items-center justify-end">
+                                {activeCategory === "missing_details" ? (
+                                  <Button
+                                    type="button"
+                                    size="xs"
+                                    className="h-7"
+                                    onClick={() => openDetailEditor(row)}
+                                  >
+                                    <Pencil className="mr-1 h-3 w-3" />
+                                    Fix Details
+                                  </Button>
+                                ) : (
                                   <Button
                                     type="button"
                                     size="xs"
                                     variant="outline"
                                     className="h-7"
-                                    onClick={() => openDetailEditor(row)}
+                                    nativeButton={false}
+                                    render={<Link href={recordHref} />}
                                   >
-                                    <Pencil className="mr-1 h-3 w-3" />
-                                    Edit Details
+                                    Open record
                                   </Button>
                                 )}
-                                <Button
-                                  type="button"
-                                  size="xs"
-                                  variant="ghost"
-                                  className="h-7"
-                                  nativeButton={false}
-                                  render={
-                                    <Link
-                                      href={`/inventory?q=${encodeURIComponent(row.sku)}`}
-                                    />
-                                  }
-                                >
-                                  Open
-                                </Button>
                               </div>
                             </td>
                           </tr>
-                        ))}
+                          );
+                        })}
                       </tbody>
                     </table>
+                  </div>
+                  <TablePagination
+                    page={safeCleanupPage}
+                    pageCount={cleanupPageCount}
+                    pageSize={cleanupPrefs.pageSize}
+                    total={sortedCleanupRows.length}
+                    onPageChange={setTablePage}
+                    onPageSizeChange={(size) => {
+                      cleanupPrefs.setPageSize(size);
+                      setTablePage(1);
+                    }}
+                  />
                   </div>
                 ))}
               </CardContent>
@@ -1574,6 +1817,21 @@ export function InventoryCleanupView({
           </form>
         </DialogContent>
       </Dialog>
+      <ConfirmationDialog
+        open={pendingBulk !== null}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) setPendingBulk(null);
+        }}
+        title="Apply bulk update?"
+        description={pendingBulk?.label ?? "Apply this update to the selected items?"}
+        confirmLabel="Apply update"
+        busy={bulkBusy !== null}
+        onConfirm={() => {
+          const pending = pendingBulk;
+          setPendingBulk(null);
+          if (pending) void runBulk(pending.action, pending.itemIds, pending.parsedCost);
+        }}
+      />
     </div>
   );
 }

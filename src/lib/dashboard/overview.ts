@@ -712,7 +712,7 @@ export function computeDashboardOverview(
         label: "Unidentified card scans",
         description: "Scanned cards awaiting verification before inventory",
         count: scanReviewCount,
-        href: "/scanning",
+        href: "/scanning/issues",
         actionLabel: "Review scans",
         priority: "needs_review",
       },

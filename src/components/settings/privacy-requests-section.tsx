@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
-import { CheckCircle2, Download, Loader2 } from "lucide-react";
+import { CheckCircle2, Download, Loader2, ShieldCheck } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -12,7 +12,11 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import { formatMoney } from "@/lib/inventory/table";
+import { formatCurrencyValue } from "@/lib/pricing/currency";
+
+function formatMoney(value: number, currency: string): string {
+  return formatCurrencyValue(value, currency || "USD");
+}
 
 export interface ShopifyPrivacyOrderItem {
   card_name?: string | null;
@@ -161,29 +165,41 @@ export function PrivacyRequestsSection({
           </p>
         )}
         {requests.length === 0 ? (
-          <p className="text-xs text-muted-foreground">
-            No customer data requests have been received.
-          </p>
+          <div className="flex flex-col items-center gap-2 rounded-xl border border-dashed border-border/80 bg-muted/10 px-4 py-10 text-center">
+            <div className="flex h-9 w-9 items-center justify-center rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
+              <ShieldCheck className="h-4 w-4" />
+            </div>
+            <p className="text-sm font-semibold">No customer data requests</p>
+            <p className="max-w-sm text-xs text-muted-foreground">
+              New Shopify privacy requests will appear here with the matching
+              order data.
+            </p>
+          </div>
         ) : (
-          requests.map((request) => {
+          <div className="space-y-2">
+          {requests.map((request) => {
             const expanded = expandedId === request.id;
             return (
               <div
                 key={request.id}
-                className="rounded-lg border p-3 text-xs"
+                className="rounded-xl border p-3 text-xs transition-colors duration-150 hover:bg-muted/30"
               >
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div className="min-w-0 space-y-1">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-medium">
+                      <span className="truncate font-medium">
                         {request.customer_email ||
                           (request.status === "handled"
                             ? "Customer details cleared"
                             : "Customer")}
                       </span>
                       <Badge
-                        variant={request.status === "handled" ? "secondary" : "default"}
-                        className="text-[10px] capitalize"
+                        variant="outline"
+                        className={`text-[10px] capitalize ${
+                          request.status === "handled"
+                            ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                            : "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300"
+                        }`}
                       >
                         {request.status}
                       </Badge>
@@ -292,7 +308,8 @@ export function PrivacyRequestsSection({
                 )}
               </div>
             );
-          })
+          })}
+          </div>
         )}
       </CardContent>
     </Card>

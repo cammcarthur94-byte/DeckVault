@@ -41,7 +41,7 @@ async function ReportsContent() {
         supabase
           .from("inventory_items")
           .select(
-            "id, game_slug, rarity, set_name, condition, finish, quantity, reserved_quantity, estimated_market_value, acquisition_cost, currency, archived_at, merged_into_item_id, created_at, location:inventory_locations(path)"
+            "id, sku, card_name, card_number, game_slug, rarity, set_name, condition, finish, quantity, reserved_quantity, estimated_market_value, acquisition_cost, currency, archived_at, merged_into_item_id, created_at, location:inventory_locations(path)"
           )
           .eq("business_id", tenant.activeBusiness.id),
         supabase
@@ -84,6 +84,10 @@ async function ReportsContent() {
 
   const rawInventory = invRes.data ?? [];
   const costByItemId = new Map<string, number | null>();
+  const cardInfoById = new Map<
+    string,
+    { card_name: string | null; game_slug: string | null; condition: string | null }
+  >();
   for (const row of rawInventory) {
     costByItemId.set(
       String(row.id),
@@ -91,6 +95,11 @@ async function ReportsContent() {
         ? Number(row.acquisition_cost)
         : null
     );
+    cardInfoById.set(String(row.id), {
+      card_name: row.card_name ?? null,
+      game_slug: row.game_slug ?? null,
+      condition: row.condition ?? null,
+    });
   }
 
   // Only active inventory records count. Archived and merged rows are excluded
@@ -100,6 +109,10 @@ async function ReportsContent() {
     .map((row) => {
       const loc = Array.isArray(row.location) ? row.location[0] : row.location;
       return {
+        id: String(row.id),
+        sku: row.sku ?? null,
+        card_name: row.card_name ?? null,
+        card_number: row.card_number ?? null,
         game_slug: row.game_slug,
         rarity: row.rarity,
         set_name: row.set_name ?? null,
@@ -163,11 +176,20 @@ async function ReportsContent() {
         quantity?: number | null;
         unit_price?: number | null;
       };
+      const info = record.inventory_item_id
+        ? cardInfoById.get(String(record.inventory_item_id))
+        : null;
       return {
         quantity: Number(record.quantity ?? 1),
         unit_price: Number(record.unit_price ?? 0),
         acquisition_cost: record.inventory_item_id
           ? costByItemId.get(String(record.inventory_item_id)) ?? null
+          : null,
+        card_name: info?.card_name ?? null,
+        game_slug: info?.game_slug ?? null,
+        condition: info?.condition ?? null,
+        inventory_item_id: record.inventory_item_id
+          ? String(record.inventory_item_id)
           : null,
       };
     });
@@ -178,6 +200,7 @@ async function ReportsContent() {
       currencyRegionFallback[orderCurrency] ||
       "US";
     return {
+      id: o.id ? String(o.id) : null,
       marketplace: o.marketplace,
       order_status: o.order_status,
       total_value: Number(o.total_value ?? 0),

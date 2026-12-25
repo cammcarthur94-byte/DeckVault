@@ -2,6 +2,8 @@
 
 import Link from "next/link";
 import { useEffect } from "react";
+import { AlertTriangle } from "lucide-react";
+import { Button } from "@/components/ui/button";
 
 function reportClientError(error: Error & { digest?: string }) {
   try {
@@ -32,7 +34,7 @@ export function RouteError({
   error,
   retry,
   title = "Something went wrong",
-  description = "This page could not be loaded. Retry the request, or return to the dashboard if the problem continues.",
+  description = "This page could not be loaded. Try again, or return to the dashboard if the problem continues.",
   homeHref = "/dashboard",
 }: {
   error: Error & { digest?: string };
@@ -46,13 +48,18 @@ export function RouteError({
     reportClientError(error);
   }, [error]);
 
+  const homeLabel = homeHref === "/" ? "Back to home" : "Back to dashboard";
+
   return (
     <main className="flex min-h-[60vh] items-center justify-center px-4 py-12">
-      <div className="w-full max-w-lg rounded-xl border border-red-200 bg-card p-6 text-card-foreground shadow-sm">
-        <p className="text-xs font-semibold uppercase tracking-wide text-red-600">
+      <div className="w-full max-w-lg rounded-xl bg-card p-6 text-card-foreground shadow-xs sm:p-7">
+        <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-destructive/10 text-destructive">
+          <AlertTriangle className="h-5 w-5" />
+        </div>
+        <p className="mt-4 text-xs font-semibold uppercase tracking-wide text-destructive">
           Error
         </p>
-        <h1 className="mt-2 text-xl font-semibold">{title}</h1>
+        <h1 className="mt-1 text-xl font-semibold tracking-tight">{title}</h1>
         <p className="mt-2 text-sm text-muted-foreground">{description}</p>
         {error.digest ? (
           <p className="mt-3 break-all font-mono text-xs text-muted-foreground">
@@ -61,20 +68,13 @@ export function RouteError({
         ) : null}
         <div className="mt-5 flex flex-wrap gap-2">
           {retry ? (
-            <button
-              type="button"
-              onClick={() => retry()}
-              className="rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90"
-            >
+            <Button type="button" onClick={() => retry()}>
               Try again
-            </button>
+            </Button>
           ) : null}
-          <Link
-            href={homeHref}
-            className="rounded-md border px-4 py-2 text-sm font-medium hover:bg-muted"
-          >
-            Back to dashboard
-          </Link>
+          <Button variant="outline" nativeButton={false} render={<Link href={homeHref} />}>
+            {homeLabel}
+          </Button>
         </div>
       </div>
     </main>

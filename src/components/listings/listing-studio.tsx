@@ -43,9 +43,17 @@ import {
 } from "@/lib/listings/templates";
 import { exportListingsForProvider } from "@/lib/marketplaces/adapters";
 import type { MarketplaceProvider } from "@/lib/marketplaces/types";
+import { formatCurrencyValue } from "@/lib/pricing/currency";
 import { MarketplaceIcon } from "@/components/marketplaces/marketplace-icon";
 import { TemplateManagerDialog } from "@/components/listings/template-manager-dialog";
 import { PageHeader } from "@/components/shared/page-header";
+import {
+  ClearFiltersButton,
+  TableColumnsMenu,
+  TablePagination,
+  useTablePrefs,
+  type TableColumnDef,
+} from "@/components/shared/data-table";
 import { useToast } from "@/components/shared/toast-provider";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -75,6 +83,19 @@ type SortKey =
   | "price"
   | "quantity"
   | "sku";
+
+const STUDIO_COLUMNS: TableColumnDef[] = [
+  { id: "card", label: "Card & Title", locked: true },
+  { id: "set", label: "Set" },
+  { id: "rarity", label: "Rarity" },
+  { id: "finish", label: "Finish" },
+  { id: "condition", label: "Condition" },
+  { id: "market", label: "Market" },
+  { id: "price", label: "Listing Price" },
+  { id: "qty", label: "Qty" },
+  { id: "sku", label: "SKU" },
+  { id: "readiness", label: "Readiness" },
+];
 
 const PROVIDER_LABELS: Record<string, string> = {
   ebay: "eBay",
@@ -149,6 +170,10 @@ export function ListingStudio({
   const [searchText, setSearchText] = useState("");
   const [sortKey, setSortKey] = useState<SortKey>("readiness");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("asc");
+  const [studioPage, setStudioPage] = useState(1);
+  const studioPrefs = useTablePrefs("listing-studio", STUDIO_COLUMNS, {
+    defaultPageSize: 25,
+  });
   const [bulkCondition, setBulkCondition] = useState("near_mint");
 
   // Batch publishing state
@@ -457,6 +482,23 @@ export function ListingStudio({
       }
     });
   }, [evaluatedRows, readinessFilter, gameFilter, searchText, sortKey, sortDir]);
+
+  const studioPageCount = Math.max(
+    1,
+    Math.ceil(filteredRows.length / studioPrefs.pageSize)
+  );
+  const studioSafePage = Math.min(studioPage, studioPageCount);
+  const studioPagedRows = filteredRows.slice(
+    (studioSafePage - 1) * studioPrefs.pageSize,
+    studioSafePage * studioPrefs.pageSize
+  );
+  const studioHiddenColClasses = STUDIO_COLUMNS.map((col, idx) => {
+    if (studioPrefs.isVisible(col.id)) return "";
+    const n = idx + 2;
+    return `[&_th:nth-child(${n})]:hidden [&_td:nth-child(${n})]:hidden`;
+  }).join(" ");
+  const hasStudioFilters =
+    Boolean(searchText.trim()) || gameFilter !== "all" || readinessFilter !== "all";
 
   function toggleSort(key: SortKey) {
     if (sortKey === key) {
@@ -880,11 +922,14 @@ export function ListingStudio({
     "h-7 w-full rounded border border-transparent bg-transparent px-1.5 text-xs text-foreground transition-colors hover:border-border focus:border-primary focus:bg-background focus:outline-none focus:ring-1 focus:ring-primary/30";
   const cellSelectClass =
     "h-7 w-full rounded border border-transparent bg-transparent px-1 text-xs text-foreground transition-colors hover:border-border focus:border-primary focus:bg-background focus:outline-none focus:ring-1 focus:ring-primary/30 cursor-pointer";
+  const currencySymbol =
+    formatCurrencyValue(0, baseCurrency).replace(/[0-9.,\s]/g, "") ||
+    baseCurrency.toUpperCase();
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       <PageHeader
-        title="Unified Listing Studio"
+        title="Listing Studio"
         description={`${businessName} · Exception-based bulk listing: review exceptions, apply pricing templates, select marketplaces, and publish safely.`}
         breadcrumbs={[
           { label: "Dashboard", href: "/dashboard" },
@@ -983,7 +1028,7 @@ export function ListingStudio({
           <p className="text-[11px] font-medium text-muted-foreground">
             Total Cards
           </p>
-          <p className="mt-1 text-2xl font-bold tabular-nums">{summary.total}</p>
+          <p className="mt-1 text-lg font-semibold tabular-nums">{summary.total}</p>
         </button>
 
         <button
@@ -998,7 +1043,7 @@ export function ListingStudio({
           <p className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
             Ready to Publish
           </p>
-          <p className="mt-1 text-2xl font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
+          <p className="mt-1 text-lg font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
             {summary.ready}
           </p>
         </button>
@@ -1015,7 +1060,7 @@ export function ListingStudio({
           <p className="text-[11px] font-medium text-amber-600 dark:text-amber-400">
             Needs Review
           </p>
-          <p className="mt-1 text-2xl font-bold tabular-nums text-amber-600 dark:text-amber-400">
+          <p className="mt-1 text-lg font-semibold tabular-nums text-amber-600 dark:text-amber-400">
             {summary.needsReview}
           </p>
         </button>
@@ -1030,7 +1075,7 @@ export function ListingStudio({
           }`}
         >
           <p className="text-[11px] font-medium text-destructive">Cannot List</p>
-          <p className="mt-1 text-2xl font-bold tabular-nums text-destructive">
+          <p className="mt-1 text-lg font-semibold tabular-nums text-destructive">
             {summary.cannotList}
           </p>
         </button>
@@ -1039,11 +1084,11 @@ export function ListingStudio({
           <p className="text-[11px] font-medium text-muted-foreground">
             Est. Listing Value
           </p>
-          <p className="mt-1 text-xl font-bold tabular-nums">
-            ${summary.grossValue.toFixed(2)}
+          <p className="mt-1 text-lg font-semibold tabular-nums">
+            {formatCurrencyValue(summary.grossValue, baseCurrency)}
           </p>
           <p className="text-[10px] text-muted-foreground tabular-nums">
-            Net: ${summary.netProceeds.toFixed(2)}
+            Net: {formatCurrencyValue(summary.netProceeds, baseCurrency)}
           </p>
         </div>
 
@@ -1051,9 +1096,9 @@ export function ListingStudio({
           <p className="text-[11px] font-medium text-muted-foreground">
             Est. Net Profit
           </p>
-          <p className="mt-1 text-xl font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
+          <p className="mt-1 text-lg font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
             {summary.profitCount > 0
-              ? `$${summary.knownProfit.toFixed(2)}`
+              ? formatCurrencyValue(summary.knownProfit, baseCurrency)
               : "—"}
           </p>
           <p className="text-[10px] text-muted-foreground">
@@ -1070,7 +1115,7 @@ export function ListingStudio({
         <Card className="lg:col-span-5 shadow-xs">
           <CardHeader className="pb-2.5">
             <div className="flex items-center justify-between gap-2">
-              <CardTitle className="text-sm flex items-center gap-1.5">
+              <CardTitle className="flex items-center gap-1.5 text-sm font-semibold">
                 <Store className="h-4 w-4 text-primary" />
                 Target Marketplaces (Cross-List)
               </CardTitle>
@@ -1157,7 +1202,7 @@ export function ListingStudio({
         <Card className="lg:col-span-7 shadow-xs">
           <CardHeader className="pb-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <CardTitle className="text-sm flex items-center gap-1.5">
+              <CardTitle className="flex items-center gap-1.5 text-sm font-semibold">
                 <Layers className="h-4 w-4 text-primary" />
                 Template &amp; Smart Pricing
               </CardTitle>
@@ -1225,7 +1270,7 @@ export function ListingStudio({
                   {pricingStrategy.includes("percent") ||
                   pricingStrategy === "profit_margin"
                     ? "Value (%)"
-                    : "Value ($)"}
+                    : `Value (${currencySymbol})`}
                 </label>
                 <Input
                   type="number"
@@ -1241,7 +1286,7 @@ export function ListingStudio({
             <div className="flex flex-wrap items-end gap-2">
               <div className="w-28">
                 <label className="mb-1 block text-[10px] font-medium text-muted-foreground">
-                  Min Price ($)
+                  Min Price ({currencySymbol})
                 </label>
                 <Input
                   type="number"
@@ -1309,7 +1354,7 @@ export function ListingStudio({
         <Card className="border-primary/30 shadow-xs">
           <CardHeader className="pb-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <CardTitle className="text-sm flex items-center gap-2">
+              <CardTitle className="flex items-center gap-2 text-sm font-semibold">
                 {publishing ? (
                   <Loader2 className="h-4 w-4 animate-spin text-primary" />
                 ) : failedOutcomes.length === 0 ? (
@@ -1447,11 +1492,23 @@ export function ListingStudio({
                 variant="outline"
                 className="h-8"
                 onClick={() => void loadStudio()}
+                aria-label="Refresh inventory"
+                title="Refresh inventory"
               >
                 <RefreshCw
                   className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`}
                 />
               </Button>
+              <ClearFiltersButton
+                show={hasStudioFilters}
+                onClick={() => {
+                  setReadinessFilter("all");
+                  setGameFilter("all");
+                  setSearchText("");
+                  setStudioPage(1);
+                }}
+              />
+              <TableColumnsMenu columns={STUDIO_COLUMNS} prefs={studioPrefs} />
             </div>
 
             {selectedIds.size > 0 && (
@@ -1491,16 +1548,32 @@ export function ListingStudio({
               Loading inventory &amp; marketplace policies...
             </div>
           ) : filteredRows.length === 0 ? (
-            <div className="py-16 text-center text-sm text-muted-foreground">
-              No cards match the current filter.{" "}
+            <div className="flex flex-col items-center gap-2 px-4 py-14 text-center">
+              <div className="flex h-10 w-10 items-center justify-center rounded-full bg-muted">
+                <Layers className="h-5 w-5 text-muted-foreground/70" />
+              </div>
+              <p className="text-sm font-medium">No cards match this view</p>
+              <p className="max-w-sm text-xs text-muted-foreground">
+                {items.length === 0
+                  ? "Add cards to inventory first, then return here to list them."
+                  : "Change the search, game, or readiness filter to see more cards."}
+              </p>
               {items.length === 0 ? (
-                <Link href="/scanning" className="text-primary underline">
-                  Scan cards first
-                </Link>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="mt-1 h-8 text-xs"
+                  nativeButton={false}
+                  render={<Link href="/scanning" />}
+                >
+                  Go to Scanning
+                </Button>
               ) : (
-                <button
+                <Button
                   type="button"
-                  className="text-primary underline"
+                  size="sm"
+                  variant="outline"
+                  className="mt-1 h-8 text-xs"
                   onClick={() => {
                     setReadinessFilter("all");
                     setGameFilter("all");
@@ -1508,11 +1581,15 @@ export function ListingStudio({
                   }}
                 >
                   Clear filters
-                </button>
+                </Button>
               )}
             </div>
           ) : (
-            <div className="w-full overflow-x-auto max-h-[640px] overflow-y-auto">
+            <div
+              className={`table-scroll max-h-[640px] w-full overflow-y-auto [&_tbody_td]:py-2 ${
+                studioPrefs.density === "compact" ? "[&_tbody_td]:!py-1.5" : ""
+              } ${studioHiddenColClasses}`}
+            >
               <table className="w-full min-w-[1260px] border-collapse text-xs">
                 <thead className="sticky top-0 z-10 border-y bg-muted/95 backdrop-blur text-[11px] text-muted-foreground">
                   <tr>
@@ -1602,7 +1679,7 @@ export function ListingStudio({
                   </tr>
                 </thead>
                 <tbody className="divide-y">
-                  {filteredRows.map((row) => {
+                  {studioPagedRows.map((row) => {
                     const { item, readiness, generated, effectivePrice, effectiveQty, profit } =
                       row;
                     const isSelected = selectedIds.has(item.id);
@@ -1775,7 +1852,10 @@ export function ListingStudio({
                         <td className="px-2 py-2 align-middle text-right tabular-nums">
                           {item.estimated_market_value !== null ? (
                             <span className="font-medium">
-                              ${Number(item.estimated_market_value).toFixed(2)}
+                              {formatCurrencyValue(
+                                Number(item.estimated_market_value),
+                                item.currency || baseCurrency
+                              )}
                             </span>
                           ) : (
                             <span className="text-muted-foreground">—</span>
@@ -1785,8 +1865,8 @@ export function ListingStudio({
                         {/* Listing Price + Est. Net Profit */}
                         <td className="px-1.5 py-2 align-middle text-right tabular-nums">
                           <div className="relative flex items-center">
-                            <span className="pointer-events-none absolute left-1.5 text-[11px] text-muted-foreground">
-                              $
+                            <span className="pointer-events-none absolute left-1.5 text-[10px] text-muted-foreground">
+                              {currencySymbol}
                             </span>
                             <input
                               key={`${item.id}-price-${effectivePrice}`}
@@ -1818,14 +1898,20 @@ export function ListingStudio({
                                   }
                                 }
                               }}
-                              className={`${cellInputClass} pl-4 text-right font-mono font-semibold`}
+                              className={`${cellInputClass} pl-7 text-right font-mono font-semibold`}
                             />
                           </div>
                           {effectivePrice > 0 && (
                             <p className="px-1 text-[10px] text-muted-foreground">
                               {profit.netProfit !== null
-                                ? `Profit: ${profit.netProfit >= 0 ? "+" : ""}$${profit.netProfit.toFixed(2)}`
-                                : `Net: $${profit.netProceeds.toFixed(2)}`}
+                                ? `Profit: ${profit.netProfit >= 0 ? "+" : ""}${formatCurrencyValue(
+                                    profit.netProfit,
+                                    item.currency || baseCurrency
+                                  )}`
+                                : `Net: ${formatCurrencyValue(
+                                    profit.netProceeds,
+                                    item.currency || baseCurrency
+                                  )}`}
                             </p>
                           )}
                         </td>
@@ -1923,6 +2009,19 @@ export function ListingStudio({
                 </tbody>
               </table>
             </div>
+          )}
+          {filteredRows.length > 0 && (
+            <TablePagination
+              page={studioSafePage}
+              pageCount={studioPageCount}
+              pageSize={studioPrefs.pageSize}
+              total={filteredRows.length}
+              onPageChange={setStudioPage}
+              onPageSizeChange={(size) => {
+                studioPrefs.setPageSize(size);
+                setStudioPage(1);
+              }}
+            />
           )}
         </CardContent>
       </Card>

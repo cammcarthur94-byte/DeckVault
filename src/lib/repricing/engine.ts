@@ -116,6 +116,8 @@ export interface RepricingRecommendation {
   strategy?: RepricingStrategy | null;
   previousPrice: number | null;
   marketValue: number | null;
+  /** Acquisition cost of the inventory item, shown so the user can judge profit margins. */
+  costBasis?: number | null;
   priceDiff: number | null;
   percentDiff: number | null;
   proposedPrice: number | null;
@@ -401,6 +403,7 @@ export function evaluateRepricingForItem(
     strategy: null,
     previousPrice: item.currentListingPrice,
     marketValue: effectiveMarketValue,
+    costBasis: item.acquisitionCost ?? null,
     priceDiff,
     percentDiff,
     proposedPrice: null,

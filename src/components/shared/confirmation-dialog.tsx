@@ -36,13 +36,14 @@ export function ConfirmationDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
-          <DialogTitle>{title}</DialogTitle>
-          <DialogDescription>{description}</DialogDescription>
+          <DialogTitle className="break-words">{title}</DialogTitle>
+          <DialogDescription className="break-words">{description}</DialogDescription>
         </DialogHeader>
         <DialogFooter>
           <Button
             type="button"
             variant="outline"
+            className="h-9"
             disabled={busy}
             onClick={() => onOpenChange(false)}
           >
@@ -51,6 +52,7 @@ export function ConfirmationDialog({
           <Button
             type="button"
             variant={destructive ? "destructive" : "default"}
+            className="h-9"
             disabled={busy}
             onClick={onConfirm}
           >

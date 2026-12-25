@@ -10,6 +10,11 @@ export interface ImageQualityMetrics {
   glareRatio: number; // 0..1 fraction of near-white clipped pixels
   wasTrimmed: boolean;
   wasRotatedUpright: boolean;
+  /** Estimated card short edge in recognition pixels, when a boundary was found. */
+  effectiveCardShortEdge?: number;
+  boundaryDetected?: boolean;
+  perspectiveSkew?: number;
+  perspectiveCorrected?: boolean;
   isBlurry: boolean;
   isGlared: boolean;
   isTooDark: boolean;
@@ -51,6 +56,10 @@ export interface PreprocessedCardImage {
     processedSha256: string;
     jpegQuality: number;
     wasTrimmedForAnalysis: boolean;
+    perspectiveCorrected: boolean;
+    perspectiveSkew: number;
+    boundaryDetected: boolean;
+    effectiveCardShortEdge: number;
   };
   quality: ImageQualityMetrics;
 }
@@ -85,7 +94,13 @@ async function measureImageQuality(
   width: number,
   height: number,
   wasTrimmed: boolean,
-  wasRotatedUpright: boolean
+  wasRotatedUpright: boolean,
+  extra?: {
+    boundaryDetected?: boolean;
+    perspectiveSkew?: number;
+    perspectiveCorrected?: boolean;
+    effectiveCardShortEdge?: number;
+  }
 ): Promise<ImageQualityMetrics> {
   const { data, info } = await sharp(imageBuffer, { failOn: "none" })
     .grayscale()
@@ -150,6 +165,14 @@ async function measureImageQuality(
   if (isTooDark) {
     notes.push("Underexposed / dark image");
   }
+  if (extra?.boundaryDetected === false) {
+    notes.push("Card boundary not clearly detected — keep all four edges visible");
+  }
+  if (extra?.perspectiveCorrected) {
+    notes.push("Perspective corrected using detected card edges");
+  } else if ((extra?.perspectiveSkew ?? 0) >= 0.055) {
+    notes.push("Strong perspective tilt detected — hold the phone more parallel to the card");
+  }
 
   const isAdequateForIdentification = !isLowResolution && sharpnessScore >= 20;
   const isAdequateForCondition =
@@ -169,8 +192,270 @@ async function measureImageQuality(
     isLowResolution,
     isAdequateForIdentification,
     isAdequateForCondition,
+    effectiveCardShortEdge: extra?.effectiveCardShortEdge,
+    boundaryDetected: extra?.boundaryDetected,
+    perspectiveSkew: extra?.perspectiveSkew,
+    perspectiveCorrected: extra?.perspectiveCorrected,
     notes,
-  };
+  } as ImageQualityMetrics;
+}
+
+interface Point {
+  x: number;
+  y: number;
+}
+
+interface CardQuad {
+  corners: [Point, Point, Point, Point]; // top-left, top-right, bottom-right, bottom-left
+  coverage: number;
+  skew: number;
+  avgWidth: number;
+  avgHeight: number;
+}
+
+function dist(a: Point, b: Point): number {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+/**
+ * Finds the card's four corner points from a small colour-difference mask
+ * against the border background. Returns null when the boundary is unclear.
+ */
+async function detectCardQuad(raw: RawImage): Promise<CardQuad | null> {
+  try {
+    const sampleW = 240;
+    const sampleH = Math.max(80, Math.round((raw.height / Math.max(1, raw.width)) * sampleW));
+    const { data, info } = await sharp(raw.data, rawOptions(raw))
+      .resize(sampleW, sampleH, { fit: "fill" })
+      .removeAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    const w = info.width;
+    const h = info.height;
+    const bands = 4;
+    let br = 0, bg = 0, bb = 0, bc = 0;
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        const onBorder =
+          x < bands || x >= w - bands || y < bands || y >= h - bands;
+        if (!onBorder) continue;
+        const i = (y * w + x) * 3;
+        br += data[i];
+        bg += data[i + 1];
+        bb += data[i + 2];
+        bc += 1;
+      }
+    }
+    if (bc === 0) return null;
+    const bgR = br / bc;
+    const bgG = bg / bc;
+    const bgB = bb / bc;
+
+    const mask = new Uint8Array(w * h);
+    let fg = 0;
+    const rowCounts = new Uint32Array(h);
+    const colCounts = new Uint32Array(w);
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        const i = (y * w + x) * 3;
+        const diff =
+          Math.abs(data[i] - bgR) +
+          Math.abs(data[i + 1] - bgG) +
+          Math.abs(data[i + 2] - bgB);
+        if (diff <= 36) continue;
+        mask[y * w + x] = 1;
+        fg += 1;
+        rowCounts[y] += 1;
+        colCounts[x] += 1;
+      }
+    }
+    const fgRatio = fg / Math.max(1, w * h);
+    if (fgRatio < 0.08) return null;
+
+    // Robust card bounds: ignore sparse text or specks outside the card by
+    // requiring a meaningful foreground share on each selected row/column.
+    const minRowShare = w * 0.25;
+    const minColShare = h * 0.25;
+    let top = -1, bottom = -1, left = -1, right = -1;
+    for (let y = 0; y < h; y += 1) {
+      if (rowCounts[y] >= minRowShare) {
+        if (top < 0) top = y;
+        bottom = y;
+      }
+    }
+    for (let x = 0; x < w; x += 1) {
+      if (colCounts[x] >= minColShare) {
+        if (left < 0) left = x;
+        right = x;
+      }
+    }
+    if (top < 0 || left < 0 || bottom <= top || right <= left) return null;
+
+    const minX = left;
+    const maxX = right;
+    const minY = top;
+    const maxY = bottom;
+    const coverage = ((maxX - minX + 1) * (maxY - minY + 1)) / Math.max(1, w * h);
+    if (coverage < 0.2 || coverage > 0.94) return null;
+
+    // Find the four extreme foreground corners within the robust card bounds.
+    let tl: Point = { x: minX, y: minY };
+    let tr: Point = { x: maxX, y: minY };
+    let brp: Point = { x: maxX, y: maxY };
+    let bl: Point = { x: minX, y: maxY };
+    let minSum = Infinity, maxSum = -Infinity, minDiff = Infinity, maxDiff = -Infinity;
+    for (let y = minY; y <= maxY; y += 1) {
+      for (let x = minX; x <= maxX; x += 1) {
+        if (!mask[y * w + x]) continue;
+        const sum = x + y;
+        const df = x - y;
+        if (sum < minSum) { minSum = sum; tl = { x, y }; }
+        if (sum > maxSum) { maxSum = sum; brp = { x, y }; }
+        if (df > maxDiff) { maxDiff = df; tr = { x, y }; }
+        if (df < minDiff) { minDiff = df; bl = { x, y }; }
+      }
+    }
+
+    const scaleX = raw.width / w;
+    const scaleY = raw.height / h;
+    const toRaw = (p: Point): Point => ({ x: p.x * scaleX, y: p.y * scaleY });
+    const corners: [Point, Point, Point, Point] = [
+      toRaw(tl),
+      toRaw(tr),
+      toRaw(brp),
+      toRaw(bl),
+    ];
+    const [c0, c1, c2, c3] = corners;
+    const topW = dist(c0, c1);
+    const bottomW = dist(c3, c2);
+    const leftH = dist(c0, c3);
+    const rightH = dist(c1, c2);
+    const avgWidth = (topW + bottomW) / 2;
+    const avgHeight = (leftH + rightH) / 2;
+    if (Math.min(topW, bottomW, leftH, rightH) < 80) return null;
+    const aspect = avgHeight / Math.max(1, avgWidth);
+    if (aspect < 1.05 || aspect > 2.0) return null;
+
+    const skew = Math.max(
+      Math.abs(topW - bottomW) / Math.max(1, Math.max(topW, bottomW)),
+      Math.abs(leftH - rightH) / Math.max(1, Math.max(leftH, rightH)),
+      Math.abs(c0.y - c1.y) / Math.max(1, avgHeight),
+      Math.abs(c3.y - c2.y) / Math.max(1, avgHeight),
+      Math.abs(c0.x - c3.x) / Math.max(1, avgWidth),
+      Math.abs(c1.x - c2.x) / Math.max(1, avgWidth)
+    );
+    // Card must sit inside the frame with visible margin before we warp it.
+    const marginX = raw.width * 0.008;
+    const marginY = raw.height * 0.008;
+    for (const c of corners) {
+      if (
+        c.x < marginX ||
+        c.x > raw.width - marginX ||
+        c.y < marginY ||
+        c.y > raw.height - marginY
+      ) {
+        return null;
+      }
+    }
+    return { corners, coverage, skew, avgWidth, avgHeight };
+  } catch {
+    return null;
+  }
+}
+
+/** Solves an 8x8 linear system for the projective mapping dest -> source. */
+function solveHomography(src: [Point, Point, Point, Point], dst: [Point, Point, Point, Point]): number[] | null {
+  // We map destination rectangle coords (src) to card quad coords (dst).
+  const a: number[][] = [];
+  const b: number[] = [];
+  for (let i = 0; i < 4; i += 1) {
+    const { x, y } = src[i];
+    const { x: u, y: v } = dst[i];
+    a.push([x, y, 1, 0, 0, 0, -u * x, -u * y]);
+    b.push(u);
+    a.push([0, 0, 0, x, y, 1, -v * x, -v * y]);
+    b.push(v);
+  }
+  const n = 8;
+  for (let col = 0; col < n; col += 1) {
+    let pivot = col;
+    for (let r = col + 1; r < n; r += 1) {
+      if (Math.abs(a[r][col]) > Math.abs(a[pivot][col])) pivot = r;
+    }
+    if (Math.abs(a[pivot][col]) < 1e-10) return null;
+    [a[col], a[pivot]] = [a[pivot], a[col]];
+    [b[col], b[pivot]] = [b[pivot], b[col]];
+    const div = a[col][col];
+    for (let c = col; c < n; c += 1) a[col][c] /= div;
+    b[col] /= div;
+    for (let r = 0; r < n; r += 1) {
+      if (r === col) continue;
+      const factor = a[r][col];
+      if (factor === 0) continue;
+      for (let c = col; c < n; c += 1) a[r][c] -= factor * a[col][c];
+      b[r] -= factor * b[col];
+    }
+  }
+  return b;
+}
+
+/**
+ * Perspective-corrects a skewed card quad into a flat portrait card image.
+ * Output longest edge is capped at the recognition limit and never upscaled.
+ */
+async function warpQuadToCard(
+  raw: RawImage,
+  quad: CardQuad
+): Promise<{ buffer: Buffer; width: number; height: number } | null> {
+  try {
+    const aspect = Math.max(1.25, Math.min(1.65, quad.avgHeight / Math.max(1, quad.avgWidth)));
+    const scale = Math.min(1, MAX_NORMALIZED_DIMENSION / Math.max(quad.avgWidth, quad.avgHeight));
+    const outH = Math.max(1, Math.round(quad.avgHeight * scale));
+    const outW = Math.max(1, Math.round(outH / aspect));
+    const rect: [Point, Point, Point, Point] = [
+      { x: 0, y: 0 },
+      { x: outW, y: 0 },
+      { x: outW, y: outH },
+      { x: 0, y: outH },
+    ];
+    const h = solveHomography(rect, quad.corners);
+    if (!h) return null;
+    const out = Buffer.alloc(outW * outH * 3);
+    const ch = raw.channels;
+    const maxX = raw.width - 1.001;
+    const maxY = raw.height - 1.001;
+    for (let y = 0; y < outH; y += 1) {
+      for (let x = 0; x < outW; x += 1) {
+        const denom = h[6] * x + h[7] * y + 1;
+        const sx = Math.max(0, Math.min(maxX, (h[0] * x + h[1] * y + h[2]) / denom));
+        const sy = Math.max(0, Math.min(maxY, (h[3] * x + h[4] * y + h[5]) / denom));
+        const x0 = Math.floor(sx);
+        const y0 = Math.floor(sy);
+        const x1 = Math.min(raw.width - 1, x0 + 1);
+        const y1 = Math.min(raw.height - 1, y0 + 1);
+        const fx = sx - x0;
+        const fy = sy - y0;
+        const o = (y * outW + x) * 3;
+        for (let c = 0; c < 3; c += 1) {
+          const p00 = raw.data[(y0 * raw.width + x0) * ch + c];
+          const p10 = raw.data[(y0 * raw.width + x1) * ch + c];
+          const p01 = raw.data[(y1 * raw.width + x0) * ch + c];
+          const p11 = raw.data[(y1 * raw.width + x1) * ch + c];
+          const top = p00 + (p10 - p00) * fx;
+          const bottom = p01 + (p11 - p01) * fx;
+          out[o + c] = Math.max(0, Math.min(255, Math.round(top + (bottom - top) * fy)));
+        }
+      }
+    }
+    const buffer = await sharp(out, {
+      raw: { width: outW, height: outH, channels: 3 },
+    })
+      .jpeg({ quality: NORMALIZED_JPEG_QUALITY, chromaSubsampling: "4:4:4" })
+      .toBuffer();
+    return { buffer, width: outW, height: outH };
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -199,7 +484,7 @@ async function detectAnalysisTrimBox(
 
     // Standard TCG card aspect ratio is ~1.39 (63x88mm) to ~1.45 (59x86mm).
     // Accept trimmed bounds only if they look like a card and remove meaningful margin.
-    const removedMeaningfulMargin = areaRatio < 0.94 && areaRatio >= 0.32;
+    const removedMeaningfulMargin = areaRatio < 0.94 && areaRatio >= 0.2;
     const plausibleCardAspect = aspect >= 1.15 && aspect <= 1.75;
 
     if (removedMeaningfulMargin && plausibleCardAspect && tw >= 220 && th >= 300) {
@@ -268,40 +553,66 @@ export async function preprocessCardImageForRecognition(
   };
   let wasRotatedUpright = false;
 
-  // If image is clearly landscape (card photographed sideways), rotate 90° clockwise to upright portrait
+  // Only rotate a landscape image when the card itself looks sideways. A
+  // portrait card inside a landscape phone video frame must stay upright.
   if (raw.width > raw.height * 1.18) {
-    const rotated = await sharp(raw.data, rawOptions(raw))
-      .rotate(90)
-      .raw()
-      .toBuffer({ resolveWithObject: true });
-    raw = {
-      data: rotated.data,
-      width: rotated.info.width,
-      height: rotated.info.height,
-      channels: rotated.info.channels === 4 ? 4 : 3,
-    };
-    wasRotatedUpright = true;
+    const preTrim = await detectAnalysisTrimBox(raw);
+    const cardLooksSideways =
+      !preTrim || preTrim.width > preTrim.height * 1.08;
+    if (cardLooksSideways) {
+      const rotated = await sharp(raw.data, rawOptions(raw))
+        .rotate(90)
+        .raw()
+        .toBuffer({ resolveWithObject: true });
+      raw = {
+        data: rotated.data,
+        width: rotated.info.width,
+        height: rotated.info.height,
+        channels: rotated.info.channels === 4 ? 4 : 3,
+      };
+      wasRotatedUpright = true;
+    }
   }
 
-  // 2. Full uncropped recognition image. One lossy encode, high quality, 4:4:4
-  // chroma so tiny colored rarity symbols and set marks survive.
-  const recognition = await sharp(raw.data, rawOptions(raw))
-    .resize({
-      height: MAX_NORMALIZED_DIMENSION,
-      width: MAX_NORMALIZED_DIMENSION,
-      fit: "inside",
-      withoutEnlargement: true,
-    })
-    .sharpen({ sigma: 0.7 })
-    .jpeg({ quality: NORMALIZED_JPEG_QUALITY, chromaSubsampling: "4:4:4" })
-    .toBuffer({ resolveWithObject: true });
+  // 2. Card boundary and perspective check. Correct perspective only when the
+  // card edges are clearly visible and strongly skewed; otherwise keep full
+  // frame so card edges are never cut off. The original upload stays stored.
+  const quad = await detectCardQuad(raw);
+  const perspectiveSkew = Number((quad?.skew ?? 0).toFixed(4));
+  const boundaryDetected = Boolean(quad);
+  let perspectiveCorrected = false;
+  let recognition: { data: Buffer; info: { width: number; height: number } } | null = null;
+  if (quad && quad.skew >= 0.055) {
+    const warped = await warpQuadToCard(raw, quad);
+    if (warped) {
+      recognition = {
+        data: warped.buffer,
+        info: { width: warped.width, height: warped.height },
+      };
+      perspectiveCorrected = true;
+    }
+  }
+  if (!recognition) {
+    // Full uncropped recognition image. One lossy encode, high quality, 4:4:4
+    // chroma so tiny colored rarity symbols and set marks survive.
+    recognition = await sharp(raw.data, rawOptions(raw))
+      .resize({
+        height: MAX_NORMALIZED_DIMENSION,
+        width: MAX_NORMALIZED_DIMENSION,
+        fit: "inside",
+        withoutEnlargement: true,
+      })
+      .sharpen({ sigma: 0.7 })
+      .jpeg({ quality: NORMALIZED_JPEG_QUALITY, chromaSubsampling: "4:4:4" })
+      .toBuffer({ resolveWithObject: true });
+  }
 
   const normW = recognition.info.width;
   const normH = recognition.info.height;
 
   // 3. Conservative analysis copy. Trimming is used only for local visual
   // comparison, never for what Gemini sees.
-  const trimBox = await detectAnalysisTrimBox(raw);
+  const trimBox = perspectiveCorrected ? null : await detectAnalysisTrimBox(raw);
   let analysisBuffer: Buffer;
   let wasTrimmedForAnalysis = false;
   if (trimBox) {
@@ -320,13 +631,25 @@ export async function preprocessCardImageForRecognition(
     analysisBuffer = recognition.data;
   }
 
+  const effectiveCardShortEdge = perspectiveCorrected
+    ? Math.min(normW, normH)
+    : quad
+      ? Math.max(1, Math.round(quad.avgWidth * (normW / Math.max(1, raw.width))))
+      : 0;
+
   // 4. Quality metrics on the exact image Gemini will receive
   const quality = await measureImageQuality(
     recognition.data,
     normW,
     normH,
     wasTrimmedForAnalysis,
-    wasRotatedUpright
+    wasRotatedUpright,
+    {
+      boundaryDetected,
+      perspectiveSkew,
+      perspectiveCorrected,
+      effectiveCardShortEdge: effectiveCardShortEdge || undefined,
+    }
   );
 
   // 5. Targeted enlarged identifier crops from the full uncropped frame.
@@ -393,6 +716,10 @@ export async function preprocessCardImageForRecognition(
       processedSha256: sha256Hex(recognition.data),
       jpegQuality: NORMALIZED_JPEG_QUALITY,
       wasTrimmedForAnalysis,
+      perspectiveCorrected,
+      perspectiveSkew,
+      boundaryDetected,
+      effectiveCardShortEdge,
     },
     quality,
   };

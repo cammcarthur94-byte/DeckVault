@@ -35,6 +35,14 @@ import {
   formatFullDateTime,
   formatRelativeSync,
 } from "@/components/marketplaces/connection-status-badge";
+import {
+  SortableHeader,
+  TableColumnsMenu,
+  TablePagination,
+  useSortableRows,
+  useTablePrefs,
+  type TableColumnDef,
+} from "@/components/shared/data-table";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
@@ -64,6 +72,7 @@ import {
 } from "@/components/ui/dialog";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { cn } from "@/lib/utils";
+import { formatCurrencyValue } from "@/lib/pricing/currency";
 
 interface ShopifyListingRow {
   id: string;
@@ -104,6 +113,15 @@ interface PublishableInventoryRow {
   estimated_market_value: number | null;
   currency: string;
 }
+
+const SHOPIFY_LINKED_COLUMNS: TableColumnDef[] = [
+  { id: "product", label: "Product", locked: true },
+  { id: "sku", label: "SKU" },
+  { id: "price", label: "Price" },
+  { id: "qty", label: "Qty" },
+  { id: "status", label: "Status" },
+  { id: "synced", label: "Last Synced" },
+];
 
 type ShopifyTab =
   | "overview"
@@ -189,6 +207,32 @@ export function ShopifySettingsPanel({
     });
   }, [listings, linkedSearch, linkedStatusFilter]);
 
+  const linkedPrefs = useTablePrefs("marketplace-shopify-linked", SHOPIFY_LINKED_COLUMNS, {
+    defaultPageSize: 10,
+  });
+  const linkedSort = useSortableRows(
+    filteredListings,
+    {
+      product: (l) => l.title,
+      sku: (l) => l.sku,
+      price: (l) => (l.listing_price === null ? null : Number(l.listing_price)),
+      qty: (l) => l.quantity,
+      status: (l) => l.status,
+      synced: (l) => l.last_synced_at,
+    },
+    { key: "product", direction: "asc" }
+  );
+  const [linkedPage, setLinkedPage] = useState(1);
+  const linkedPageCount = Math.max(
+    1,
+    Math.ceil(linkedSort.sortedRows.length / linkedPrefs.pageSize)
+  );
+  const safeLinkedPage = Math.min(linkedPage, linkedPageCount);
+  const pagedListings = linkedSort.sortedRows.slice(
+    (safeLinkedPage - 1) * linkedPrefs.pageSize,
+    safeLinkedPage * linkedPrefs.pageSize
+  );
+
   const filteredInventoryPool = useMemo(() => {
     const q = publishSearch.trim().toLowerCase();
     if (!q) return inventoryPool;
@@ -199,6 +243,13 @@ export function ShopifySettingsPanel({
         (i.set_name?.toLowerCase().includes(q) ?? false)
     );
   }, [inventoryPool, publishSearch]);
+
+  const poolSort = useSortableRows(filteredInventoryPool, {
+    card: (i) => i.card_name,
+    sku: (i) => i.sku,
+    avail: (i) => Math.max(0, i.quantity - i.reserved_quantity),
+    price: (i) => i.listing_price ?? i.estimated_market_value,
+  });
 
   const settings = (liveConn.settings as Record<string, unknown> | null) ?? {};
   const shopDomain =
@@ -976,9 +1027,12 @@ export function ShopifySettingsPanel({
                               >
                                 {st}
                               </button>
-                            )
-                          )}
+                                                      ))}
                         </div>
+                        <TableColumnsMenu
+                          columns={SHOPIFY_LINKED_COLUMNS}
+                          prefs={linkedPrefs}
+                        />
                       </div>
                     </div>
                   </CardHeader>
@@ -1007,57 +1061,111 @@ export function ShopifySettingsPanel({
                         No linked products match your search or filter.
                       </p>
                     ) : (
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-xs">
-                          <thead className="border-b bg-muted/40 text-[11px] text-muted-foreground">
+                      <div className="max-h-[520px] overflow-auto">
+                        <table className="w-full min-w-[720px] text-xs">
+                          <thead className="sticky top-0 z-10 border-b bg-muted/95 text-[11px] text-muted-foreground backdrop-blur-xs">
                             <tr>
-                              <th className="px-4 py-2.5 text-left font-medium">
-                                Product
-                              </th>
-                              <th className="px-3 py-2.5 text-left font-medium">
-                                SKU
-                              </th>
-                              <th className="px-3 py-2.5 text-right font-medium">
-                                Price
-                              </th>
-                              <th className="px-3 py-2.5 text-right font-medium">
-                                Qty
-                              </th>
-                              <th className="px-3 py-2.5 text-left font-medium">
-                                Status
-                              </th>
-                              <th className="px-4 py-2.5 text-right font-medium">
-                                Last Synced
-                              </th>
+                              <SortableHeader
+                                label="Product"
+                                columnKey="product"
+                                sortKey={linkedSort.sortKey}
+                                sortDirection={linkedSort.sortDirection}
+                                onSort={linkedSort.toggleSort}
+                                className="px-4"
+                              />
+                              {linkedPrefs.isVisible("sku") && (
+                                <SortableHeader
+                                  label="SKU"
+                                  columnKey="sku"
+                                  sortKey={linkedSort.sortKey}
+                                  sortDirection={linkedSort.sortDirection}
+                                  onSort={linkedSort.toggleSort}
+                                />
+                              )}
+                              {linkedPrefs.isVisible("price") && (
+                                <SortableHeader
+                                  label="Price"
+                                  columnKey="price"
+                                  align="right"
+                                  sortKey={linkedSort.sortKey}
+                                  sortDirection={linkedSort.sortDirection}
+                                  onSort={linkedSort.toggleSort}
+                                />
+                              )}
+                              {linkedPrefs.isVisible("qty") && (
+                                <SortableHeader
+                                  label="Qty"
+                                  columnKey="qty"
+                                  align="right"
+                                  sortKey={linkedSort.sortKey}
+                                  sortDirection={linkedSort.sortDirection}
+                                  onSort={linkedSort.toggleSort}
+                                />
+                              )}
+                              {linkedPrefs.isVisible("status") && (
+                                <SortableHeader
+                                  label="Status"
+                                  columnKey="status"
+                                  sortKey={linkedSort.sortKey}
+                                  sortDirection={linkedSort.sortDirection}
+                                  onSort={linkedSort.toggleSort}
+                                />
+                              )}
+                              {linkedPrefs.isVisible("synced") && (
+                                <SortableHeader
+                                  label="Last Synced"
+                                  columnKey="synced"
+                                  align="right"
+                                  sortKey={linkedSort.sortKey}
+                                  sortDirection={linkedSort.sortDirection}
+                                  onSort={linkedSort.toggleSort}
+                                  className="px-4"
+                                />
+                              )}
                             </tr>
                           </thead>
-                          <tbody className="divide-y">
-                            {filteredListings.map((l) => (
+                          <tbody
+                            className={cn(
+                              "divide-y",
+                              linkedPrefs.density === "compact" && "[&_td]:py-1.5"
+                            )}
+                          >
+                            {pagedListings.map((l) => (
                               <tr
                                 key={l.id}
                                 className="transition-colors hover:bg-muted/25"
                               >
-                                <td className="max-w-[300px] px-4 py-2.5">
-                                  <p className="truncate font-medium text-foreground">
+                                <td className="max-w-[340px] px-4 py-2.5">
+                                  <p className="break-words font-medium text-foreground">
                                     {l.title}
                                   </p>
                                   {l.last_error && (
-                                    <p className="mt-0.5 truncate text-[11px] text-destructive">
+                                    <p className="mt-0.5 break-words text-[11px] text-destructive">
                                       {l.last_error}
                                     </p>
                                   )}
                                 </td>
-                                <td className="px-3 py-2.5 font-mono text-[11px] text-muted-foreground">
-                                  {l.sku}
-                                </td>
-                                <td className="px-3 py-2.5 text-right font-medium tabular-nums">
-                                  {l.listing_price !== null
-                                    ? `$${Number(l.listing_price).toFixed(2)}`
-                                    : "—"}
-                                </td>
-                                <td className="px-3 py-2.5 text-right tabular-nums">
-                                  {l.quantity}
-                                </td>
+                                {linkedPrefs.isVisible("sku") && (
+                                  <td className="break-all px-3 py-2.5 font-mono text-[11px] text-muted-foreground">
+                                    {l.sku}
+                                  </td>
+                                )}
+                                {linkedPrefs.isVisible("price") && (
+                                  <td className="whitespace-nowrap px-3 py-2.5 text-right font-medium tabular-nums">
+                                    {l.listing_price !== null
+                                      ? formatCurrencyValue(
+                                          Number(l.listing_price),
+                                          l.currency || liveConn.currency || "USD"
+                                        )
+                                      : "—"}
+                                  </td>
+                                )}
+                                {linkedPrefs.isVisible("qty") && (
+                                  <td className="px-3 py-2.5 text-right tabular-nums">
+                                    {l.quantity}
+                                  </td>
+                                )}
+                                {linkedPrefs.isVisible("status") && (
                                 <td className="px-3 py-2.5">
                                   <span
                                     className={cn(
@@ -1082,17 +1190,30 @@ export function ShopifySettingsPanel({
                                     {l.status}
                                   </span>
                                 </td>
-                                <td
-                                  className="px-4 py-2.5 text-right text-[11px] text-muted-foreground whitespace-nowrap"
-                                  title={formatFullDateTime(l.last_synced_at)}
-                                >
-                                  {formatRelativeSync(l.last_synced_at)}
-                                </td>
+                                )}
+                                {linkedPrefs.isVisible("synced") && (
+                                  <td
+                                    className="whitespace-nowrap px-4 py-2.5 text-right text-[11px] text-muted-foreground"
+                                    title={formatFullDateTime(l.last_synced_at)}
+                                  >
+                                    {formatRelativeSync(l.last_synced_at)}
+                                  </td>
+                                )}
                               </tr>
                             ))}
                           </tbody>
                         </table>
                       </div>
+                    )}
+                    {filteredListings.length > 0 && (
+                      <TablePagination
+                        page={safeLinkedPage}
+                        pageCount={linkedPageCount}
+                        pageSize={linkedPrefs.pageSize}
+                        total={filteredListings.length}
+                        onPageChange={setLinkedPage}
+                        onPageSizeChange={linkedPrefs.setPageSize}
+                      />
                     )}
                   </CardContent>
                 </Card>
@@ -1131,8 +1252,8 @@ export function ShopifySettingsPanel({
                         No inventory items match &ldquo;{publishSearch}&rdquo;.
                       </p>
                     ) : (
-                      <div className="max-h-[420px] overflow-y-auto">
-                        <table className="w-full text-xs">
+                      <div className="max-h-[420px] overflow-auto">
+                        <table className="w-full min-w-[640px] text-xs">
                           <thead className="sticky top-0 z-10 border-b bg-muted/95 text-[11px] text-muted-foreground backdrop-blur-xs">
                             <tr>
                               <th className="w-10 px-4 py-2.5 text-left">
@@ -1167,25 +1288,44 @@ export function ShopifySettingsPanel({
                                   }}
                                 />
                               </th>
-                              <th className="px-3 py-2.5 text-left font-medium">
-                                Card
-                              </th>
-                              <th className="px-3 py-2.5 text-left font-medium">
-                                SKU
-                              </th>
-                              <th className="px-3 py-2.5 text-left font-medium">
+                              <SortableHeader
+                                label="Card"
+                                columnKey="card"
+                                sortKey={poolSort.sortKey}
+                                sortDirection={poolSort.sortDirection}
+                                onSort={poolSort.toggleSort}
+                              />
+                              <SortableHeader
+                                label="SKU"
+                                columnKey="sku"
+                                sortKey={poolSort.sortKey}
+                                sortDirection={poolSort.sortDirection}
+                                onSort={poolSort.toggleSort}
+                              />
+                              <th className="px-3 py-2.5 text-left text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
                                 Sync State
                               </th>
-                              <th className="px-3 py-2.5 text-right font-medium">
-                                Avail
-                              </th>
-                              <th className="px-4 py-2.5 text-right font-medium">
-                                Price
-                              </th>
+                              <SortableHeader
+                                label="Avail"
+                                columnKey="avail"
+                                align="right"
+                                sortKey={poolSort.sortKey}
+                                sortDirection={poolSort.sortDirection}
+                                onSort={poolSort.toggleSort}
+                              />
+                              <SortableHeader
+                                label="Price"
+                                columnKey="price"
+                                align="right"
+                                sortKey={poolSort.sortKey}
+                                sortDirection={poolSort.sortDirection}
+                                onSort={poolSort.toggleSort}
+                                className="px-4"
+                              />
                             </tr>
                           </thead>
                           <tbody className="divide-y">
-                            {filteredInventoryPool.map((inv) => {
+                            {poolSort.sortedRows.map((inv) => {
                               const avail = Math.max(
                                 0,
                                 inv.quantity - inv.reserved_quantity
@@ -1232,7 +1372,7 @@ export function ShopifySettingsPanel({
                                     />
                                   </td>
                                   <td className="px-3 py-2.5">
-                                    <span className="font-medium text-foreground">
+                                    <span className="break-words font-medium text-foreground">
                                       {inv.card_name}
                                     </span>
                                     {inv.set_name ? (
@@ -1263,7 +1403,10 @@ export function ShopifySettingsPanel({
                                   </td>
                                   <td className="px-4 py-2.5 text-right font-medium tabular-nums">
                                     {price !== null
-                                      ? `$${Number(price).toFixed(2)}`
+                                      ? formatCurrencyValue(
+                                          Number(price),
+                                          liveConn.currency || "USD"
+                                        )
                                       : "—"}
                                   </td>
                                 </tr>

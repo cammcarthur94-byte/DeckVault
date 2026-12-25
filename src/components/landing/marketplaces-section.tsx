@@ -123,6 +123,7 @@ export function MarketplacesSection() {
 
       <Reveal delay={120}>
         <div
+          role="region"
           aria-label="Supported marketplaces marquee"
           className="group relative mx-auto mt-14 max-w-[1440px] overflow-hidden py-4"
         >
@@ -138,9 +139,12 @@ export function MarketplacesSection() {
           <div className="flex w-max gap-5 animate-marquee-left group-hover:[animation-play-state:paused]">
             {MARQUEE_ROW.map((channel, index) => {
               const isLive = channel.capabilities.productListing;
+              const isDuplicate = index >= MARKETPLACE_REGISTRY.length;
               return (
                 <div
                   key={`marquee-${channel.provider}-${index}`}
+                  aria-hidden={isDuplicate ? "true" : undefined}
+                  tabIndex={isDuplicate ? -1 : undefined}
                   className="flex items-center gap-5 rounded-3xl border border-white/[0.1] bg-white/[0.03] px-6 py-4 backdrop-blur-md transition-all duration-300 hover:border-white/[0.22] hover:bg-white/[0.06]"
                 >
                   <MarketplaceIcon

@@ -18,6 +18,7 @@ import type {
 import { SIFT_ACTION_LABELS } from "@/lib/sift/types";
 import { isCardDataIncomplete, isCardUncertain } from "@/lib/sift/engine";
 import { normalizeRuleForSave } from "@/lib/sift/builder";
+import { formatCurrencyValue } from "@/lib/pricing/currency";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -43,6 +44,7 @@ interface RuleSimulatorProps {
   sessions: SessionOption[];
   options: SiftCatalogOptions;
   runSignal: number;
+  currency?: string;
 }
 
 const SCOPE_ITEMS: Record<string, string> = {
@@ -63,6 +65,7 @@ export function RuleSimulator({
   sessions,
   options,
   runSignal,
+  currency = "USD",
 }: RuleSimulatorProps) {
   const [scope, setScope] = useState<"session" | "all" | "sample">(
     sessions.length > 0 ? "session" : "all"
@@ -209,7 +212,7 @@ export function RuleSimulator({
   return (
     <aside
       aria-label="Rule testing sidebar"
-      className="space-y-3 rounded-lg border bg-card p-3 shadow-xs lg:sticky lg:top-32 lg:max-h-[calc(100vh-9rem)] lg:overflow-y-auto"
+      className="space-y-3 rounded-2xl border border-border/60 bg-card p-4 shadow-xs lg:sticky lg:top-32 lg:max-h-[calc(100vh-9rem)] lg:overflow-y-auto"
     >
       <div className="flex items-start justify-between gap-2">
         <div>
@@ -298,7 +301,7 @@ export function RuleSimulator({
         )}
 
         {scope === "sample" && (
-          <div className="grid grid-cols-2 gap-1.5 rounded-md border p-2">
+          <div className="grid grid-cols-2 gap-1.5 rounded-xl border p-2">
             <div className="col-span-2 space-y-1">
               <Label htmlFor={`${cardListId}-name`} className="text-[10px]">
                 Card name
@@ -318,7 +321,7 @@ export function RuleSimulator({
             </div>
             <div className="space-y-1">
               <Label htmlFor={`${cardListId}-price`} className="text-[10px]">
-                Market value ($)
+                Market value ({currency})
               </Label>
               <Input
                 id={`${cardListId}-price`}
@@ -424,13 +427,13 @@ export function RuleSimulator({
       </div>
 
       {hasErrors && (
-        <p className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-800 dark:text-amber-200">
+        <p className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] break-words text-amber-800 dark:text-amber-200">
           Fix rule errors in the cards on the left to test the rule set.
         </p>
       )}
 
       {error && (
-        <p className="rounded-md border border-destructive/40 bg-destructive/10 px-2 py-1.5 text-[11px] text-destructive">
+        <p className="rounded-xl border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-[11px] break-words text-destructive">
           {error}
         </p>
       )}
@@ -452,7 +455,7 @@ export function RuleSimulator({
               {summaryCards.map((card) => (
                 <div
                   key={card.label}
-                  className="rounded-md border bg-muted/20 px-2 py-1.5"
+                  className="rounded-xl border bg-muted/20 px-2 py-1.5"
                 >
                   <p className="text-[10px] leading-tight text-muted-foreground">
                     {card.label}
@@ -466,7 +469,7 @@ export function RuleSimulator({
           </div>
 
           {result.conflicts.length > 0 && (
-            <div className="space-y-1 rounded-md border border-destructive/40 bg-destructive/5 p-2">
+            <div className="space-y-1 rounded-xl border border-destructive/40 bg-destructive/5 p-2">
               <p className="flex items-center gap-1 text-[11px] font-semibold text-destructive">
                 <AlertTriangle className="h-3 w-3" />
                 Rule conflicts ({result.conflicts.length})
@@ -545,7 +548,7 @@ export function RuleSimulator({
                           </span>
                           <span className="block truncate text-[10px] text-muted-foreground">
                             {card.marketValue !== null
-                              ? `$${card.marketValue.toFixed(2)}`
+                              ? formatCurrencyValue(card.marketValue, currency)
                               : "Price unavailable"}
                             {card.setName ? ` · ${card.setName}` : ""}
                             {card.rarity ? ` · ${card.rarity}` : ""}

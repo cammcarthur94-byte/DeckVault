@@ -1,11 +1,14 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   AreaChart,
+  ArrowRight,
   BarChart3,
+  Bookmark,
   Boxes,
+  ChevronDown,
   CircleDollarSign,
   Download,
   Filter,
@@ -34,6 +37,7 @@ import {
   pickInventoryDisplayCurrency,
   summarizeInventory,
 } from "@/lib/inventory/selectors";
+import { formatCurrencyValue } from "@/lib/pricing/currency";
 import { MetricCard } from "@/components/shared/metric-card";
 import { EmptyState } from "@/components/shared/empty-state";
 import { StatusBadge } from "@/components/shared/status-badge";
@@ -128,19 +132,39 @@ function currencyLabel(code: string): string {
 
 function formatKpiMoney(value: number | null, currency: string): string {
   if (value === null) return "—";
-  try {
-    return new Intl.NumberFormat("en-US", {
-      style: "currency",
-      currency,
-      maximumFractionDigits: 2,
-    }).format(value);
-  } catch {
-    return `${currency} ${value.toFixed(2)}`;
-  }
+  return formatCurrencyValue(value, currency);
 }
 
 function gameLabel(slug: string): string {
   return SUPPORTED_GAMES.find((g) => g.slug === slug)?.name ?? slug.toUpperCase();
+}
+
+function DeltaBadge({ percent }: { percent: number | null }) {
+  if (percent === null || !Number.isFinite(percent)) return null;
+  const up = percent >= 0;
+  return (
+    <span
+      title="Change versus the previous period of the same length"
+      className={cn(
+        "inline-flex items-center rounded-full px-1.5 py-0.5 text-[10px] font-medium tabular-nums",
+        up
+          ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+          : "bg-destructive/10 text-destructive"
+      )}
+    >
+      {up ? "▲" : "▼"} {Math.abs(percent).toFixed(1)}%
+    </span>
+  );
+}
+
+function formatShortDate(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "—";
+  return date.toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    timeZone: "UTC",
+  });
 }
 
 function csvEscape(value: unknown): string {
@@ -205,6 +229,28 @@ export function AnalyticsWorkspace({
   const [trendMetric, setTrendMetric] = useState<"revenue" | "orders">("revenue");
   const [savedFilters, setSavedFilters] = useState<SavedAnalyticsFilter[]>([]);
   const [saveName, setSaveName] = useState("");
+  const [savedViewsOpen, setSavedViewsOpen] = useState(false);
+  const [hiddenCurrencyOpen, setHiddenCurrencyOpen] = useState(false);
+  const [topCardsMode, setTopCardsMode] = useState<"valued" | "moving">("valued");
+  const savedViewsRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!savedViewsOpen) return;
+    function handlePointerDown(event: MouseEvent) {
+      if (savedViewsRef.current && !savedViewsRef.current.contains(event.target as Node)) {
+        setSavedViewsOpen(false);
+      }
+    }
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") setSavedViewsOpen(false);
+    }
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [savedViewsOpen]);
 
   // Read browser storage after mount so server and client render the same HTML.
   useEffect(() => {
@@ -352,17 +398,28 @@ export function AnalyticsWorkspace({
     () => summarizeInventory(filteredInventory, currency),
     [filteredInventory, currency]
   );
-  const totalUnits = inventorySummary.totalCards;
-  const otherCurrencyUnits = useMemo(
-    () =>
-      inventory
-        .filter(
-          (row) =>
-            (row.currency || baseCurrency).toUpperCase() !== currency &&
-            (game === "all" || row.game_slug === game)
-        )
-        .reduce((sum, row) => sum + Number(row.quantity ?? 0), 0),
-    [inventory, baseCurrency, currency, game]
+  // Units in Stock uses available units so it matches the totals in the
+  // Inventory by Game and Inventory by Location charts. On-hand and reserved
+  // units are shown in the card subtext.
+  const totalUnits = inventorySummary.availableCards;
+  const onHandUnits = inventorySummary.totalCards;
+  const reservedUnits = Math.max(0, onHandUnits - totalUnits);
+  const listedRatePercent =
+    totalUnits > 0 ? Math.round((activeListings / totalUnits) * 100) : null;
+  const hiddenCurrencyUnits = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const row of inventory) {
+      const rowCurrency = (row.currency || baseCurrency).trim().toUpperCase();
+      if (rowCurrency === currency.toUpperCase()) continue;
+      if (game !== "all" && row.game_slug !== game) continue;
+      const units = Math.max(0, Math.floor(Number(row.quantity ?? 0)));
+      if (units > 0) map.set(rowCurrency, (map.get(rowCurrency) ?? 0) + units);
+    }
+    return Array.from(map.entries()).sort((a, b) => b[1] - a[1]);
+  }, [inventory, baseCurrency, currency, game]);
+  const otherCurrencyUnits = hiddenCurrencyUnits.reduce(
+    (sum, [, units]) => sum + units,
+    0
   );
 
   const currencyItems = useMemo(
@@ -456,6 +513,130 @@ export function AnalyticsWorkspace({
 
   const hasSales = report.salesTotals.completedOrders > 0;
   const hasInventory = filteredInventory.length > 0;
+
+  // Previous-period comparison for the same currency, marketplace, and length.
+  // Hidden for All time because there is no earlier period to compare.
+  const previousTotals = useMemo(() => {
+    if (range === "all" || !bounds.start || !bounds.end) return null;
+    const span = bounds.end.getTime() - bounds.start.getTime();
+    if (span <= 0) return null;
+    const prevStart = bounds.start.getTime() - span;
+    const selectedCurrency = currency.toUpperCase();
+    const prevOrders = orders.filter((row) => {
+      const rowCurrency = (row.currency || baseCurrency).trim().toUpperCase();
+      if (rowCurrency !== selectedCurrency) return false;
+      if (marketplace !== "all" && row.marketplace.toUpperCase() !== marketplace) {
+        return false;
+      }
+      const ts = new Date(row.order_date).getTime();
+      if (!Number.isFinite(ts)) return false;
+      return ts >= prevStart && ts < bounds.start!.getTime();
+    });
+    const prev = computeBusinessAnalytics({
+      inventory: [],
+      orders: prevOrders,
+      scans: [],
+    });
+    return {
+      revenue: prev.salesTotals.totalRevenue,
+      profit: prev.profitSummary.grossProfit,
+    };
+  }, [range, bounds, orders, currency, marketplace, baseCurrency]);
+
+  const revenueDeltaPercent =
+    previousTotals && previousTotals.revenue > 0 && hasSales
+      ? ((report.salesTotals.totalRevenue - previousTotals.revenue) /
+          previousTotals.revenue) *
+        100
+      : null;
+  const profitDeltaPercent =
+    previousTotals &&
+    previousTotals.profit !== null &&
+    previousTotals.profit > 0 &&
+    report.profitSummary.grossProfit !== null
+      ? ((report.profitSummary.grossProfit - previousTotals.profit) /
+          previousTotals.profit) *
+        100
+      : null;
+  const grossMarginPercent =
+    hasSales && report.profitSummary.grossProfit !== null
+      ? (report.profitSummary.grossProfit / report.salesTotals.totalRevenue) * 100
+      : null;
+
+  const topValuedCards = useMemo(() => {
+    return filteredInventory
+      .map((row) => {
+        const available = Math.max(
+          0,
+          Math.floor(Number(row.quantity ?? 0)) -
+            Math.floor(Number(row.reserved_quantity ?? 0))
+        );
+        const unitValue = row.estimated_market_value;
+        return {
+          row,
+          available,
+          unitValue,
+          totalValue: unitValue !== null ? unitValue * available : 0,
+        };
+      })
+      .filter((entry) => entry.available > 0 && entry.unitValue !== null)
+      .sort((a, b) => b.totalValue - a.totalValue || b.available - a.available)
+      .slice(0, 5);
+  }, [filteredInventory]);
+
+  const topMovingCards = useMemo(() => {
+    const completed = new Set(["shipped", "completed"]);
+    const map = new Map<
+      string,
+      {
+        key: string;
+        name: string;
+        game: string;
+        condition: string;
+        units: number;
+        revenue: number;
+        inventoryItemId: string | null;
+      }
+    >();
+    for (const order of filteredOrders) {
+      if (!completed.has(String(order.order_status ?? "").trim().toLowerCase())) {
+        continue;
+      }
+      for (const item of order.items ?? []) {
+        const name = item.card_name?.trim();
+        if (!name) continue;
+        const key = item.inventory_item_id || name.toLowerCase();
+        const prev = map.get(key) ?? {
+          key,
+          name,
+          game: item.game_slug ?? "",
+          condition: item.condition ?? "",
+          units: 0,
+          revenue: 0,
+          inventoryItemId: item.inventory_item_id ?? null,
+        };
+        const units = Number(item.quantity ?? 0);
+        prev.units += units;
+        prev.revenue += units * Number(item.unit_price ?? 0);
+        map.set(key, prev);
+      }
+    }
+    return Array.from(map.values())
+      .sort((a, b) => b.revenue - a.revenue || b.units - a.units)
+      .slice(0, 5);
+  }, [filteredOrders]);
+
+  const recentOrders = useMemo(
+    () =>
+      [...filteredOrders]
+        .sort(
+          (a, b) =>
+            new Date(b.order_date).getTime() -
+            new Date(a.order_date).getTime()
+        )
+        .slice(0, 5),
+    [filteredOrders]
+  );
   const rangeLabel =
     range === "all"
       ? "All time"
@@ -589,7 +770,9 @@ export function AnalyticsWorkspace({
       ["Metric", "Value", "Currency"],
       ["Inventory Value", inventorySummary.marketValue ?? "", currency],
       ["Cost Basis", inventorySummary.costBasis ?? "", currency],
-      ["Units in Stock", totalUnits, ""],
+      ["Units in Stock (available)", totalUnits, ""],
+      ["Units On Hand", onHandUnits, ""],
+      ["Units Hidden In Other Currencies", otherCurrencyUnits, ""],
       ["Active Listings", activeListings, ""],
       ["Orders", report.salesTotals.completedOrders, ""],
       ["Revenue", report.salesTotals.totalRevenue, currency],
@@ -702,24 +885,36 @@ export function AnalyticsWorkspace({
         </div>
         {report.revenueTrend.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5">
-            <div className="inline-flex items-center rounded-md border bg-muted/40 p-0.5 text-[11px]">
+            <div
+              className="inline-flex items-center rounded-xl border bg-muted/40 p-0.5 text-[11px]"
+              role="group"
+              aria-label="Trend series"
+            >
               {(["revenue", "orders"] as const).map((metric) => (
                 <button
                   key={metric}
                   type="button"
                   onClick={() => setTrendMetric(metric)}
+                  aria-pressed={trendMetric === metric}
                   className={cn(
-                    "rounded px-2 py-0.5 font-medium capitalize transition-colors",
+                    "inline-flex items-center gap-1.5 rounded-lg px-2 py-1 font-medium capitalize transition-all duration-200 ease-out",
                     trendMetric === metric
                       ? "bg-background text-foreground shadow-xs"
                       : "text-muted-foreground hover:text-foreground"
                   )}
                 >
+                  <span
+                    className={cn(
+                      "h-2 w-2 rounded-full transition-opacity duration-200",
+                      metric === "revenue" ? "bg-blue-500" : "bg-emerald-500",
+                      trendMetric === metric ? "opacity-100" : "opacity-50"
+                    )}
+                  />
                   {metric}
                 </button>
               ))}
             </div>
-            <div className="inline-flex items-center rounded-md border bg-muted/40 p-0.5">
+            <div className="inline-flex items-center rounded-xl border bg-muted/40 p-0.5">
               {(
                 [
                   { type: "area", label: "Area", Icon: AreaChart },
@@ -732,8 +927,9 @@ export function AnalyticsWorkspace({
                   type="button"
                   onClick={() => setTrendChartType(type)}
                   title={`${label} chart`}
+                  aria-pressed={trendChartType === type}
                   className={cn(
-                    "rounded p-1 transition-colors",
+                    "rounded-lg p-1.5 transition-all duration-200 ease-out",
                     trendChartType === type
                       ? "bg-background text-foreground shadow-xs"
                       : "text-muted-foreground hover:text-foreground"
@@ -748,12 +944,14 @@ export function AnalyticsWorkspace({
       </CardHeader>
       <CardContent className="pt-1">
         {report.revenueTrend.length > 0 ? (
-          <RevenueTrendChart
-            data={report.revenueTrend}
-            currency={currency}
-            chartType={trendChartType}
-            metric={trendMetric}
-          />
+          <div className="animate-soft-panel-in min-w-0">
+            <RevenueTrendChart
+              data={report.revenueTrend}
+              currency={currency}
+              chartType={trendChartType}
+              metric={trendMetric}
+            />
+          </div>
         ) : (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed bg-muted/15 px-3 py-2.5 text-[11px] text-muted-foreground">
             <span className="inline-flex items-center gap-1.5">
@@ -897,6 +1095,11 @@ export function AnalyticsWorkspace({
             <div className="min-w-[86px] space-y-1">
               <label className="text-[11px] font-medium text-muted-foreground" htmlFor="analytics-currency">
                 Currency
+                {currency !== baseCurrency.toUpperCase() && (
+                  <span className="ml-1 font-normal">
+                    · workspace {baseCurrency.toUpperCase()}
+                  </span>
+                )}
               </label>
               <Select
                 items={currencyItems}
@@ -966,6 +1169,99 @@ export function AnalyticsWorkspace({
               </Select>
             </div>
             <div className="flex flex-1 flex-wrap items-center justify-end gap-1.5">
+              <div className="relative" ref={savedViewsRef}>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-8 text-xs"
+                  aria-haspopup="menu"
+                  aria-expanded={savedViewsOpen}
+                  onClick={() => setSavedViewsOpen((v) => !v)}
+                >
+                  <Bookmark className="mr-1.5 h-3.5 w-3.5" />
+                  Saved Views
+                  <ChevronDown className="ml-1 h-3 w-3" />
+                </Button>
+                {savedViewsOpen && (
+                  <div
+                    role="menu"
+                    aria-label="Saved Views"
+                    className="absolute right-0 top-full z-50 mt-1 w-64 rounded-lg bg-popover p-2 text-popover-foreground shadow-md ring-1 ring-foreground/10"
+                  >
+                    <p className="px-1 pb-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                      Saved Views
+                    </p>
+                    {savedFilters.length > 0 ? (
+                      <div className="max-h-48 space-y-0.5 overflow-y-auto">
+                        {savedFilters.map((entry) => (
+                          <div
+                            key={entry.id}
+                            className="flex items-center justify-between gap-1 rounded-md px-1.5 py-1 hover:bg-accent/50"
+                          >
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                applySavedFilter(entry);
+                                setSavedViewsOpen(false);
+                              }}
+                              className="min-w-0 flex-1 truncate text-left text-xs font-medium hover:text-primary"
+                              title="Apply saved filter"
+                            >
+                              {entry.name}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                persistSavedFilters(
+                                  savedFilters.filter((f) => f.id !== entry.id)
+                                )
+                              }
+                              className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-destructive"
+                              aria-label={`Delete saved filter ${entry.name}`}
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="px-1.5 pb-1 text-[11px] text-muted-foreground">
+                        No saved views yet.
+                      </p>
+                    )}
+                    <div className="mt-1.5 flex items-center gap-1 border-t pt-1.5">
+                      <input
+                        value={saveName}
+                        onChange={(e) => setSaveName(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            saveCurrentFilter();
+                            setSavedViewsOpen(false);
+                          }
+                        }}
+                        placeholder="Name this filter view…"
+                        aria-label="Saved filter name"
+                        className="h-7 min-w-0 flex-1 rounded-md border bg-background px-2 text-[11px] shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      />
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        onClick={() => {
+                          saveCurrentFilter();
+                          setSavedViewsOpen(false);
+                        }}
+                        disabled={!saveName.trim()}
+                      >
+                        <Save className="mr-1 h-3 w-3" />
+                        Save
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </div>
               <Button
                 type="button"
                 size="sm"
@@ -1097,72 +1393,32 @@ export function AnalyticsWorkspace({
             </div>
           )}
 
-          {/* Saved filters */}
-          <div className="flex flex-wrap items-center gap-1.5 border-t pt-2">
-            {savedFilters.map((entry) => (
-              <span
-                key={entry.id}
-                className="inline-flex items-center gap-0.5 rounded-full border bg-muted/30 py-0.5 pl-2 pr-0.5 text-[11px]"
-              >
-                <button
-                  type="button"
-                  onClick={() => applySavedFilter(entry)}
-                  className="font-medium hover:text-primary"
-                  title="Apply saved filter"
-                >
-                  {entry.name}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => persistSavedFilters(savedFilters.filter((f) => f.id !== entry.id))}
-                  className="rounded-full p-0.5 text-muted-foreground hover:bg-muted hover:text-destructive"
-                  aria-label={`Delete saved filter ${entry.name}`}
-                >
-                  <Trash2 className="h-3 w-3" />
-                </button>
-              </span>
-            ))}
-            <div className="flex min-w-[170px] flex-1 items-center gap-1 sm:max-w-[300px]">
-              <input
-                value={saveName}
-                onChange={(e) => setSaveName(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") saveCurrentFilter();
-                }}
-                placeholder={savedFilters.length ? "Save new filter view…" : "Name this filter view…"}
-                aria-label="Saved filter name"
-                className="h-7 min-w-0 flex-1 rounded-md border bg-background px-2 text-[11px] shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              />
-              <Button
-                type="button"
-                size="xs"
-                variant="outline"
-                onClick={saveCurrentFilter}
-                disabled={!saveName.trim()}
-              >
-                <Save className="mr-1 h-3 w-3" />
-                Save
-              </Button>
-            </div>
-            <span className="ml-auto text-[10px] text-muted-foreground">
-              {businessName} · {rangeLabel} · {currency}
-            </span>
-          </div>
         </CardContent>
       </Card>
 
       {/* OVERVIEW */}
       {activeTab === "overview" && (
         <div className="space-y-3.5">
-          <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
+          <div className="grid grid-cols-2 gap-2 md:grid-cols-3 xl:grid-cols-5">
             <MetricCard
               compact
               label="Est. Market Value"
               value={formatKpiMoney(inventorySummary.marketValue, currency)}
               subtext={
-                inventorySummary.missingMarketUnits > 0
-                  ? `Available units · ${inventorySummary.missingMarketUnits.toLocaleString()} unpriced`
-                  : `${inventorySummary.uniqueItems} item${inventorySummary.uniqueItems === 1 ? "" : "s"}`
+                inventorySummary.missingMarketUnits > 0 ? (
+                  <>
+                    Available units ·{" "}
+                    <Link
+                      href="/inventory?missing=market"
+                      className="font-medium text-primary hover:underline"
+                      title="Open Inventory filtered to cards with no market value"
+                    >
+                      {inventorySummary.missingMarketUnits.toLocaleString()} unpriced
+                    </Link>
+                  </>
+                ) : (
+                  `${inventorySummary.uniqueItems} item${inventorySummary.uniqueItems === 1 ? "" : "s"}`
+                )
               }
               icon={<CircleDollarSign className="h-3.5 w-3.5" />}
               tone="accent"
@@ -1175,30 +1431,116 @@ export function AnalyticsWorkspace({
                   ? formatKpiMoney(report.salesTotals.totalRevenue, currency)
                   : "—"
               }
+              badge={<DeltaBadge percent={revenueDeltaPercent} />}
               subtext={
                 report.salesTotals.averageOrderValue !== null
                   ? `${report.salesTotals.completedOrders} orders · AOV ${formatKpiMoney(report.salesTotals.averageOrderValue, currency)}`
                   : "No completed orders in range"
               }
               icon={<TrendingUp className="h-3.5 w-3.5" />}
-              tone={hasSales ? "success" : "default"}
+              tone="accent"
             />
             <MetricCard
               compact
-              label="Units in Stock"
-              value={totalUnits.toLocaleString()}
-              subtext={
-                otherCurrencyUnits > 0
-                  ? `${otherCurrencyUnits} units hidden in other currencies`
-                  : "On-hand active inventory"
+              label="Net Profit"
+              value={
+                report.profitSummary.grossProfit !== null
+                  ? formatKpiMoney(report.profitSummary.grossProfit, currency)
+                  : "—"
               }
-              icon={<Boxes className="h-3.5 w-3.5" />}
+              badge={
+                <>
+                  {grossMarginPercent !== null && (
+                    <span className="inline-flex items-center rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-muted-foreground">
+                      {grossMarginPercent.toFixed(1)}% margin
+                    </span>
+                  )}
+                  <DeltaBadge percent={profitDeltaPercent} />
+                </>
+              }
+              subtext={
+                report.profitSummary.completedOrders > 0
+                  ? `${report.profitSummary.ordersWithCostData} of ${report.profitSummary.completedOrders} orders costed`
+                  : "No completed orders in range"
+              }
+              icon={<Percent className="h-3.5 w-3.5" />}
+              tone={report.profitSummary.grossProfit !== null ? "success" : "default"}
+              title="Net profit = revenue − estimated fees − acquisition cost"
             />
+            <div className="relative">
+              <MetricCard
+                compact
+                label="Units in Stock"
+                value={totalUnits.toLocaleString()}
+                subtext={
+                  hiddenCurrencyUnits.length > 0 ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setHiddenCurrencyOpen((v) => !v)}
+                        aria-expanded={hiddenCurrencyOpen}
+                        className="text-left font-medium text-primary hover:underline"
+                        title="Show which units are excluded by the currency filter"
+                      >
+                        {otherCurrencyUnits.toLocaleString()} unit
+                        {otherCurrencyUnits === 1 ? "" : "s"} hidden in another
+                        currency
+                      </button>
+                      {reservedUnits > 0 && ` · ${reservedUnits.toLocaleString()} reserved`}
+                    </>
+                  ) : reservedUnits > 0 ? (
+                    `${reservedUnits.toLocaleString()} reserved · ${onHandUnits.toLocaleString()} on hand`
+                  ) : (
+                    "Available units by game and location"
+                  )
+                }
+                icon={<Boxes className="h-3.5 w-3.5" />}
+              />
+              {hiddenCurrencyOpen && hiddenCurrencyUnits.length > 0 && (
+                <div
+                  role="dialog"
+                  aria-label="Units hidden by currency filter"
+                  className="absolute left-2 right-2 top-[calc(100%+4px)] z-30 rounded-lg border bg-popover p-2.5 text-[11px] text-popover-foreground shadow-md"
+                >
+                  <p className="font-semibold">Hidden by the currency filter</p>
+                  <p className="mt-0.5 text-muted-foreground">
+                    Analytics shows one currency at a time and never converts
+                    values. Change Currency to include these units.
+                  </p>
+                  <ul className="mt-1.5 space-y-0.5">
+                    {hiddenCurrencyUnits.map(([code, units]) => (
+                      <li key={code} className="flex justify-between gap-2">
+                        <span className="font-medium">{code}</span>
+                        <span className="tabular-nums">
+                          {units.toLocaleString()} unit{units === 1 ? "" : "s"}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
             <MetricCard
               compact
               label="Active Listings"
               value={activeListings.toLocaleString()}
-              subtext={`${marketplaces.length} connected account${marketplaces.length === 1 ? "" : "s"}`}
+              subtext={
+                <div className="space-y-0.5">
+                  <p>
+                    {listedRatePercent !== null
+                      ? `${listedRatePercent}% of stock listed`
+                      : "No available stock"}
+                  </p>
+                  <Link
+                    href="/marketplaces"
+                    className="inline-flex items-center gap-1 font-medium text-primary hover:underline"
+                  >
+                    {marketplaces.length} connected account
+                    {marketplaces.length === 1 ? "" : "s"}
+                    <ArrowRight className="h-3 w-3" />
+                  </Link>
+                </div>
+              }
               icon={<Tag className="h-3.5 w-3.5" />}
             />
           </div>
@@ -1229,11 +1571,11 @@ export function AnalyticsWorkspace({
               storageKey="inventory-by-location"
               defaultConfig={{
                 title: "Inventory by Location",
-                chartType: "treemap",
+                chartType: "bar",
                 metric: "value",
                 sort: "desc",
                 maxItems: 8,
-                palette: "violet",
+                palette: "ocean",
               }}
               icon={<MapPin className="h-3.5 w-3.5 shrink-0 text-primary" />}
               description="Storage value and available units per location."
@@ -1244,9 +1586,188 @@ export function AnalyticsWorkspace({
                 value: b.value,
                 units: b.units,
               }))}
-              filterHint="Click a location tile to inspect share and average value."
+              filterHint="Click a location bar to inspect share and average value."
               emptyState={<InventoryEmpty hasFilters={filtersActive} onReset={resetFilters} />}
             />
+          </div>
+
+          {/* Actionable insights: top cards and recent orders */}
+          <div className="grid gap-3.5 md:grid-cols-2">
+            <Card className="shadow-xs">
+              <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 pb-2">
+                <div>
+                  <CardTitle className="text-sm font-semibold">
+                    {topCardsMode === "valued"
+                      ? "Top Valued Cards"
+                      : "Top Moving Cards"}
+                  </CardTitle>
+                  <CardDescription className="text-xs">
+                    {topCardsMode === "valued"
+                      ? "Highest stock value in this view. Click a card to open it in Inventory."
+                      : "Best selling cards by revenue in this view. Click a card to open it in Inventory."}
+                  </CardDescription>
+                </div>
+                <div className="inline-flex items-center rounded-md border bg-muted/40 p-0.5 text-[11px]">
+                  {(
+                    [
+                      { id: "valued", label: "By value" },
+                      { id: "moving", label: "By sales" },
+                    ] as const
+                  ).map((option) => (
+                    <button
+                      key={option.id}
+                      type="button"
+                      onClick={() => setTopCardsMode(option.id)}
+                      className={cn(
+                        "rounded px-2 py-0.5 font-medium transition-colors",
+                        topCardsMode === option.id
+                          ? "bg-background text-foreground shadow-xs"
+                          : "text-muted-foreground hover:text-foreground"
+                      )}
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </div>
+              </CardHeader>
+              <CardContent className="pt-1">
+                {topCardsMode === "valued" ? (
+                  topValuedCards.length > 0 ? (
+                    <div className="divide-y">
+                      {topValuedCards.map(({ row, available, unitValue, totalValue }) => {
+                        const name =
+                          row.card_name || row.set_name || row.sku || "Unnamed card";
+                        const meta = [
+                          row.game_slug ? gameLabel(row.game_slug) : null,
+                          row.condition ? filterLabel(row.condition) : null,
+                          row.location_path || "Unassigned",
+                        ]
+                          .filter(Boolean)
+                          .join(" · ");
+                        const href = `/inventory?q=${encodeURIComponent(
+                          row.sku || row.card_name || ""
+                        )}`;
+                        return (
+                          <Link
+                            key={row.id ?? `${name}-${row.set_name ?? ""}`}
+                            href={href}
+                            className="flex items-center justify-between gap-3 py-2 first:pt-0.5 last:pb-0.5 hover:text-primary"
+                          >
+                            <span className="min-w-0">
+                              <span className="block truncate text-xs font-medium">
+                                {name}
+                              </span>
+                              <span className="block truncate text-[10px] text-muted-foreground">
+                                {meta}
+                              </span>
+                            </span>
+                            <span className="shrink-0 text-right">
+                              <span className="block text-xs font-semibold tabular-nums">
+                                {formatChartMoney(totalValue, currency)}
+                              </span>
+                              <span className="block text-[10px] tabular-nums text-muted-foreground">
+                                {available.toLocaleString()}u ·{" "}
+                                {formatChartMoney(unitValue ?? 0, currency)}/u
+                              </span>
+                            </span>
+                          </Link>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <p className="py-6 text-center text-xs text-muted-foreground">
+                      No priced stock in this view.
+                    </p>
+                  )
+                ) : topMovingCards.length > 0 ? (
+                  <div className="divide-y">
+                    {topMovingCards.map((card) => {
+                      const meta = [
+                        card.game ? gameLabel(card.game) : null,
+                        card.condition ? filterLabel(card.condition) : null,
+                        `${card.units.toLocaleString()} sold`,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ");
+                      return (
+                        <Link
+                          key={card.key}
+                          href={`/inventory?q=${encodeURIComponent(card.name)}`}
+                          className="flex items-center justify-between gap-3 py-2 first:pt-0.5 last:pb-0.5 hover:text-primary"
+                        >
+                          <span className="min-w-0">
+                            <span className="block truncate text-xs font-medium">
+                              {card.name}
+                            </span>
+                            <span className="block truncate text-[10px] text-muted-foreground">
+                              {meta}
+                            </span>
+                          </span>
+                          <span className="shrink-0 text-xs font-semibold tabular-nums">
+                            {formatChartMoney(card.revenue, currency)}
+                          </span>
+                        </Link>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="py-6 text-center text-xs text-muted-foreground">
+                    No completed card sales in this view.
+                  </p>
+                )}
+              </CardContent>
+            </Card>
+
+            <Card className="shadow-xs">
+              <CardHeader className="flex flex-row items-center justify-between gap-2 pb-2">
+                <div>
+                  <CardTitle className="text-sm font-semibold">Recent Orders</CardTitle>
+                  <CardDescription className="text-xs">
+                    Latest 5 orders in this view.
+                  </CardDescription>
+                </div>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  nativeButton={false}
+                  render={<Link href="/orders" />}
+                >
+                  View all
+                  <ArrowRight className="ml-1 h-3 w-3" />
+                </Button>
+              </CardHeader>
+              <CardContent className="pt-1">
+                {recentOrders.length > 0 ? (
+                  <div className="divide-y">
+                    {recentOrders.map((order, index) => (
+                      <div
+                        key={order.id ?? `${order.marketplace}-${order.order_date}-${index}`}
+                        className="flex items-center justify-between gap-2 py-2 first:pt-0.5 last:pb-0.5"
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span className="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-semibold uppercase text-muted-foreground">
+                            {order.marketplace}
+                          </span>
+                          <span className="truncate text-[11px] text-muted-foreground">
+                            {formatShortDate(order.order_date)}
+                          </span>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <StatusBadge status={order.order_status} />
+                          <span className="w-24 text-right text-xs font-semibold tabular-nums">
+                            {formatChartMoney(order.total_value, currency)}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="py-6 text-center text-xs text-muted-foreground">
+                    No orders in this view.
+                  </p>
+                )}
+              </CardContent>
+            </Card>
           </div>
         </div>
       )}

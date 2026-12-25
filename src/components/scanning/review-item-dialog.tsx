@@ -40,6 +40,7 @@ import {
 } from "@/components/ui/select";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { CardMagnifier } from "@/components/scanning/card-magnifier";
+import { formatCurrencyValue } from "@/lib/pricing/currency";
 
 interface ReviewItemDialogProps {
   item: ScanItemRecord | null;
@@ -47,6 +48,7 @@ interface ReviewItemDialogProps {
   onOpenChange: (open: boolean) => void;
   onUpdated: () => void;
   showSuggestions?: boolean;
+  currency?: string;
 }
 
 const CONDITIONS = [
@@ -309,6 +311,7 @@ export function ReviewItemDialog({
   onOpenChange,
   onUpdated,
   showSuggestions = true,
+  currency = "USD",
 }: ReviewItemDialogProps) {
   const isNeedsReview = item?.status === "needs_review";
   const topCandidateCard =
@@ -1481,7 +1484,7 @@ export function ReviewItemDialog({
                                       >
                                         {formatFinishLabel(fin)}
                                         {typeof finPrice === "number"
-                                          ? ` · $${finPrice.toFixed(2)}`
+                                          ? ` · ${formatCurrencyValue(finPrice, card.currency || currency)}`
                                           : ""}
                                       </button>
                                     );
@@ -1499,7 +1502,7 @@ export function ReviewItemDialog({
                               <p className="text-[11px] font-medium">
                                 {activePrice !== null &&
                                 activePrice !== undefined
-                                  ? `${card.currency || "USD"} $${activePrice.toFixed(2)}${
+                                  ? `${formatCurrencyValue(activePrice, card.currency || currency)}${
                                       card.priceSource
                                         ? ` (${card.priceSource})`
                                         : ""

@@ -20,6 +20,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet";
 import { Button } from "@/components/ui/button";
+import { ConfirmationDialog } from "@/components/shared/confirmation-dialog";
 import { MarketplaceIcon } from "@/components/marketplaces/marketplace-icon";
 import {
   asProvider,
@@ -143,8 +144,9 @@ function DuplicateFix({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const [confirmOpen, setConfirmOpen] = useState(false);
 
-  async function handleResolve() {
+  async function handleResolve(confirmed = false) {
     const archiveListingIds = duplicates
       .map((pub) => pub.listingId)
       .filter((id) => id !== keepId);
@@ -152,10 +154,10 @@ function DuplicateFix({
       setError("Choose the one listing to keep.");
       return;
     }
-    const confirmed = window.confirm(
-      `Archive ${archiveListingIds.length} duplicate marketplace listing(s) and keep the selected one? The marketplace product is archived, not deleted, and inventory quantity is not changed.`
-    );
-    if (!confirmed) return;
+    if (!confirmed) {
+      setConfirmOpen(true);
+      return;
+    }
     setBusy(true);
     setError(null);
     setMessage(null);
@@ -241,6 +243,21 @@ function DuplicateFix({
         {busy && <Loader2 className="mr-1 h-3 w-3 animate-spin" />}
         Archive Duplicates and Keep Selected
       </Button>
+      <ConfirmationDialog
+        open={confirmOpen}
+        onOpenChange={setConfirmOpen}
+        title="Archive duplicate listings?"
+        description={`Archive ${
+          duplicates.filter((pub) => pub.listingId !== keepId).length
+        } duplicate marketplace listing(s) and keep the selected one? The marketplace product is archived, not deleted, and inventory quantity is not changed.`}
+        confirmLabel="Archive duplicates"
+        destructive
+        busy={busy}
+        onConfirm={() => {
+          setConfirmOpen(false);
+          void handleResolve(true);
+        }}
+      />
     </div>
   );
 }

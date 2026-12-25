@@ -57,6 +57,14 @@ import {
   type ListingLimitStatus,
   type ListingLimits,
 } from "@/lib/marketplaces/listing-limits";
+import {
+  SortableHeader,
+  TableColumnsMenu,
+  TablePagination,
+  useSortableRows,
+  useTablePrefs,
+  type TableColumnDef,
+} from "@/components/shared/data-table";
 import { TableEmptyRow } from "@/components/shared/table-empty-row";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -132,6 +140,24 @@ const CATEGORY_OPTIONS = [
   { value: "261328", label: "Sports Trading Card Singles (261328)" },
   { value: "183456", label: "CCG Sealed Booster Packs (183456)" },
   { value: "183455", label: "CCG Sealed Boxes (183455)" },
+];
+
+const EBAY_POLICY_COLUMNS: TableColumnDef[] = [
+  { id: "name", label: "Policy Name", locked: true },
+  { id: "policyId", label: "Policy ID" },
+  { id: "marketplace", label: "Marketplace" },
+  { id: "type", label: "Type" },
+  { id: "details", label: "Policy Details" },
+  { id: "synced", label: "Last Synced" },
+];
+
+const EBAY_SYNC_COLUMNS: TableColumnDef[] = [
+  { id: "type", label: "Type", locked: true },
+  { id: "status", label: "Status" },
+  { id: "processed", label: "Processed" },
+  { id: "failed", label: "Failed" },
+  { id: "started", label: "Started" },
+  { id: "notes", label: "Notes / Error" },
 ];
 
 function formatDateTime(iso: string | null | undefined): string {
@@ -322,6 +348,57 @@ export function EbaySettingsPanel({
       );
     });
   }, [policies, policyMarketplace, policySearch]);
+
+  const policyPrefs = useTablePrefs("marketplace-ebay-policies", EBAY_POLICY_COLUMNS, {
+    defaultPageSize: 10,
+  });
+  const policySort = useSortableRows(
+    filteredPolicies,
+    {
+      name: (p) => p.name,
+      policyId: (p) => p.policy_id,
+      marketplace: (p) => p.marketplace_id,
+      type: (p) => p.policy_type,
+      synced: (p) => p.synced_at,
+    },
+    { key: "name", direction: "asc" }
+  );
+  const [policyPage, setPolicyPage] = useState(1);
+  const policyPageCount = Math.max(
+    1,
+    Math.ceil(policySort.sortedRows.length / policyPrefs.pageSize)
+  );
+  const safePolicyPage = Math.min(policyPage, policyPageCount);
+  const pagedPolicies = policySort.sortedRows.slice(
+    (safePolicyPage - 1) * policyPrefs.pageSize,
+    safePolicyPage * policyPrefs.pageSize
+  );
+
+  const syncPrefs = useTablePrefs("marketplace-ebay-sync", EBAY_SYNC_COLUMNS, {
+    defaultPageSize: 10,
+  });
+  const syncSort = useSortableRows(
+    syncLogs,
+    {
+      type: (log) => log.sync_type,
+      status: (log) => log.status,
+      processed: (log) => log.items_processed,
+      failed: (log) => log.items_failed,
+      started: (log) => log.started_at,
+      notes: (log) => log.error_message,
+    },
+    { key: "started", direction: "desc" }
+  );
+  const [syncPage, setSyncPage] = useState(1);
+  const syncPageCount = Math.max(
+    1,
+    Math.ceil(syncSort.sortedRows.length / syncPrefs.pageSize)
+  );
+  const safeSyncPage = Math.min(syncPage, syncPageCount);
+  const pagedSyncLogs = syncSort.sortedRows.slice(
+    (safeSyncPage - 1) * syncPrefs.pageSize,
+    safeSyncPage * syncPrefs.pageSize
+  );
 
   const profileMarketplacePolicies = useMemo(() => {
     const mp = getEbayMarketplaceInfo(profMarketplace).marketplaceId;
@@ -1232,6 +1309,10 @@ export function EbaySettingsPanel({
                       onChange={(e) => setPolicySearch(e.target.value)}
                     />
                   </div>
+                  <TableColumnsMenu
+                    columns={EBAY_POLICY_COLUMNS}
+                    prefs={policyPrefs}
+                  />
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -1298,21 +1379,71 @@ export function EbaySettingsPanel({
                   </CardContent>
                 </Card>
               ) : (
-                <div className="overflow-x-auto rounded-md border">
-                  <table className="w-full text-xs">
-                    <thead className="border-b bg-muted/50 text-[11px] text-muted-foreground">
+                <div className="overflow-hidden rounded-2xl border border-border/60 bg-card shadow-xs">
+                  <div className="max-h-[560px] overflow-auto">
+                  <table className="w-full min-w-[900px] text-xs">
+                    <thead className="sticky top-0 z-10 bg-muted/95 text-[11px] text-muted-foreground backdrop-blur-xs">
                       <tr>
-                        <th className="px-3 py-2 text-left font-medium">Policy Name</th>
-                        <th className="px-3 py-2 text-left font-medium">Policy ID</th>
-                        <th className="px-3 py-2 text-left font-medium">Marketplace</th>
-                        <th className="px-3 py-2 text-left font-medium">Type</th>
-                        <th className="px-3 py-2 text-left font-medium">Policy Details</th>
-                        <th className="px-3 py-2 text-left font-medium">Last Synced</th>
-                        <th className="px-3 py-2 text-right font-medium">Edit</th>
+                        <SortableHeader
+                          label="Policy Name"
+                          columnKey="name"
+                          sortKey={policySort.sortKey}
+                          sortDirection={policySort.sortDirection}
+                          onSort={policySort.toggleSort}
+                        />
+                        {policyPrefs.isVisible("policyId") && (
+                          <SortableHeader
+                            label="Policy ID"
+                            columnKey="policyId"
+                            sortKey={policySort.sortKey}
+                            sortDirection={policySort.sortDirection}
+                            onSort={policySort.toggleSort}
+                          />
+                        )}
+                        {policyPrefs.isVisible("marketplace") && (
+                          <SortableHeader
+                            label="Marketplace"
+                            columnKey="marketplace"
+                            sortKey={policySort.sortKey}
+                            sortDirection={policySort.sortDirection}
+                            onSort={policySort.toggleSort}
+                          />
+                        )}
+                        {policyPrefs.isVisible("type") && (
+                          <SortableHeader
+                            label="Type"
+                            columnKey="type"
+                            sortKey={policySort.sortKey}
+                            sortDirection={policySort.sortDirection}
+                            onSort={policySort.toggleSort}
+                          />
+                        )}
+                        {policyPrefs.isVisible("details") && (
+                          <th className="px-3 py-2 text-left text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                            Policy Details
+                          </th>
+                        )}
+                        {policyPrefs.isVisible("synced") && (
+                          <SortableHeader
+                            label="Last Synced"
+                            columnKey="synced"
+                            sortKey={policySort.sortKey}
+                            sortDirection={policySort.sortDirection}
+                            onSort={policySort.toggleSort}
+                          />
+                        )}
+                        <th className="px-3 py-2 text-right text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                          Edit
+                        </th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y">
-                      {filteredPolicies.map((p) => {
+                    <tbody
+                      className={cn(
+                        "divide-y",
+                        policyPrefs.density === "compact" && "[&_td]:py-1.5"
+                      )}
+                    >
+                      {pagedPolicies.map((p) => {
                         const detailLines: string[] = [];
                         if (p.policy_type === "fulfillment") {
                           const d = p.policy_details as EbayFulfillmentPolicyDetails;
@@ -1363,36 +1494,46 @@ export function EbaySettingsPanel({
                         }
 
                         return (
-                          <tr key={p.id} className="hover:bg-muted/20">
+                          <tr key={p.id} className="table-row-hover hover:bg-muted/30">
                             <td className="px-3 py-2.5 font-medium">
-                              {p.name}
+                              <span className="break-words">{p.name}</span>
                               {p.description && (
-                                <span className="block text-[10px] text-muted-foreground truncate max-w-[200px]">
+                                <span className="mt-0.5 block max-w-[240px] break-words text-[10px] text-muted-foreground">
                                   {p.description}
                                 </span>
                               )}
                             </td>
-                            <td className="px-3 py-2.5 font-mono text-[11px] text-muted-foreground">
-                              {p.policy_id}
-                            </td>
-                            <td className="px-3 py-2.5">
-                              <Badge variant="outline" className="text-[10px]">
-                                {p.marketplace_id}
-                              </Badge>
-                            </td>
-                            <td className="px-3 py-2.5 capitalize">
-                              <Badge variant="secondary" className="text-[10px]">
-                                {p.policy_type}
-                              </Badge>
-                            </td>
-                            <td className="px-3 py-2.5 text-[11px] text-muted-foreground">
-                              {detailLines.length > 0
-                                ? detailLines.join(" · ")
-                                : "Standard eBay policy"}
-                            </td>
-                            <td className="px-3 py-2.5 text-[11px] text-muted-foreground whitespace-nowrap">
-                              {formatDateTime(p.synced_at)}
-                            </td>
+                            {policyPrefs.isVisible("policyId") && (
+                              <td className="break-all px-3 py-2.5 font-mono text-[11px] text-muted-foreground">
+                                {p.policy_id}
+                              </td>
+                            )}
+                            {policyPrefs.isVisible("marketplace") && (
+                              <td className="px-3 py-2.5">
+                                <Badge variant="outline" className="whitespace-nowrap text-[10px]">
+                                  {p.marketplace_id}
+                                </Badge>
+                              </td>
+                            )}
+                            {policyPrefs.isVisible("type") && (
+                              <td className="px-3 py-2.5 capitalize">
+                                <Badge variant="secondary" className="whitespace-nowrap text-[10px]">
+                                  {p.policy_type}
+                                </Badge>
+                              </td>
+                            )}
+                            {policyPrefs.isVisible("details") && (
+                              <td className="max-w-[280px] break-words px-3 py-2.5 text-[11px] text-muted-foreground">
+                                {detailLines.length > 0
+                                  ? detailLines.join(" · ")
+                                  : "Standard eBay policy"}
+                              </td>
+                            )}
+                            {policyPrefs.isVisible("synced") && (
+                              <td className="whitespace-nowrap px-3 py-2.5 text-[11px] text-muted-foreground">
+                                {formatDateTime(p.synced_at)}
+                              </td>
+                            )}
                             <td className="px-3 py-2.5 text-right">
                               <Button
                                 type="button"
@@ -1400,6 +1541,7 @@ export function EbaySettingsPanel({
                                 variant="ghost"
                                 onClick={() => openEditPolicyModal(p)}
                                 title="Edit policy on eBay"
+                                aria-label={`Edit policy ${p.name}`}
                               >
                                 <Pencil className="h-3.5 w-3.5" />
                               </Button>
@@ -1409,6 +1551,15 @@ export function EbaySettingsPanel({
                       })}
                     </tbody>
                   </table>
+                  </div>
+                  <TablePagination
+                    page={safePolicyPage}
+                    pageCount={policyPageCount}
+                    pageSize={policyPrefs.pageSize}
+                    total={filteredPolicies.length}
+                    onPageChange={setPolicyPage}
+                    onPageSizeChange={policyPrefs.setPageSize}
+                  />
                 </div>
               )}
             </div>
@@ -2002,36 +2153,96 @@ export function EbaySettingsPanel({
                 </button>
               </div>
 
-              <Card className="shadow-xs">
-                <CardHeader className="border-b pb-3">
+              <Card>
+                <CardHeader className="flex-row items-center justify-between gap-2 border-b pb-3">
                   <CardTitle className="text-sm">Synchronization History</CardTitle>
+                  <TableColumnsMenu
+                    columns={EBAY_SYNC_COLUMNS}
+                    prefs={syncPrefs}
+                  />
                 </CardHeader>
                 <CardContent className="p-0">
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-xs">
-                      <thead className="border-b bg-muted/40 text-[11px] text-muted-foreground">
+                  <div className="max-h-[520px] overflow-auto">
+                    <table className="w-full min-w-[720px] text-xs">
+                      <thead className="sticky top-0 z-10 bg-muted/95 text-[11px] text-muted-foreground backdrop-blur-xs">
                         <tr>
-                          <th className="px-4 py-2.5 text-left font-medium">Type</th>
-                          <th className="px-3 py-2.5 text-left font-medium">Status</th>
-                          <th className="px-3 py-2.5 text-right font-medium">Processed</th>
-                          <th className="px-3 py-2.5 text-right font-medium">Failed</th>
-                          <th className="px-3 py-2.5 text-left font-medium">Started</th>
-                          <th className="px-4 py-2.5 text-left font-medium">Notes / Error</th>
+                          <SortableHeader
+                            label="Type"
+                            columnKey="type"
+                            sortKey={syncSort.sortKey}
+                            sortDirection={syncSort.sortDirection}
+                            onSort={syncSort.toggleSort}
+                            className="px-4"
+                          />
+                          {syncPrefs.isVisible("status") && (
+                            <SortableHeader
+                              label="Status"
+                              columnKey="status"
+                              sortKey={syncSort.sortKey}
+                              sortDirection={syncSort.sortDirection}
+                              onSort={syncSort.toggleSort}
+                            />
+                          )}
+                          {syncPrefs.isVisible("processed") && (
+                            <SortableHeader
+                              label="Processed"
+                              columnKey="processed"
+                              align="right"
+                              sortKey={syncSort.sortKey}
+                              sortDirection={syncSort.sortDirection}
+                              onSort={syncSort.toggleSort}
+                            />
+                          )}
+                          {syncPrefs.isVisible("failed") && (
+                            <SortableHeader
+                              label="Failed"
+                              columnKey="failed"
+                              align="right"
+                              sortKey={syncSort.sortKey}
+                              sortDirection={syncSort.sortDirection}
+                              onSort={syncSort.toggleSort}
+                            />
+                          )}
+                          {syncPrefs.isVisible("started") && (
+                            <SortableHeader
+                              label="Started"
+                              columnKey="started"
+                              sortKey={syncSort.sortKey}
+                              sortDirection={syncSort.sortDirection}
+                              onSort={syncSort.toggleSort}
+                            />
+                          )}
+                          {syncPrefs.isVisible("notes") && (
+                            <SortableHeader
+                              label="Notes / Error"
+                              columnKey="notes"
+                              sortKey={syncSort.sortKey}
+                              sortDirection={syncSort.sortDirection}
+                              onSort={syncSort.toggleSort}
+                              className="px-4"
+                            />
+                          )}
                         </tr>
                       </thead>
-                      <tbody className="divide-y">
+                      <tbody
+                        className={cn(
+                          "divide-y",
+                          syncPrefs.density === "compact" && "[&_td]:py-1.5"
+                        )}
+                      >
                         {syncLogs.length === 0 ? (
                           <TableEmptyRow
-                            colSpan={6}
+                            colSpan={1 + EBAY_SYNC_COLUMNS.filter((c) => syncPrefs.isVisible(c.id) && c.id !== "type").length}
                             title="No synchronization runs recorded yet"
                             description="Run a sync or health check to see activity here."
                           />
                         ) : (
-                          syncLogs.map((log) => (
-                            <tr key={log.id} className="transition-colors hover:bg-muted/25">
+                          pagedSyncLogs.map((log) => (
+                            <tr key={log.id} className="table-row-hover hover:bg-muted/30">
                               <td className="px-4 py-2.5 font-medium capitalize">
                                 {log.sync_type.replace("_", " ")}
                               </td>
+                              {syncPrefs.isVisible("status") && (
                               <td className="px-3 py-2.5">
                                 <span
                                   className={cn(
@@ -2046,27 +2257,44 @@ export function EbaySettingsPanel({
                                   {log.status}
                                 </span>
                               </td>
-                              <td className="px-3 py-2.5 text-right tabular-nums">
-                                {log.items_processed}
-                              </td>
-                              <td className="px-3 py-2.5 text-right tabular-nums">
-                                {log.items_failed}
-                              </td>
-                              <td
-                                className="px-3 py-2.5 text-[11px] text-muted-foreground whitespace-nowrap"
-                                title={formatFullDateTime(log.started_at)}
-                              >
-                                {formatRelativeSync(log.started_at)}
-                              </td>
-                              <td className="max-w-xs truncate px-4 py-2.5 text-[11px] text-muted-foreground">
-                                {log.error_message || "OK"}
-                              </td>
+                              )}
+                              {syncPrefs.isVisible("processed") && (
+                                <td className="px-3 py-2.5 text-right tabular-nums">
+                                  {log.items_processed}
+                                </td>
+                              )}
+                              {syncPrefs.isVisible("failed") && (
+                                <td className="px-3 py-2.5 text-right tabular-nums">
+                                  {log.items_failed}
+                                </td>
+                              )}
+                              {syncPrefs.isVisible("started") && (
+                                <td
+                                  className="whitespace-nowrap px-3 py-2.5 text-[11px] text-muted-foreground"
+                                  title={formatFullDateTime(log.started_at)}
+                                >
+                                  {formatRelativeSync(log.started_at)}
+                                </td>
+                              )}
+                              {syncPrefs.isVisible("notes") && (
+                                <td className="max-w-xs break-words px-4 py-2.5 text-[11px] text-muted-foreground">
+                                  {log.error_message || "OK"}
+                                </td>
+                              )}
                             </tr>
                           ))
                         )}
                       </tbody>
                     </table>
                   </div>
+                  <TablePagination
+                    page={safeSyncPage}
+                    pageCount={syncPageCount}
+                    pageSize={syncPrefs.pageSize}
+                    total={syncLogs.length}
+                    onPageChange={setSyncPage}
+                    onPageSizeChange={syncPrefs.setPageSize}
+                  />
                 </CardContent>
               </Card>
             </div>

@@ -12,6 +12,11 @@ import {
   findExactInventoryVariantMatch,
   type MergeInventoryRecord,
 } from "@/lib/inventory/merge";
+import {
+  isFinishUnconfirmed,
+  resolveEffectiveFinish,
+  resolveEffectiveLanguage,
+} from "@/lib/scanning/finish";
 
 const manualOverridesSchema = z.object({
   cardName: z.string().trim().max(180).nullable().optional(),
@@ -309,6 +314,7 @@ export async function POST(request: Request) {
 
   const succeeded: Array<{
     id: string;
+    inventoryItemId?: string | null;
     cardName: string;
     sku: string;
     quantity: number;
@@ -422,20 +428,35 @@ export async function POST(request: Request) {
     const effectiveLocationId =
       gameSpecificLocation ?? requestedLocationId ?? item.target_location_id ?? null;
 
-    const foilDet =
-      visionObj.foilDetection && typeof visionObj.foilDetection === "object"
-        ? (visionObj.foilDetection as Record<string, unknown>)
-        : null;
-    const finishUnconfirmed =
-      !item.finish_override &&
-      (foilDet?.verification_status === "needs_review" ||
-        foilDet?.verification_status === "unknown" ||
-        foilDet?.verification_status === "likely");
-
-    const effectiveFinish =
-      item.finish_override || (finishUnconfirmed ? "unknown" : card.finish);
-    const effectiveLanguage =
-      item.language_override || card.language || "en";
+    const finishUnconfirmed = isFinishUnconfirmed(item);
+    const effectiveFinish = resolveEffectiveFinish(item, card);
+    const cardLanguageSource =
+      card.language_source ??
+      (visionObj.catalogLanguageSource === "provider_verified" ||
+      visionObj.catalogLanguageSource === "provider_default" ||
+      visionObj.catalogLanguageSource === "unknown"
+        ? visionObj.catalogLanguageSource
+        : undefined);
+    const languageResolution = resolveEffectiveLanguage(item, {
+      language: card.language,
+      language_source: cardLanguageSource,
+    });
+    if (languageResolution.needsReview && languageResolution.conflict) {
+      const conflictMessage = `Language conflict: vision detected ${languageResolution.conflict.vision.toUpperCase()} but catalog language is ${languageResolution.conflict.catalog.toUpperCase()}. Confirm the card language.`;
+      await supabase
+        .from("scan_items")
+        .update({ status: "needs_review", review_reason: conflictMessage })
+        .eq("id", item.id)
+        .eq("business_id", tenant.activeBusiness.id);
+      touchedSessions.add(item.session_id);
+      skipped.push({
+        id: item.id,
+        cardName: labelName,
+        reason: conflictMessage,
+      });
+      continue;
+    }
+    const effectiveLanguage = languageResolution.language;
     const effectiveCurrency =
       item.currency || tenant.activeBusiness.base_currency || "USD";
 
@@ -598,6 +619,10 @@ export async function POST(request: Request) {
     if (rpcStatus === "added") {
       succeeded.push({
         id: item.id,
+        inventoryItemId:
+          typeof rpcData.inventory_item_id === "string"
+            ? rpcData.inventory_item_id
+            : matchedExisting?.id ?? null,
         cardName: effectiveCardName,
         sku: String(rpcData.sku || matchedExisting?.sku || sku),
         quantity: Number(rpcData.quantity ?? effectiveQuantity) || effectiveQuantity,

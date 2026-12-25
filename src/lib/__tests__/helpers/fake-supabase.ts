@@ -89,7 +89,7 @@ export function createFakeSupabase(options?: {
       let selectRequested = false;
       let selectOptions: { count?: string; head?: boolean } | undefined;
       let singleMode: "single" | "maybeSingle" | null = null;
-      let orderBy: { column: string; ascending: boolean } | null = null;
+      let orderBy: Array<{ column: string; ascending: boolean }> = [];
       let maxRows: number | null = null;
       let rangeBounds: { from: number; to: number } | null = null;
 
@@ -161,7 +161,7 @@ export function createFakeSupabase(options?: {
           return builder;
         },
         order(column: string, opts?: { ascending?: boolean }) {
-          orderBy = { column, ascending: opts?.ascending !== false };
+          orderBy.push({ column, ascending: opts?.ascending !== false });
           return builder;
         },
         limit(count: number) {
@@ -200,13 +200,16 @@ export function createFakeSupabase(options?: {
 
         if (mode === "select") {
           let rows = tableRows.filter((row) => matches(row, filters));
-          if (orderBy) {
-            const { column, ascending } = orderBy;
-            rows = [...rows].sort((a, b) =>
-              ascending
-                ? String(a[column] ?? "").localeCompare(String(b[column] ?? ""))
-                : String(b[column] ?? "").localeCompare(String(a[column] ?? ""))
-            );
+          if (orderBy.length > 0) {
+            rows = [...rows].sort((a, b) => {
+              for (const { column, ascending } of orderBy) {
+                const cmp = String(a[column] ?? "").localeCompare(
+                  String(b[column] ?? "")
+                );
+                if (cmp !== 0) return ascending ? cmp : -cmp;
+              }
+              return 0;
+            });
           }
           const totalCount = rows.length;
           if (rangeBounds) {

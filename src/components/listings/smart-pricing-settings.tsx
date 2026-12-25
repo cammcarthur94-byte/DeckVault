@@ -146,7 +146,7 @@ export function SmartPricingSettings() {
   ]);
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       <PageHeader
         title="Smart Pricing"
         description="Set default pricing rules. Create Listing applies these defaults automatically, and you can still override each price."
@@ -200,7 +200,7 @@ export function SmartPricingSettings() {
                       onChange={(e) =>
                         setStrategy(e.target.value as StudioPricingStrategy)
                       }
-                      className="h-9 w-full rounded-md border bg-background px-2 text-xs"
+                      className="h-9 w-full rounded-md border bg-background px-2 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       {(
                         Object.entries(STUDIO_PRICING_STRATEGY_LABELS) as Array<

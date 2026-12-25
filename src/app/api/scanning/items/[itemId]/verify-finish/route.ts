@@ -249,11 +249,18 @@ export async function POST(
       if (refRange?.source) updates.price_source = refRange.source;
       updates.price_retrieved_at = new Date().toISOString();
     }
-    await supabase
+    const { error: manualUpdateErr } = await supabase
       .from("scan_items")
       .update(updates)
       .eq("id", itemId)
       .eq("business_id", businessId);
+
+    if (manualUpdateErr) {
+      return NextResponse.json(
+        { error: manualUpdateErr.message || "Could not save the verified finish." },
+        { status: 500 }
+      );
+    }
 
     return NextResponse.json({
       verified: true,
@@ -313,11 +320,18 @@ export async function POST(
     }
   }
 
-  await supabase
+  const { error: foilUpdateErr } = await supabase
     .from("scan_items")
     .update(updates)
     .eq("id", itemId)
     .eq("business_id", businessId);
+
+  if (foilUpdateErr) {
+    return NextResponse.json(
+      { error: foilUpdateErr.message || "Could not save the verified finish." },
+      { status: 500 }
+    );
+  }
 
   return NextResponse.json({
     foilDetection,

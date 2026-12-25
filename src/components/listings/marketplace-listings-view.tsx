@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
   AlertCircle,
   ExternalLink,
@@ -8,6 +8,7 @@ import {
   Pencil,
   RefreshCw,
   Save,
+  Search,
   Send,
   X,
 } from "lucide-react";
@@ -16,6 +17,17 @@ import type { InventoryGroup, InventoryPublication } from "@/lib/listings/invent
 import type { EstimatedFeeResult } from "@/lib/marketplaces/fee-schedules";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import {
+  ClearFiltersButton,
+  SortableHeader,
+  TableColumnsMenu,
+  TablePagination,
+  useSortableRows,
+  useTablePrefs,
+  type TableColumnDef,
+} from "@/components/shared/data-table";
+import { Card, CardContent } from "@/components/ui/card";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -23,6 +35,9 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import type { ListingActionId } from "@/lib/listings/dashboard";
+import { formatCurrencyValue } from "@/lib/pricing/currency";
+import { EmptyState } from "@/components/shared/empty-state";
+import { ConfirmationDialog } from "@/components/shared/confirmation-dialog";
 import { cn } from "@/lib/utils";
 
 export interface MarketplaceListingRow {
@@ -54,15 +69,7 @@ interface MarketplaceListingsViewProps {
 
 function formatMoney(value: number | null | undefined, currency: string): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return "—";
-  try {
-    return new Intl.NumberFormat("en-US", {
-      style: "currency",
-      currency: currency || "USD",
-      maximumFractionDigits: 2,
-    }).format(value);
-  } catch {
-    return `${currency || "USD"} ${value.toFixed(2)}`;
-  }
+  return formatCurrencyValue(value, currency || "USD");
 }
 
 function listingStatusLabel(listing: ListingRow): {
@@ -118,6 +125,100 @@ export function MarketplaceListingsView({
   const [qtyDraft, setQtyDraft] = useState("");
   const [saving, setSaving] = useState(false);
   const [inlineError, setInlineError] = useState<string | null>(null);
+  const [endTarget, setEndTarget] = useState<ListingRow | null>(null);
+  const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState<
+    "all" | "active" | "draft" | "ended" | "attention"
+  >("all");
+  const [page, setPage] = useState(1);
+
+  const columns = useMemo<TableColumnDef[]>(() => {
+    const base: TableColumnDef[] = [
+      { id: "card", label: "Card / Listing", locked: true },
+      { id: "marketplace", label: "Marketplace" },
+      { id: "status", label: "Status" },
+      { id: "price", label: "Price" },
+      { id: "quantity", label: "Quantity" },
+    ];
+    if (showFees) base.push({ id: "fees", label: "Est. Fees" });
+    if (showProfit) base.push({ id: "profit", label: "Est. Profit" });
+    return base;
+  }, [showFees, showProfit]);
+
+  const prefs = useTablePrefs("marketplace-listings", columns, {
+    defaultPageSize: 25,
+  });
+
+  function statusBucket(listing: ListingRow): "active" | "draft" | "ended" | "attention" {
+    const status = (listing.status || "unknown").toLowerCase();
+    if (listing.last_error || status === "error" || status === "failed") return "attention";
+    if (status === "active" || status === "syncing") return "active";
+    if (status === "ended" || status === "sold_out") return "ended";
+    return "draft";
+  }
+
+  const filteredRows = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return rows.filter(({ group, listing }) => {
+      if (statusFilter !== "all" && statusBucket(listing) !== statusFilter) {
+        return false;
+      }
+      if (!q) return true;
+      const inv = group.inventory;
+      const conn = Array.isArray(listing.connection)
+        ? listing.connection[0] ?? null
+        : listing.connection;
+      const haystack = [
+        inv.card_name,
+        listing.title,
+        listing.sku || inv.sku || "",
+        conn?.provider ?? "",
+        conn?.shop_domain || conn?.account_identifier || group.accountGroups[0]?.displayLabel || "",
+        listing.status ?? "",
+      ]
+        .join(" ")
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+  }, [rows, search, statusFilter]);
+
+  const accessors = useMemo(
+    () => ({
+      card: ({ group, listing }: MarketplaceListingRow) =>
+        `${group.inventory.card_name} ${listing.sku || group.inventory.sku || ""}`,
+      marketplace: ({ group, listing }: MarketplaceListingRow) => {
+        const conn = Array.isArray(listing.connection)
+          ? listing.connection[0] ?? null
+          : listing.connection;
+        return `${conn?.provider ?? ""} ${conn?.shop_domain || conn?.account_identifier || group.accountGroups[0]?.displayLabel || ""}`;
+      },
+      status: ({ listing }: MarketplaceListingRow) =>
+        listingStatusLabel(listing).label,
+      price: ({ listing }: MarketplaceListingRow) =>
+        Number(listing.listing_price ?? 0),
+      quantity: ({ listing }: MarketplaceListingRow) =>
+        Number(listing.quantity ?? 0),
+      fees: ({ listing }: MarketplaceListingRow) =>
+        feeEstimateById.get(listing.id)?.totalEstimatedFees ?? null,
+      profit: ({ listing }: MarketplaceListingRow) =>
+        feeEstimateById.get(listing.id)?.profit.estimatedProfit ?? null,
+    }),
+    [feeEstimateById]
+  );
+
+  const { sortedRows, sortKey, sortDirection, toggleSort } =
+    useSortableRows<MarketplaceListingRow>(filteredRows, accessors);
+  const pageCount = Math.max(1, Math.ceil(sortedRows.length / prefs.pageSize));
+  const safePage = Math.min(page, pageCount);
+  const pagedRows = sortedRows.slice(
+    (safePage - 1) * prefs.pageSize,
+    safePage * prefs.pageSize
+  );
+  const rowPad = prefs.density === "compact" ? "py-1.5" : "py-2.5";
+  const visibleColumnCount =
+    1 +
+    columns.filter((col) => prefs.isVisible(col.id)).length +
+    1;
 
   function startEdit(listing: ListingRow) {
     setEditingId(listing.id);
@@ -150,45 +251,141 @@ export function MarketplaceListingsView({
 
   if (rows.length === 0) {
     return (
-      <div className="rounded-lg border border-dashed bg-card p-8 text-center">
-        <p className="text-sm font-medium">No marketplace listings in this view</p>
-        <p className="mx-auto mt-1 max-w-md text-xs text-muted-foreground">
-          Publish an inventory item or adjust the status, marketplace, and search filters to see
-          individual marketplace listings here.
-        </p>
-        {hasActiveFilters && (
-          <Button size="xs" variant="outline" className="mt-3" onClick={onResetFilters}>
-            Reset Filters
-          </Button>
-        )}
-      </div>
+      <Card className="shadow-xs">
+        <CardContent className="py-2">
+          <EmptyState
+            compact
+            icon={<Send className="h-4 w-4" />}
+            title="No marketplace listings in this view"
+            description="Publish an inventory item or adjust the status, marketplace, and search filters to see individual marketplace listings here."
+            action={
+              hasActiveFilters ? (
+                <Button size="xs" variant="outline" onClick={onResetFilters}>
+                  Reset Filters
+                </Button>
+              ) : undefined
+            }
+          />
+        </CardContent>
+      </Card>
     );
   }
 
+  const hasLocalFilters = Boolean(search.trim()) || statusFilter !== "all";
+  const statusChips: Array<{ value: typeof statusFilter; label: string }> = [
+    { value: "all", label: "All" },
+    { value: "active", label: "Active" },
+    { value: "draft", label: "Draft" },
+    { value: "attention", label: "Needs attention" },
+    { value: "ended", label: "Ended" },
+  ];
+
   return (
-    <div className="rounded-lg border bg-card shadow-xs">
+    <div className="overflow-hidden rounded-2xl border border-border/60 bg-card shadow-xs">
+      <div className="flex flex-col gap-2 border-b px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between print:hidden">
+        <div className="relative w-full sm:max-w-xs">
+          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            value={search}
+            onChange={(e) => {
+              setSearch(e.target.value);
+              setPage(1);
+            }}
+            placeholder="Search card, SKU, account…"
+            aria-label="Search marketplace listings"
+            className="h-8 pl-8 pr-7 text-xs"
+          />
+          {search && (
+            <button
+              type="button"
+              onClick={() => {
+                setSearch("");
+                setPage(1);
+              }}
+              aria-label="Clear listing search"
+              className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {statusChips.map((chip) => {
+            const active = statusFilter === chip.value;
+            return (
+              <button
+                key={chip.value}
+                type="button"
+                aria-pressed={active}
+                onClick={() => {
+                  setStatusFilter(chip.value);
+                  setPage(1);
+                }}
+                className={cn(
+                  "h-7 rounded-full border px-2.5 text-[11px] font-medium transition-colors duration-150",
+                  active
+                    ? "border-primary/40 bg-primary/10 text-primary"
+                    : "border-border bg-background text-muted-foreground hover:bg-muted hover:text-foreground"
+                )}
+              >
+                {chip.label}
+              </button>
+            );
+          })}
+          <ClearFiltersButton
+            show={hasLocalFilters}
+            onClick={() => {
+              setSearch("");
+              setStatusFilter("all");
+              setPage(1);
+            }}
+          />
+          <TableColumnsMenu columns={columns} prefs={prefs} />
+        </div>
+      </div>
       {inlineError && (
         <p className="border-b bg-destructive/10 px-3 py-2 text-xs text-destructive">{inlineError}</p>
       )}
-      <div className="overflow-x-auto">
+      <div className="table-scroll max-h-[680px] overflow-y-auto">
         <table className="w-full min-w-[980px] text-xs">
-          <thead className="border-b bg-muted/40 text-muted-foreground">
+          <thead className="sticky top-0 z-10 border-b bg-muted/95 text-[11px] text-muted-foreground backdrop-blur">
             <tr>
               <th className="w-9 px-3 py-2 text-left font-medium">
                 <span className="sr-only">Select</span>
               </th>
-              <th className="px-2.5 py-2 text-left font-medium">Card / Listing</th>
-              <th className="px-2.5 py-2 text-left font-medium">Marketplace</th>
-              <th className="px-2.5 py-2 text-left font-medium">Status</th>
-              <th className="px-2.5 py-2 text-right font-medium">Price</th>
-              <th className="px-2.5 py-2 text-right font-medium">Quantity</th>
-              {showFees && <th className="px-2.5 py-2 text-right font-medium">Est. Fees</th>}
-              {showProfit && <th className="px-2.5 py-2 text-right font-medium">Est. Profit</th>}
+              {prefs.isVisible("card") && (
+                <SortableHeader label="Card / Listing" columnKey="card" sortKey={sortKey} sortDirection={sortDirection} onSort={toggleSort} />
+              )}
+              {prefs.isVisible("marketplace") && (
+                <SortableHeader label="Marketplace" columnKey="marketplace" sortKey={sortKey} sortDirection={sortDirection} onSort={toggleSort} />
+              )}
+              {prefs.isVisible("status") && (
+                <SortableHeader label="Status" columnKey="status" sortKey={sortKey} sortDirection={sortDirection} onSort={toggleSort} />
+              )}
+              {prefs.isVisible("price") && (
+                <SortableHeader label="Price" columnKey="price" sortKey={sortKey} sortDirection={sortDirection} onSort={toggleSort} align="right" />
+              )}
+              {prefs.isVisible("quantity") && (
+                <SortableHeader label="Quantity" columnKey="quantity" sortKey={sortKey} sortDirection={sortDirection} onSort={toggleSort} align="right" />
+              )}
+              {showFees && prefs.isVisible("fees") && (
+                <SortableHeader label="Est. Fees" columnKey="fees" sortKey={sortKey} sortDirection={sortDirection} onSort={toggleSort} align="right" />
+              )}
+              {showProfit && prefs.isVisible("profit") && (
+                <SortableHeader label="Est. Profit" columnKey="profit" sortKey={sortKey} sortDirection={sortDirection} onSort={toggleSort} align="right" />
+              )}
               <th className="px-2.5 py-2 text-right font-medium">Actions</th>
             </tr>
           </thead>
           <tbody className="divide-y">
-            {rows.map(({ group, listing }) => {
+            {pagedRows.length === 0 ? (
+              <tr>
+                <td colSpan={visibleColumnCount} className="px-3 py-10 text-center text-muted-foreground">
+                  <p className="text-sm font-semibold text-foreground">No listings match</p>
+                  <p className="mt-1 text-xs">Adjust the search or status filter, or clear the filters.</p>
+                </td>
+              </tr>
+            ) : pagedRows.map(({ group, listing }) => {
               const inv = group.inventory;
               const conn = Array.isArray(listing.connection)
                 ? listing.connection[0] ?? null
@@ -208,8 +405,8 @@ export function MarketplaceListingsView({
               const currency = listing.currency || inv.currency || "USD";
 
               return (
-                <tr key={listing.id} className={cn("align-top hover:bg-muted/25", isSelected && "bg-primary/[0.03]")}>
-                  <td className="px-3 py-2.5">
+                <tr key={listing.id} className={cn("table-row-hover align-top hover:bg-muted/30", isSelected && "bg-primary/[0.03]")}>
+                  <td className={`px-3 ${rowPad}`}>
                     <input
                       type="checkbox"
                       checked={isSelected}
@@ -218,24 +415,29 @@ export function MarketplaceListingsView({
                       className="mt-0.5 h-3.5 w-3.5 accent-primary"
                     />
                   </td>
-                  <td className="max-w-[260px] px-2.5 py-2.5">
-                    <p className="truncate font-medium text-foreground">{inv.card_name}</p>
-                    <p className="mt-0.5 truncate text-[11px] text-muted-foreground" title={listing.title}>
+                  {prefs.isVisible("card") && (
+                  <td className={`max-w-[260px] px-3 ${rowPad}`}>
+                    <p className="break-words font-medium text-foreground" title={inv.card_name}>{inv.card_name}</p>
+                    <p className="mt-0.5 break-words text-[11px] text-muted-foreground" title={listing.title}>
                       {listing.title}
                     </p>
-                    <p className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground">
+                    <p className="mt-0.5 break-all font-mono text-[10px] text-muted-foreground">
                       {listing.sku || inv.sku || "No SKU"}
                     </p>
                   </td>
-                  <td className="px-2.5 py-2.5">
+                  )}
+                  {prefs.isVisible("marketplace") && (
+                  <td className={`px-3 ${rowPad}`}>
                     <Badge variant="outline" className="h-5 px-1.5 text-[10px] uppercase">
                       {provider}
                     </Badge>
-                    <p className="mt-1 max-w-[150px] truncate text-[11px] text-muted-foreground" title={account}>
+                    <p className="mt-1 max-w-[150px] break-words text-[11px] text-muted-foreground" title={account}>
                       {account}
                     </p>
                   </td>
-                  <td className="max-w-[180px] px-2.5 py-2.5">
+                  )}
+                  {prefs.isVisible("status") && (
+                  <td className={`max-w-[180px] px-3 ${rowPad}`}>
                     <span
                       className={cn(
                         "inline-flex rounded-full border px-1.5 py-0.5 text-[10px] font-medium",
@@ -254,7 +456,9 @@ export function MarketplaceListingsView({
                       </p>
                     )}
                   </td>
-                  <td className="px-2.5 py-2.5 text-right">
+                  )}
+                  {prefs.isVisible("price") && (
+                  <td className={`whitespace-nowrap px-3 ${rowPad} text-right`}>
                     {isEditing ? (
                       <input
                         type="number"
@@ -269,7 +473,9 @@ export function MarketplaceListingsView({
                       <span className="tabular-nums">{formatMoney(Number(listing.listing_price), currency)}</span>
                     )}
                   </td>
-                  <td className="px-2.5 py-2.5 text-right">
+                  )}
+                  {prefs.isVisible("quantity") && (
+                  <td className={`whitespace-nowrap px-3 ${rowPad} text-right`}>
                     {isEditing ? (
                       <input
                         type="number"
@@ -284,21 +490,22 @@ export function MarketplaceListingsView({
                       <span className="tabular-nums">{Number(listing.quantity ?? 0)}</span>
                     )}
                   </td>
-                  {showFees && (
-                    <td className="px-2.5 py-2.5 text-right tabular-nums">
+                  )}
+                  {showFees && prefs.isVisible("fees") && (
+                    <td className={`whitespace-nowrap px-3 ${rowPad} text-right tabular-nums`}>
                       {feeEstimate?.totalEstimatedFees !== null && feeEstimate?.totalEstimatedFees !== undefined
                         ? formatMoney(feeEstimate.totalEstimatedFees, currency)
                         : "—"}
                     </td>
                   )}
-                  {showProfit && (
-                    <td className="px-2.5 py-2.5 text-right tabular-nums">
+                  {showProfit && prefs.isVisible("profit") && (
+                    <td className={`whitespace-nowrap px-3 ${rowPad} text-right tabular-nums`}>
                       {feeEstimate?.profit.estimatedProfit !== null && feeEstimate?.profit.estimatedProfit !== undefined
                         ? formatMoney(feeEstimate.profit.estimatedProfit, currency)
                         : "—"}
                     </td>
                   )}
-                  <td className="px-2.5 py-2.5">
+                  <td className={`px-3 ${rowPad}`}>
                     <div className="flex flex-wrap items-center justify-end gap-1">
                       {isEditing ? (
                         <>
@@ -385,11 +592,7 @@ export function MarketplaceListingsView({
                               {(listing.status || "").toLowerCase() === "active" && (
                                 <DropdownMenuItem
                                   className="text-destructive"
-                                  onClick={() => {
-                                    if (window.confirm("End this external listing? This stops the marketplace listing but keeps your inventory.")) {
-                                      onRowAction(listing, "end");
-                                    }
-                                  }}
+                                  onClick={() => setEndTarget(listing)}
                                 >
                                   End Listing
                                 </DropdownMenuItem>
@@ -406,6 +609,38 @@ export function MarketplaceListingsView({
           </tbody>
         </table>
       </div>
+      {sortedRows.length > prefs.pageSize && (
+        <TablePagination
+          page={safePage}
+          pageCount={pageCount}
+          pageSize={prefs.pageSize}
+          total={sortedRows.length}
+          onPageChange={setPage}
+          onPageSizeChange={(size) => {
+            prefs.setPageSize(size);
+            setPage(1);
+          }}
+        />
+      )}
+      <ConfirmationDialog
+        open={endTarget !== null}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) setEndTarget(null);
+        }}
+        title="End external listing?"
+        description={
+          endTarget
+            ? `End "${endTarget.title || endTarget.sku || "this listing"}"? This stops the marketplace listing but keeps your inventory.`
+            : "This stops the marketplace listing but keeps your inventory."
+        }
+        confirmLabel="End listing"
+        destructive
+        onConfirm={() => {
+          const target = endTarget;
+          setEndTarget(null);
+          if (target) onRowAction(target, "end");
+        }}
+      />
     </div>
   );
 }

@@ -1,65 +1,86 @@
-import {
-  GAME_CONFIG_LIST,
-  getGameConfig,
-  getGameConfigId,
-  type GameConfigId,
-} from "@/config/games";
+import { GAME_CONFIG_LIST, getGameConfig, getGameConfigId } from "@/config/games";
+import { isSupportedGameSlug, type SupportedGameSlug } from "@/lib/config/games";
 import {
   orderGeminiModelsForAttempt,
   resolveGeminiVisionModels,
 } from "@/lib/scanning/gemini-models";
-import { detectGameFromSignals } from "@/lib/scanning/game-detection";
+import {
+  detectGameFromSignals,
+  normalizeGameSlug,
+} from "@/lib/scanning/game-detection";
+import {
+  GAME_REGISTRY,
+  buildGameRouterPrompt,
+} from "@/lib/scanning/game-registry";
 import { withGeminiConcurrency } from "@/lib/scanning/gemini-concurrency";
+import type { SupabaseClient } from "@supabase/supabase-js";
+import { recordScanTelemetry } from "@/lib/scanning/telemetry";
 
 export type GameRouteSource = "filter" | "image" | "signals" | "none";
 
 export interface GameRouteResult {
-  gameSlug: GameConfigId | null;
+  gameSlug: SupportedGameSlug | null;
   source: GameRouteSource;
 }
 
 export function normalizeRouteGameSlug(
   value: string | null | undefined
-): GameConfigId | null {
-  return getGameConfigId(value) ?? null;
+): SupportedGameSlug | null {
+  if (!value) return null;
+  const raw = value.trim().toLowerCase();
+  if (isSupportedGameSlug(raw)) return raw;
+  const configured = getGameConfigId(raw);
+  if (configured) return configured;
+  for (const config of GAME_CONFIG_LIST) {
+    if (
+      config.routerLabel.toLowerCase() === raw ||
+      config.displayName.toLowerCase() === raw
+    ) {
+      return config.id;
+    }
+  }
+  for (const def of Object.values(GAME_REGISTRY)) {
+    if (def.label.toLowerCase() === raw) return def.id;
+  }
+  const normalized = normalizeGameSlug(raw);
+  if (normalized && isSupportedGameSlug(normalized)) return normalized;
+  const signalSlug = detectGameFromSignals({ text: value });
+  return signalSlug && isSupportedGameSlug(signalSlug) ? signalSlug : null;
 }
 
-export const GAME_ROUTER_PROMPT = `Classify this trading card image into exactly one game category.
-Allowed values: "pokemon", "mtg", "yugioh", "lorcana", "riftbound", "one-piece", "dragon-ball-super", "sports".
-Classify ONLY by card frame, layout, game icons, and bottom copyright line:
-- pokemon: Pokemon card frame, HP and Energy symbols, Pokemon copyright line
-- mtg: Magic: The Gathering frame, mana symbols, power/toughness, Wizards of the Coast copyright
-- yugioh: Yu-Gi-Oh! frame, Level/Rank stars, ATK/DEF, Konami copyright
-- lorcana: Disney Lorcana frame, ink symbols, Disney/Lorcana copyright
-- riftbound: Riftbound frame, game icons, Riot Games copyright
-- one-piece: One Piece Card Game frame, DON!! and power icons, Bandai copyright
-- dragon-ball-super: Dragon Ball Super (Masters or Fusion World) frame and game icons
-- sports: NBA, NFL, MLB, NHL, or soccer cards (Topps, Panini, Upper Deck, slab labels)
-NEVER use crossover franchise or IP names to choose the game.
-Crossover IPs such as Universes Beyond, Star Trek, Fallout, Final Fantasy, and Doctor Who belong in the set field, not the game field. Example: a Magic: The Gathering Universes Beyond card keeps gameSlug "mtg" and its crossover franchise is part of the set.
-Return ONLY valid JSON: {"gameSlug": "<allowed value>"}`;
+export const GAME_ROUTER_PROMPT = buildGameRouterPrompt();
 
 export function mapRouterLabelToGameId(
   value: string | null | undefined
-): GameConfigId | null {
+): SupportedGameSlug | null {
   if (!value) return null;
   const raw = value.trim().toLowerCase();
-  const direct = getGameConfigId(raw);
+  const direct = normalizeRouteGameSlug(raw);
   if (direct) return direct;
   for (const config of GAME_CONFIG_LIST) {
     if (config.routerLabel.toLowerCase() === raw) return config.id;
     if (config.displayName.toLowerCase() === raw) return config.id;
   }
+  for (const def of Object.values(GAME_REGISTRY)) {
+    if (def.label.toLowerCase() === raw) return def.id;
+  }
   const signalSlug = detectGameFromSignals({ text: value });
-  return getGameConfigId(signalSlug);
+  return signalSlug && isSupportedGameSlug(signalSlug) ? signalSlug : null;
 }
 
 async function classifyGameFromImageWithGemini(input: {
   imageBase64: string;
   mimeType: string;
-}): Promise<GameConfigId | null> {
+}): Promise<{
+  game: SupportedGameSlug | null;
+  apiCalls: number;
+  inputTokens: number | null;
+  outputTokens: number | null;
+}> {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) return null;
+  if (!apiKey) {
+    return { game: null, apiCalls: 0, inputTokens: null, outputTokens: null };
+  }
 
   const models = orderGeminiModelsForAttempt(
     resolveGeminiVisionModels(process.env.GEMINI_VISION_MODEL),
@@ -67,10 +88,16 @@ async function classifyGameFromImageWithGemini(input: {
     Date.now()
   );
 
+  let apiCalls = 0;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let hasUsage = false;
+
   for (const model of models.slice(0, 2)) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 6000);
     try {
+      apiCalls += 1;
       const res = await withGeminiConcurrency(() =>
         fetch(
           `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
@@ -103,7 +130,21 @@ async function classifyGameFromImageWithGemini(input: {
       if (!res.ok) continue;
       const data = (await res.json()) as {
         candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        usageMetadata?: {
+          promptTokenCount?: number;
+          candidatesTokenCount?: number;
+        };
       };
+      const usageMetadata = data.usageMetadata;
+      if (usageMetadata) {
+        hasUsage = true;
+        if (typeof usageMetadata.promptTokenCount === "number") {
+          inputTokens += usageMetadata.promptTokenCount;
+        }
+        if (typeof usageMetadata.candidatesTokenCount === "number") {
+          outputTokens += usageMetadata.candidatesTokenCount;
+        }
+      }
       const text = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
       if (!text) continue;
       const cleaned = text
@@ -111,16 +152,31 @@ async function classifyGameFromImageWithGemini(input: {
         .replace(/^```\s*/i, "")
         .replace(/```\s*$/i, "")
         .trim();
-      const parsed = JSON.parse(cleaned) as { gameSlug?: string | null };
-      const gameSlug = mapRouterLabelToGameId(parsed.gameSlug);
-      if (gameSlug) return gameSlug;
+      const parsed = JSON.parse(cleaned) as {
+        game?: string | null;
+        gameSlug?: string | null;
+      };
+      const gameSlug = mapRouterLabelToGameId(parsed.game ?? parsed.gameSlug);
+      if (gameSlug) {
+        return {
+          game: gameSlug,
+          apiCalls,
+          inputTokens: hasUsage ? inputTokens : null,
+          outputTokens: hasUsage ? outputTokens : null,
+        };
+      }
     } catch {
       // Fast router failures fall through to deterministic signals.
     } finally {
       clearTimeout(timer);
     }
   }
-  return null;
+  return {
+    game: null,
+    apiCalls,
+    inputTokens: hasUsage ? inputTokens : null,
+    outputTokens: hasUsage ? outputTokens : null,
+  };
 }
 
 /**
@@ -135,22 +191,67 @@ export async function routeScanGame(input: {
   cardNumber?: string | null;
   setCode?: string | null;
   classifyImage?: boolean;
+  supabase?: SupabaseClient | null;
+  sessionId?: string | null;
+  scanItemId?: string | null;
+  devicePlatform?: string | null;
 }): Promise<GameRouteResult> {
+  const startedAt = performance.now();
+  const finishRoute = (
+    result: GameRouteResult,
+    outcome: "ok" | "skipped" | "error",
+    apiCalls: number,
+    extras?: {
+      inputTokens?: number | null;
+      outputTokens?: number | null;
+      errorCode?: string;
+    }
+  ): GameRouteResult => {
+    void recordScanTelemetry(input.supabase ?? null, {
+      sessionId: input.sessionId,
+      scanItemId: input.scanItemId,
+      stage: "game_router",
+      outcome,
+      durationMs: performance.now() - startedAt,
+      apiCalls,
+      inputTokens: extras?.inputTokens ?? undefined,
+      outputTokens: extras?.outputTokens ?? undefined,
+      detectedGame: result.gameSlug,
+      devicePlatform: input.devicePlatform,
+      errorCode: extras?.errorCode ?? null,
+      meta: { source: result.source },
+    });
+    return result;
+  };
+
   const hint = normalizeRouteGameSlug(input.gameHint);
   if (hint) {
-    return { gameSlug: hint, source: "filter" };
+    return finishRoute({ gameSlug: hint, source: "filter" }, "skipped", 0);
   }
 
+  let routerApiCalls = 0;
+  let routerInputTokens: number | null = null;
+  let routerOutputTokens: number | null = null;
   if (input.classifyImage !== false && input.imageBase64) {
-    const imageGame = await classifyGameFromImageWithGemini({
+    const imageResult = await classifyGameFromImageWithGemini({
       imageBase64: input.imageBase64,
       mimeType: input.mimeType || "image/jpeg",
     });
-    if (imageGame) {
-      return { gameSlug: imageGame, source: "image" };
+    routerApiCalls = imageResult.apiCalls;
+    routerInputTokens = imageResult.inputTokens;
+    routerOutputTokens = imageResult.outputTokens;
+    if (imageResult.game) {
+      return finishRoute({ gameSlug: imageResult.game, source: "image" }, "ok", routerApiCalls, {
+        inputTokens: routerInputTokens,
+        outputTokens: routerOutputTokens,
+      });
     }
   }
 
+  const tokenExtras = {
+    inputTokens: routerInputTokens,
+    outputTokens: routerOutputTokens,
+  };
   const signalGame = normalizeRouteGameSlug(
     detectGameFromSignals({
       text: input.text,
@@ -159,10 +260,23 @@ export async function routeScanGame(input: {
     })
   );
   if (signalGame) {
-    return { gameSlug: signalGame, source: "signals" };
+    return finishRoute(
+      { gameSlug: signalGame, source: "signals" },
+      "ok",
+      routerApiCalls,
+      tokenExtras
+    );
   }
 
-  return { gameSlug: null, source: "none" };
+  return finishRoute(
+    { gameSlug: null, source: "none" },
+    "skipped",
+    routerApiCalls,
+    {
+      ...tokenExtras,
+      errorCode: routerApiCalls > 0 ? "unmapped" : undefined,
+    }
+  );
 }
 
 export function getRouteGameConfig(value: string | null | undefined) {

@@ -68,7 +68,7 @@ export function QuickCreateMenu({ canMutate }: { canMutate: boolean }) {
     <DropdownMenu>
       <DropdownMenuTrigger
         aria-label="Quick create"
-        className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-input bg-background px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground sm:px-2.5"
+        className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-input bg-background px-2.5 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground sm:h-9"
       >
         <Plus className="h-3.5 w-3.5" />
         <span className="hidden md:inline">Create</span>
@@ -89,7 +89,7 @@ export function QuickCreateMenu({ canMutate }: { canMutate: boolean }) {
                 <Icon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
                 <span className="min-w-0">
                   <span className="block text-xs font-medium">{item.label}</span>
-                  <span className="block text-[10px] text-muted-foreground">
+                  <span className="block break-words text-[10px] leading-snug text-muted-foreground">
                     {item.description}
                   </span>
                 </span>

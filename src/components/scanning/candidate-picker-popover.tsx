@@ -13,6 +13,7 @@ import {
   formatRarityLabel,
   type ScanItemRecord,
 } from "@/components/scanning/types";
+import { formatCurrencyValue } from "@/lib/pricing/currency";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
@@ -31,8 +32,7 @@ function formatCandidatePrice(candidate: CardIdentificationCandidate): string {
   const price = candidateDisplayPrice(candidate);
   if (price === null) return "Price N/A";
   const currency = candidate.currency?.trim() || "USD";
-  const suffix = currency && currency !== "USD" ? ` ${currency}` : "";
-  return `$${price.toFixed(2)}${suffix}`;
+  return formatCurrencyValue(price, currency);
 }
 
 function CandidateOption({

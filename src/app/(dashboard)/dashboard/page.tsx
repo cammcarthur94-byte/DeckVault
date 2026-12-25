@@ -82,7 +82,7 @@ async function DashboardContent({
     return (
       <div className="space-y-5">
         <PageHeader
-          title={tenant.activeBusiness.name}
+          title="Dashboard"
           description="Business performance, marketplace health, and prioritized actions."
         />
         <Alert variant="destructive">
@@ -97,10 +97,7 @@ async function DashboardContent({
   }
 
   return (
-    <DashboardWorkspace
-      initialData={result.data}
-      businessName={tenant.activeBusiness.name}
-    />
+    <DashboardWorkspace initialData={result.data} />
   );
 }
 

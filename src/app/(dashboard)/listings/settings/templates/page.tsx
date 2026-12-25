@@ -4,6 +4,7 @@ import { AlertTriangle } from "lucide-react";
 import { getTenantContext } from "@/lib/tenant/context";
 import { ListingTemplatesSettings } from "@/components/listings/listing-templates-settings";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { PageLoadingSkeleton } from "@/components/shared/loading-skeleton";
 
 export const metadata = { title: "Listing Templates" };
 
@@ -29,13 +30,7 @@ async function TemplatesContent() {
 
 export default function ListingTemplatesSettingsPage() {
   return (
-    <Suspense
-      fallback={
-        <div className="py-12 text-center text-sm text-muted-foreground">
-          Loading templates...
-        </div>
-      }
-    >
+    <Suspense fallback={<PageLoadingSkeleton cards={2} />}>
       <TemplatesContent />
     </Suspense>
   );

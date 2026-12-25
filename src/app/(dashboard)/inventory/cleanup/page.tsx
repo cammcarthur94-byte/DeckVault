@@ -69,7 +69,11 @@ async function CleanupContent({ category }: { category?: string }) {
         title="Inventory Cleanup"
         description={`${tenant.activeBusiness.name} · Resolve duplicates, missing details, locations, marketplace conflicts, and costs in place.`}
       />
-      <InventoryCleanupView report={report} initialCategory={category ?? null} />
+      <InventoryCleanupView
+        report={report}
+        initialCategory={category ?? null}
+        baseCurrency={tenant.activeBusiness.base_currency || "USD"}
+      />
     </div>
   );
 }

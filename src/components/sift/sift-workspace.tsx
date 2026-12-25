@@ -17,18 +17,16 @@ import {
   Sparkles,
 } from "lucide-react";
 import type {
-  SiftActionType,
   SiftCatalogOptions,
   SiftConflict,
-  SiftEvaluationResult,
   SiftRuleDraft,
   SiftRuleRecord,
   SiftRuleSet,
   SiftRuleSetManifest,
   SiftSummary,
-  SiftTargetCard,
 } from "@/lib/sift/types";
-import { SIFT_ACTION_LABELS, SIFT_WORKFLOW_OPTIONS } from "@/lib/sift/types";
+import { SIFT_WORKFLOW_OPTIONS } from "@/lib/sift/types";
+import type { SiftBinRow } from "@/lib/sift/bins";
 import {
   SIFT_RULE_SET_TEMPLATES,
   SIFT_RULE_TEMPLATES,
@@ -50,8 +48,10 @@ import {
   withSequentialPriorities,
 } from "@/lib/sift/builder";
 import { RuleCard } from "@/components/sift/rule-card";
+import { RuleBins } from "@/components/sift/rule-bins";
 import { RuleSimulator } from "@/components/sift/rule-simulator";
 import { PageHeader } from "@/components/shared/page-header";
+import { ConfirmationDialog } from "@/components/shared/confirmation-dialog";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -85,11 +85,6 @@ interface SiftWorkspaceProps {
   sessions: SessionSummaryOption[];
   catalogOptions: SiftCatalogOptions;
   businessName: string;
-}
-
-interface EnrichedEvalRow {
-  card: SiftTargetCard;
-  evaluation: SiftEvaluationResult;
 }
 
 function draftFromSet(
@@ -164,9 +159,16 @@ export function SiftWorkspace({
   });
   const [confirmDeleteSet, setConfirmDeleteSet] = useState(false);
   const [confirmVersionId, setConfirmVersionId] = useState<string | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    title: string;
+    description: string;
+    confirmLabel: string;
+    destructive?: boolean;
+    onConfirm: () => void;
+  } | null>(null);
 
   const [manualSessionId, setManualSessionId] = useState(sessions[0]?.id ?? "");
-  const [manualRows, setManualRows] = useState<EnrichedEvalRow[]>([]);
+  const [manualRows, setManualRows] = useState<SiftBinRow[]>([]);
   const [manualSummary, setManualSummary] = useState<SiftSummary | null>(null);
   const [manualBusy, setManualBusy] = useState(false);
 
@@ -231,9 +233,17 @@ export function SiftWorkspace({
     updateDraft(draft.map((rule) => (rule.id === id ? (next as SiftRuleRecord) : rule)));
   }
 
-  function confirmDiscard(): boolean {
+  function confirmDiscard(onProceed: () => void): boolean {
     if (!dirty) return true;
-    return window.confirm("Discard unsaved rule changes?");
+    setPendingConfirm({
+      title: "Discard unsaved rule changes?",
+      description:
+        "Your unsaved changes to the rules in this set will be lost. This cannot be undone.",
+      confirmLabel: "Discard changes",
+      destructive: true,
+      onConfirm: onProceed,
+    });
+    return false;
   }
 
   async function saveManifest(
@@ -258,9 +268,9 @@ export function SiftWorkspace({
     }
   }
 
-  async function handleSelectSet(id: string) {
+  async function handleSelectSet(id: string, skipDirtyConfirm = false) {
     if (id === selectedSetId) return;
-    if (!confirmDiscard()) return;
+    if (!skipDirtyConfirm && !confirmDiscard(() => void handleSelectSet(id, true))) return;
     const nextSet = manifest.sets.find((s) => s.id === id);
     if (!nextSet) return;
     const nextDraft = draftFromSet(allRules, nextSet);
@@ -269,6 +279,8 @@ export function SiftWorkspace({
     setSavedSnapshot(comparableRules(nextDraft));
     setExpandedIds(new Set());
     setShowSetSettings(false);
+    setManualRows([]);
+    setManualSummary(null);
     setError(null);
     setNotice(null);
     const nextManifest = { ...manifest, activeSetId: id };
@@ -449,9 +461,9 @@ export function SiftWorkspace({
     }
   }
 
-  async function handleNewSet() {
+  async function handleNewSet(skipDirtyConfirm = false) {
     if (busy) return;
-    if (!confirmDiscard()) return;
+    if (!skipDirtyConfirm && !confirmDiscard(() => void handleNewSet(true))) return;
     setBusy(true);
     setBusyLabel("Creating rule set...");
     setError(null);
@@ -578,9 +590,12 @@ export function SiftWorkspace({
     }
   }
 
-  async function handleUseSetTemplate(template: SiftRuleSetTemplate) {
+  async function handleUseSetTemplate(
+    template: SiftRuleSetTemplate,
+    skipDirtyConfirm = false
+  ) {
     if (busy) return;
-    if (!confirmDiscard()) return;
+    if (!skipDirtyConfirm && !confirmDiscard(() => void handleUseSetTemplate(template, true))) return;
     setBusy(true);
     setBusyLabel(`Creating "${template.name}"...`);
     setError(null);
@@ -614,9 +629,12 @@ export function SiftWorkspace({
     }
   }
 
-  async function handleDuplicateSavedTemplate(templateSet: SiftRuleSet) {
+  async function handleDuplicateSavedTemplate(
+    templateSet: SiftRuleSet,
+    skipDirtyConfirm = false
+  ) {
     if (busy) return;
-    if (!confirmDiscard()) return;
+    if (!skipDirtyConfirm && !confirmDiscard(() => void handleDuplicateSavedTemplate(templateSet, true))) return;
     setBusy(true);
     setBusyLabel(`Copying template "${templateSet.name}"...`);
     setError(null);
@@ -696,9 +714,20 @@ export function SiftWorkspace({
     }
   }
 
-  async function handleRestoreVersion(versionId: string) {
+  async function handleRestoreVersion(versionId: string, skipDirtyConfirm = false) {
     if (busy) return;
-    if (dirty && !window.confirm("Discard unsaved changes and restore this version?")) {
+    if (dirty && !skipDirtyConfirm) {
+      setPendingConfirm({
+        title: "Restore this version?",
+        description:
+          "Your unsaved rule changes will be discarded and replaced with the saved version you selected.",
+        confirmLabel: "Restore version",
+        destructive: true,
+        onConfirm: () => {
+          setConfirmVersionId(null);
+          void handleRestoreVersion(versionId, true);
+        },
+      });
       return;
     }
     const version = selectedSet.versions.find((v) => v.id === versionId);
@@ -808,31 +837,13 @@ export function SiftWorkspace({
         setError(json?.error || "Failed to evaluate scanning session.");
         return;
       }
-      setManualRows((json.results as EnrichedEvalRow[] | undefined) ?? []);
+      setManualRows((json.results as SiftBinRow[] | undefined) ?? []);
       setManualSummary((json.summary as SiftSummary | undefined) ?? null);
     } catch {
       setError("Network error while evaluating the session.");
     } finally {
       setManualBusy(false);
     }
-  }
-
-  async function handleManualOverride(
-    scanItemId: string,
-    overrideAction: SiftActionType
-  ) {
-    setError(null);
-    const res = await fetch("/api/sift/evaluate", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ scanItemId, overrideAction }),
-    });
-    if (!res.ok) {
-      const json = await res.json().catch(() => null);
-      setError(json?.error || "Failed to save manual override.");
-      return;
-    }
-    await handleEvaluateSession();
   }
 
   const savedTemplates = manifest.sets.filter(
@@ -863,7 +874,7 @@ export function SiftWorkspace({
       />
 
       {/* Persistent toolbar */}
-      <div className="sticky top-14 z-10 flex flex-col gap-2 rounded-lg border bg-background/95 px-2.5 py-2 shadow-xs backdrop-blur sm:flex-row sm:items-center sm:justify-between">
+      <div className="sticky top-14 z-10 flex flex-col gap-2 rounded-xl border border-border/60 bg-background/95 px-3 py-2 shadow-xs backdrop-blur sm:flex-row sm:items-center sm:justify-between">
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <Label htmlFor="sift-rule-set" className="text-[11px] text-muted-foreground">
             Rule Set
@@ -1064,7 +1075,7 @@ export function SiftWorkspace({
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-4 rounded-md border bg-muted/20 px-2.5 py-2">
+            <div className="flex flex-wrap items-center gap-4 rounded-xl border bg-muted/20 px-3 py-2">
               <div className="flex items-center gap-2">
                 <Switch
                   checked={selectedSet.isEnabled}
@@ -1146,7 +1157,7 @@ export function SiftWorkspace({
                 {selectedSet.isTemplate ? "Saved as Template" : "Save as Template"}
               </Button>
               {confirmDeleteSet ? (
-                <span className="inline-flex flex-wrap items-center gap-1.5 rounded-md border border-destructive/40 bg-destructive/5 px-2 py-1 text-[11px]">
+                <span className="inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-destructive/40 bg-destructive/5 px-2 py-1 text-[11px]">
                   Delete &ldquo;{selectedSet.name}&rdquo; and its{" "}
                   {selectedSet.ruleIds.length} saved rule
                   {selectedSet.ruleIds.length === 1 ? "" : "s"}?
@@ -1188,7 +1199,7 @@ export function SiftWorkspace({
             </div>
 
             {selectedSet.versions.length > 0 && (
-              <div className="space-y-1.5 rounded-md border p-2">
+              <div className="space-y-1.5 rounded-xl border p-2">
                 <p className="text-[11px] font-medium text-muted-foreground">
                   Previous Versions ({selectedSet.versions.length})
                 </p>
@@ -1245,10 +1256,10 @@ export function SiftWorkspace({
       <Alert className="[&>svg]:top-2.5 py-2">
         <ShieldAlert className="h-4 w-4" />
         <AlertDescription className="text-xs">
-          <strong>Safety:</strong> uncertain scans and low-confidence cards are
-          never automatically marked as bulk or excluded. Missing prices are
-          never treated as $0, and missing rarity or finish is flagged for
-          review.
+          <strong>Safety:</strong> uncertain scans and low-confidence cards
+          stay review-only and are never included in bin actions. Missing
+          prices are never treated as $0, and missing rarity or finish is
+          flagged for review.
         </AlertDescription>
       </Alert>
 
@@ -1363,7 +1374,7 @@ export function SiftWorkspace({
           )}
 
           {/* Rule templates + rule set templates */}
-          <details className="group rounded-lg border bg-card shadow-xs">
+          <details className="group rounded-2xl border border-border/60 bg-card shadow-xs">
             <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-3 py-2.5 outline-none transition-colors hover:bg-muted/20 focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
               <div className="flex items-center gap-2">
                 <Sparkles className="h-4 w-4 text-primary" />
@@ -1386,7 +1397,7 @@ export function SiftWorkspace({
                   {SIFT_RULE_TEMPLATES.map((tpl) => (
                     <div
                       key={tpl.key}
-                      className="flex flex-col justify-between gap-2 rounded-md border p-2.5"
+                      className="flex flex-col justify-between gap-2 rounded-xl border p-2.5 transition-colors duration-150 hover:border-primary/25"
                     >
                       <div>
                         <p className="text-xs font-semibold">{tpl.name}</p>
@@ -1418,7 +1429,7 @@ export function SiftWorkspace({
                   {SIFT_RULE_SET_TEMPLATES.map((tpl) => (
                     <div
                       key={tpl.key}
-                      className="flex flex-col justify-between gap-2 rounded-md border p-2.5"
+                      className="flex flex-col justify-between gap-2 rounded-xl border p-2.5 transition-colors duration-150 hover:border-primary/25"
                     >
                       <div>
                         <p className="text-xs font-semibold">
@@ -1456,7 +1467,7 @@ export function SiftWorkspace({
                     {savedTemplates.map((tpl) => (
                       <div
                         key={tpl.id}
-                        className="flex flex-col justify-between gap-2 rounded-md border p-2.5"
+                        className="flex flex-col justify-between gap-2 rounded-xl border p-2.5 transition-colors duration-150 hover:border-primary/25"
                       >
                         <div>
                           <p className="text-xs font-semibold">
@@ -1490,18 +1501,19 @@ export function SiftWorkspace({
             </div>
           </details>
 
-          {/* Session evaluation & manual overrides (existing behavior) */}
-          <details className="group rounded-lg border bg-card shadow-xs">
+          {/* Session evaluation, rule bins, and bin actions */}
+          <details className="group rounded-2xl border border-border/60 bg-card shadow-xs">
             <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-3 py-2.5 outline-none transition-colors hover:bg-muted/20 focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
               <div className="flex items-center gap-2">
                 <Play className="h-4 w-4 text-primary" />
                 <div>
                   <p className="text-sm font-semibold">
-                    Session Evaluation &amp; Manual Overrides
+                    Rule Bins: Evaluate Session &amp; Apply Actions
                   </p>
                   <p className="text-[11px] text-muted-foreground">
-                    Run the saved rules for this set against a scan session and
-                    override individual card outcomes.
+                    Run the saved rules for this set against a scan session. Each
+                    rule gets a Bin of its matched cards so you can move from
+                    rule to rule and apply an action in each Bin.
                   </p>
                 </div>
               </div>
@@ -1552,8 +1564,8 @@ export function SiftWorkspace({
                   Run &amp; Save Evaluations
                 </Button>
                 <span className="text-[10px] text-muted-foreground">
-                  Writes the evaluation audit trail only. Inventory and scan
-                  records are not changed.
+                  Evaluation writes the audit trail. Bin actions below change
+                  scan and inventory records.
                 </span>
               </div>
 
@@ -1586,109 +1598,24 @@ export function SiftWorkspace({
               )}
 
               {manualRows.length > 0 ? (
-                <div className="overflow-x-auto rounded-md border">
-                  <table className="w-full min-w-[640px] text-sm">
-                    <thead className="border-b bg-muted/40 text-xs text-muted-foreground">
-                      <tr>
-                        <th className="px-3 py-2 text-left font-medium">Card</th>
-                        <th className="px-3 py-2 text-left font-medium">
-                          Market Value
-                        </th>
-                        <th className="px-3 py-2 text-left font-medium">
-                          Matched Rule
-                        </th>
-                        <th className="px-3 py-2 text-left font-medium">
-                          Outcome
-                        </th>
-                        <th className="px-3 py-2 text-right font-medium">
-                          Manual Override
-                        </th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y">
-                      {manualRows.map(({ card, evaluation }) => (
-                        <tr key={card.scanItemId} className="hover:bg-muted/30">
-                          <td className="px-3 py-2 text-xs">
-                            <p className="font-medium">
-                              {card.cardName || "Unidentified Card"}
-                            </p>
-                            <p className="text-[11px] text-muted-foreground">
-                              {card.setName || card.gameSlug || "—"}
-                              {card.rarity ? ` · ${card.rarity}` : ""}
-                            </p>
-                          </td>
-                          <td className="px-3 py-2 text-xs tabular-nums">
-                            {card.marketValue !== null
-                              ? `$${card.marketValue.toFixed(2)}`
-                              : "Price Unavailable"}
-                          </td>
-                          <td className="px-3 py-2 text-xs">
-                            <p>{evaluation.matchedRuleName || "Default"}</p>
-                            {evaluation.safeguardReason && (
-                              <p className="text-[11px] text-amber-700 dark:text-amber-300">
-                                {evaluation.safeguardReason}
-                              </p>
-                            )}
-                          </td>
-                          <td className="px-3 py-2 text-xs">
-                            <span
-                              className={`inline-flex rounded px-1.5 py-0.5 text-[11px] ${
-                                evaluation.safeguardTriggered
-                                  ? "bg-amber-500/15 text-amber-800 dark:text-amber-200"
-                                  : "bg-secondary text-secondary-foreground"
-                              }`}
-                            >
-                              {SIFT_ACTION_LABELS[evaluation.outcomeAction]}
-                              {evaluation.actionValue
-                                ? `: ${evaluation.actionValue}`
-                                : ""}
-                            </span>
-                            {evaluation.isOverridden && (
-                              <span className="ml-1.5 inline-flex items-center text-[10px] text-muted-foreground">
-                                <CheckCircle2 className="mr-0.5 h-3 w-3" />
-                                Overridden
-                              </span>
-                            )}
-                          </td>
-                          <td className="px-3 py-2 text-right">
-                            <Select
-                              items={SIFT_ACTION_LABELS}
-                              value={evaluation.outcomeAction}
-                              onValueChange={(v) => {
-                                if (v)
-                                  void handleManualOverride(
-                                    card.scanItemId,
-                                    v as SiftActionType
-                                  );
-                              }}
-                            >
-                              <SelectTrigger
-                                className="ml-auto h-7 w-40 text-xs"
-                                aria-label="Manual override action"
-                              >
-                                <SelectValue />
-                              </SelectTrigger>
-                              <SelectContent>
-                                {Object.entries(SIFT_ACTION_LABELS).map(
-                                  ([k, label]) => (
-                                    <SelectItem key={k} value={k}>
-                                      {label}
-                                    </SelectItem>
-                                  )
-                                )}
-                              </SelectContent>
-                            </Select>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                <RuleBins
+                  rules={rulesForSet(allRules, selectedSet)
+                    .filter((rule) => rule.is_active)
+                    .map((rule) => ({
+                      id: rule.id,
+                      name: rule.name,
+                      description: rule.description,
+                      priority: rule.priority,
+                    }))}
+                  rows={manualRows}
+                  options={catalogOptions}
+                  onRefresh={handleEvaluateSession}
+                />
               ) : (
-                <p className="rounded-md border border-dashed bg-muted/20 px-3 py-4 text-center text-xs text-muted-foreground">
+                <p className="rounded-xl border border-dashed bg-muted/20 px-3 py-4 text-center text-xs text-muted-foreground">
                   {sessions.length === 0
                     ? "No scanning sessions available yet. Scan cards first, then run saved rules on a session."
-                    : "Pick a session and click Run & Save Evaluations to see per-card outcomes and override them."}
+                    : "Pick a session and click Run & Save Evaluations to place cards into rule Bins."}
                 </p>
               )}
             </div>
@@ -1706,6 +1633,22 @@ export function SiftWorkspace({
           runSignal={testSignal}
         />
       </div>
+
+      <ConfirmationDialog
+        open={pendingConfirm !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingConfirm(null);
+        }}
+        title={pendingConfirm?.title ?? ""}
+        description={pendingConfirm?.description ?? ""}
+        confirmLabel={pendingConfirm?.confirmLabel}
+        destructive={pendingConfirm?.destructive}
+        onConfirm={() => {
+          const next = pendingConfirm?.onConfirm;
+          setPendingConfirm(null);
+          next?.();
+        }}
+      />
     </div>
   );
 }

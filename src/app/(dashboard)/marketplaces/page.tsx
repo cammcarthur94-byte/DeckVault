@@ -11,6 +11,7 @@ import { getWixConfig } from "@/lib/marketplaces/wix";
 import type { MarketplaceConnectionRecord } from "@/lib/marketplaces/types";
 import { MarketplacesWorkspace } from "@/components/marketplaces/marketplaces-workspace";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { PageLoadingSkeleton } from "@/components/shared/loading-skeleton";
 
 export const metadata = { title: "Marketplaces" };
 
@@ -69,13 +70,7 @@ async function MarketplacesContent() {
 
 export default function MarketplacesPage() {
   return (
-    <Suspense
-      fallback={
-        <div className="py-12 text-center text-sm text-muted-foreground">
-          Loading marketplaces...
-        </div>
-      }
-    >
+    <Suspense fallback={<PageLoadingSkeleton cards={3} />}>
       <MarketplacesContent />
     </Suspense>
   );

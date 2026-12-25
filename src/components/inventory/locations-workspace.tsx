@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
   AlertTriangle,
   Archive,
@@ -19,16 +19,21 @@ import type {
 } from "@/lib/inventory/helpers";
 import { PageHeader } from "@/components/shared/page-header";
 import { TableEmptyRow } from "@/components/shared/table-empty-row";
+import {
+  ClearFiltersButton,
+  SortableHeader,
+  TableColumnsMenu,
+  TablePagination,
+  useSortableRows,
+  useTablePrefs,
+  type TableColumnDef,
+} from "@/components/shared/data-table";
 import { CardPreview } from "@/components/shared/card-preview";
+import { StatusBadge } from "@/components/shared/status-badge";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import {
-  Card,
-  CardContent,
-  CardHeader,
-} from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -62,6 +67,15 @@ interface LocationContentItem {
   image_url?: string | null;
   card_catalog?: { image_url: string | null } | null;
 }
+
+const LOCATION_COLUMNS: TableColumnDef[] = [
+  { id: "location", label: "Location", locked: true },
+  { id: "code", label: "Code" },
+  { id: "type", label: "Type" },
+  { id: "stock", label: "SKUs / Units" },
+  { id: "status", label: "Status" },
+  { id: "actions", label: "Actions", locked: true },
+];
 
 const LOCATION_TYPES: Array<{ value: LocationType; label: string }> = [
   { value: "warehouse", label: "Warehouse" },
@@ -256,16 +270,36 @@ export function LocationsWorkspace({
     );
   });
 
+  const prefs = useTablePrefs("locations", LOCATION_COLUMNS, { defaultPageSize: 25 });
+  const accessors = useMemo(
+    () => ({
+      location: (loc: InventoryLocationRecord) => loc.path || loc.name,
+      code: (loc: InventoryLocationRecord) => loc.code,
+      type: (loc: InventoryLocationRecord) => loc.location_type,
+      stock: (loc: InventoryLocationRecord) => loc.total_quantity ?? 0,
+      status: (loc: InventoryLocationRecord) => (loc.is_archived ? 1 : 0),
+    }),
+    []
+  );
+  const { sortedRows, sortKey, sortDirection, toggleSort } = useSortableRows(
+    visible,
+    accessors,
+    { key: "location", direction: "asc" }
+  );
+  const [tablePage, setTablePage] = useState(1);
+  const pageCount = Math.max(1, Math.ceil(sortedRows.length / prefs.pageSize));
+  const safePage = Math.min(tablePage, pageCount);
+  const pagedRows = sortedRows.slice(
+    (safePage - 1) * prefs.pageSize,
+    safePage * prefs.pageSize
+  );
+  const cellPad = prefs.density === "compact" ? "py-1.5" : "py-2.5";
+
   return (
     <div className="space-y-4">
       <PageHeader
         title="Inventory Locations"
-        description={`${businessName} · Hierarchical storage (Warehouse → Shelf → Box → Row → Position) with occupancy archive guards.`}
-        breadcrumbs={[
-          { label: "Dashboard", href: "/dashboard" },
-          { label: "Inventory", href: "/inventory" },
-          { label: "Locations" },
-        ]}
+        description={`${businessName} · Organize stock by warehouse, shelf, box, row, and position.`}
         actions={
           <div className="flex flex-wrap gap-2">
             <Button
@@ -299,22 +333,29 @@ export function LocationsWorkspace({
       )}
 
       <Card className="shadow-xs">
-        <CardHeader className="pb-3">
+        <CardContent className="space-y-2.5 p-3">
           <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-            <div className="relative w-full sm:w-80">
-              <Search className="h-3.5 w-3.5 absolute left-2.5 top-2.5 text-muted-foreground" />
+            <div className="relative w-full sm:max-w-xs">
+              <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted-foreground" />
               <Input
-                className="pl-8 h-8 text-xs"
+                className="h-9 pl-8 text-xs"
                 placeholder="Search by path, name, or code..."
+                aria-label="Search locations"
                 value={search}
-                onChange={(e) => setSearch(e.target.value)}
+                onChange={(e) => {
+                  setSearch(e.target.value);
+                  setTablePage(1);
+                }}
               />
             </div>
             <Button
-              size="xs"
+              type="button"
+              size="sm"
               variant={showArchived ? "secondary" : "outline"}
+              className="h-8 text-xs"
               onClick={async () => {
                 const next = !showArchived;
+                setTablePage(1);
                 setShowArchived(next);
                 await refreshLocations(next);
               }}
@@ -322,64 +363,174 @@ export function LocationsWorkspace({
               {showArchived ? "Showing Archived" : "Show Archived"}
             </Button>
           </div>
-        </CardHeader>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-[11px] text-muted-foreground">
+              Showing {visible.length.toLocaleString()} of{" "}
+              {locations.length.toLocaleString()} location
+              {locations.length === 1 ? "" : "s"}
+              {q ? " matching your search" : ""}.
+            </p>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <ClearFiltersButton
+                show={Boolean(q) || showArchived}
+                onClick={() => {
+                  setSearch("");
+                  setTablePage(1);
+                  if (showArchived) {
+                    setShowArchived(false);
+                    void refreshLocations(false);
+                  }
+                }}
+              />
+              <TableColumnsMenu columns={LOCATION_COLUMNS} prefs={prefs} />
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+
+      <Card className="overflow-hidden">
         <CardContent className="p-0">
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="border-y bg-muted/40 text-xs text-muted-foreground">
+          <div className="table-scroll max-h-[70vh] overflow-y-auto">
+            <table className="w-full min-w-[720px] text-xs">
+              <thead className="sticky top-0 z-10 border-y bg-muted/90 text-[11px] text-muted-foreground backdrop-blur">
                 <tr>
-                  <th className="px-3 py-2 text-left font-medium">
-                    Hierarchical Path
+                  <SortableHeader
+                    label="Location"
+                    columnKey="location"
+                    sortKey={sortKey}
+                    sortDirection={sortDirection}
+                    onSort={toggleSort}
+                  />
+                  {prefs.isVisible("code") && (
+                    <SortableHeader
+                      label="Code"
+                      columnKey="code"
+                      sortKey={sortKey}
+                      sortDirection={sortDirection}
+                      onSort={toggleSort}
+                    />
+                  )}
+                  {prefs.isVisible("type") && (
+                    <SortableHeader
+                      label="Type"
+                      columnKey="type"
+                      sortKey={sortKey}
+                      sortDirection={sortDirection}
+                      onSort={toggleSort}
+                    />
+                  )}
+                  {prefs.isVisible("stock") && (
+                    <SortableHeader
+                      label="SKUs / Units"
+                      columnKey="stock"
+                      sortKey={sortKey}
+                      sortDirection={sortDirection}
+                      onSort={toggleSort}
+                      align="right"
+                    />
+                  )}
+                  {prefs.isVisible("status") && (
+                    <SortableHeader
+                      label="Status"
+                      columnKey="status"
+                      sortKey={sortKey}
+                      sortDirection={sortDirection}
+                      onSort={toggleSort}
+                    />
+                  )}
+                  <th className="bg-muted/40 px-3 py-2 text-right text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                    Actions
                   </th>
-                  <th className="px-3 py-2 text-left font-medium">Code</th>
-                  <th className="px-3 py-2 text-left font-medium">Type</th>
-                  <th className="px-3 py-2 text-right font-medium">
-                    SKUs / Units
-                  </th>
-                  <th className="px-3 py-2 text-left font-medium">Status</th>
-                  <th className="px-3 py-2 text-right font-medium">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y">
-                {visible.length === 0 ? (
+                {pagedRows.length === 0 ? (
                   <TableEmptyRow
-                    colSpan={6}
+                    colSpan={
+                      2 +
+                      ["code", "type", "stock", "status"].filter((id) =>
+                        prefs.isVisible(id)
+                      ).length
+                    }
                     title="No locations found"
-                    description="Create your first Warehouse, Shelf, or Box above."
+                    description={
+                      q
+                        ? "Try a different search term or clear the search."
+                        : "Create your first Warehouse, Shelf, or Box above."
+                    }
+                    action={
+                      q || showArchived ? (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          onClick={() => {
+                            setSearch("");
+                            if (showArchived) {
+                              setShowArchived(false);
+                              void refreshLocations(false);
+                            }
+                          }}
+                        >
+                          Clear filters
+                        </Button>
+                      ) : undefined
+                    }
                   />
                 ) : (
-                  visible.map((loc) => (
-                    <tr key={loc.id} className="hover:bg-muted/30">
-                      <td className="px-3 py-2.5 text-xs font-medium">
-                        {loc.path}
-                        {loc.is_auto_generated && (
-                          <Badge
-                            variant="outline"
-                            className="ml-2 text-[10px] font-normal"
-                          >
-                            Auto
-                          </Badge>
-                        )}
+                  pagedRows.map((loc) => (
+                    <tr
+                      key={loc.id}
+                      className="table-row-hover hover:bg-muted/30"
+                    >
+                      <td className={`px-3 ${cellPad} font-medium`}>
+                        <span className="inline-flex flex-wrap items-center gap-1.5 break-words">
+                          {loc.path}
+                          {loc.is_auto_generated && (
+                            <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                              Auto
+                            </span>
+                          )}
+                        </span>
                       </td>
-                      <td className="px-3 py-2.5 font-mono text-xs">
-                        {loc.code}
-                      </td>
-                      <td className="px-3 py-2.5 text-xs capitalize">
-                        {loc.location_type}
-                      </td>
-                      <td className="px-3 py-2.5 text-right text-xs tabular-nums">
-                        {loc.item_count ?? 0} SKUs · {loc.total_quantity ?? 0}{" "}
-                        units
-                      </td>
-                      <td className="px-3 py-2.5">
-                        <Badge
-                          variant={loc.is_archived ? "outline" : "secondary"}
-                          className="text-[10px]"
+                      {prefs.isVisible("code") && (
+                        <td
+                          className={`px-3 ${cellPad} font-mono text-[11px] text-muted-foreground`}
                         >
-                          {loc.is_archived ? "Archived" : "Active"}
-                        </Badge>
-                      </td>
-                      <td className="px-3 py-2.5 text-right">
+                          {loc.code}
+                        </td>
+                      )}
+                      {prefs.isVisible("type") && (
+                        <td className={`px-3 ${cellPad}`}>
+                          <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium capitalize text-muted-foreground">
+                            {loc.location_type}
+                          </span>
+                        </td>
+                      )}
+                      {prefs.isVisible("stock") && (
+                        <td
+                          className={`whitespace-nowrap px-3 ${cellPad} text-right tabular-nums`}
+                        >
+                          <span className="font-medium text-foreground">
+                            {loc.item_count ?? 0}
+                          </span>{" "}
+                          SKU{(loc.item_count ?? 0) === 1 ? "" : "s"}
+                          <span className="text-muted-foreground">
+                            {" "}
+                            · {(loc.total_quantity ?? 0).toLocaleString()} unit
+                            {(loc.total_quantity ?? 0) === 1 ? "" : "s"}
+                          </span>
+                        </td>
+                      )}
+                      {prefs.isVisible("status") && (
+                        <td className={`px-3 ${cellPad}`}>
+                          <StatusBadge
+                            status={loc.is_archived ? "archived" : "active"}
+                            className="text-[10px]"
+                          />
+                        </td>
+                      )}
+                      <td className={`px-3 ${cellPad} text-right`}>
                         <div className="inline-flex items-center gap-1">
                           <Button
                             size="xs"
@@ -424,6 +575,17 @@ export function LocationsWorkspace({
               </tbody>
             </table>
           </div>
+          <TablePagination
+            page={safePage}
+            pageCount={pageCount}
+            pageSize={prefs.pageSize}
+            total={sortedRows.length}
+            onPageChange={setTablePage}
+            onPageSizeChange={(size) => {
+              prefs.setPageSize(size);
+              setTablePage(1);
+            }}
+          />
         </CardContent>
       </Card>
 
@@ -683,23 +845,30 @@ export function LocationsWorkspace({
               <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
             </div>
           ) : contentsItems.length === 0 ? (
-            <p className="py-8 text-center text-xs text-muted-foreground">
-              This location is currently empty and can be safely archived.
-            </p>
+            <div className="flex flex-col items-center gap-1 py-8 text-center">
+              <Boxes className="h-5 w-5 text-muted-foreground" />
+              <p className="text-sm font-semibold">This location is empty</p>
+              <p className="text-xs text-muted-foreground">
+                It can be safely archived until stock is assigned.
+              </p>
+            </div>
           ) : (
-            <table className="w-full text-xs">
-              <thead className="border-y bg-muted/40 text-muted-foreground">
+            <div className="table-scroll">
+            <table className="w-full min-w-[560px] text-xs">
+              <thead className="border-y bg-muted/40 text-[11px] text-muted-foreground">
                 <tr>
-                  <th className="px-2 py-2 text-left">SKU</th>
-                  <th className="px-2 py-2 text-left">Card</th>
-                  <th className="px-2 py-2 text-left">Condition</th>
-                  <th className="px-2 py-2 text-right">Qty</th>
+                  <th className="px-2 py-2 text-left font-medium">SKU</th>
+                  <th className="px-2 py-2 text-left font-medium">Card</th>
+                  <th className="px-2 py-2 text-left font-medium">Condition</th>
+                  <th className="px-2 py-2 text-right font-medium">Qty</th>
                 </tr>
               </thead>
               <tbody className="divide-y">
                 {contentsItems.map((it) => (
-                  <tr key={it.id}>
-                    <td className="px-2 py-2 font-mono">{it.sku}</td>
+                  <tr key={it.id} className="table-row-hover hover:bg-muted/30">
+                    <td className="px-2 py-2 font-mono text-[11px] text-muted-foreground">
+                      {it.sku}
+                    </td>
                     <td className="px-2 py-2">
                       <CardPreview
                         imageUrl={it.image_url || it.card_catalog?.image_url}
@@ -720,6 +889,7 @@ export function LocationsWorkspace({
                 ))}
               </tbody>
             </table>
+            </div>
           )}
         </DialogContent>
       </Dialog>

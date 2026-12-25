@@ -1334,10 +1334,10 @@ export function ListingsWorkspace({
   }
 
   return (
-    <div className="space-y-3 pb-20">
+    <div className="space-y-3.5 pb-20">
       <PageHeader
         title="Listings"
-        description="Manage and publish your card listings."
+        description="Publish and manage card listings across your connected marketplaces."
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <Button
@@ -1560,7 +1560,7 @@ export function ListingsWorkspace({
       </div>
 
       {/* Unified Toolbar */}
-      <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-card p-2 shadow-xs">
+      <div className="flex flex-wrap items-center gap-2 rounded-lg bg-card p-2 shadow-xs">
         <div className="relative min-w-[180px] flex-1 sm:max-w-xs">
           <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-muted-foreground" />
           <Input
@@ -1590,7 +1590,7 @@ export function ListingsWorkspace({
             changeStatusTab(e.target.value as InventoryGroupTab)
           }
           aria-label="Filter by status"
-          className="h-8 rounded-md border bg-background px-2 text-xs"
+          className="h-8 rounded-md border bg-background px-2 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           {activeStatusTabs.map((tab) => (
             <option key={tab.key} value={tab.key}>
@@ -1607,7 +1607,7 @@ export function ListingsWorkspace({
             setSelectedIds(new Set());
           }}
           aria-label="Filter by marketplace"
-          className="h-8 rounded-md border bg-background px-2 text-xs"
+          className="h-8 rounded-md border bg-background px-2 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <option value="all">All Marketplaces</option>
           {marketplaceCounts.map(([provider, count]) => (
@@ -1625,7 +1625,7 @@ export function ListingsWorkspace({
           }}
           aria-label="Filter by connected marketplace account"
           disabled={accountOptions.length === 0}
-          className="h-8 max-w-[200px] rounded-md border bg-background px-2 text-xs disabled:opacity-50"
+          className="h-8 max-w-[200px] rounded-md border bg-background px-2 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
         >
           <option value="all">
             All Connected Accounts{accountOptions.length > 0 ? ` (${accountOptions.length})` : ""}
@@ -1645,7 +1645,7 @@ export function ListingsWorkspace({
             setSortDirection(d as SortDirection);
           }}
           aria-label="Sort listings"
-          className="h-8 rounded-md border bg-background px-2 text-xs"
+          className="h-8 rounded-md border bg-background px-2 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           {SORT_ITEMS.map((item) => (
             <option key={item.value} value={item.value}>
@@ -1695,7 +1695,7 @@ export function ListingsWorkspace({
         )}
       </div>
 
-      <div className="flex flex-wrap items-center gap-1.5 rounded-lg border bg-card px-2 py-1.5 shadow-xs">
+      <div className="flex flex-wrap items-center gap-1.5 rounded-lg bg-card px-2 py-1.5 shadow-xs">
         <span className="text-[11px] font-medium text-muted-foreground">Saved views</span>
         {savedViews.map((view) => (
           <span

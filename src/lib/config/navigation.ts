@@ -5,12 +5,20 @@ export type NavSection =
   | "selling"
   | "workspace";
 
-export type NavBadgeKey =
-  | "scans"
-  | "listings"
-  | "cleanup"
-  | "orders"
-  | "marketplaces";
+export const NAV_BADGE_KEYS = [
+  "scans",
+  "listings",
+  "cleanup",
+  "orders",
+  "marketplaces",
+] as const;
+
+export type NavBadgeKey = (typeof NAV_BADGE_KEYS)[number];
+
+/** The Action Center page, filtered to the issue group behind a sidebar count. */
+export function getBadgeActionHref(key: NavBadgeKey): string {
+  return `/action-center?category=${key}`;
+}
 
 export interface NavItem {
   id: string;
@@ -18,6 +26,7 @@ export interface NavItem {
   href: string;
   icon:
     | "layout-dashboard"
+    | "inbox"
     | "bar-chart-3"
     | "scan-line"
     | "filter"
@@ -64,6 +73,14 @@ export const SIDEBAR_NAVIGATION: readonly NavItem[] = [
     icon: "layout-dashboard",
     section: "overview",
     description: "Business KPIs, inventory valuation, and pending operational actions.",
+  },
+  {
+    id: "action-center",
+    label: "Action Center",
+    href: "/action-center",
+    icon: "inbox",
+    section: "overview",
+    description: "Open scan issues, listing errors, cleanup items, orders, and sync conflicts in one place.",
   },
   {
     id: "reports",
@@ -147,11 +164,11 @@ export const SIDEBAR_NAVIGATION: readonly NavItem[] = [
   },
   {
     id: "repricing",
-    label: "Repricing",
+    label: "Price Rules",
     href: "/repricing",
     icon: "trending-up",
     section: "selling",
-    description: "Pricing intelligence, market price monitoring, rules, and guardrails.",
+    description: "Per-marketplace pricing rules, estimated fees, cost basis, price floors, and repricing.",
   },
   {
     id: "marketplaces",
@@ -161,7 +178,7 @@ export const SIDEBAR_NAVIGATION: readonly NavItem[] = [
     section: "selling",
     description: "Connected sales channels, diagnostics, and sync health.",
     badgeKey: "marketplaces",
-    badgeTitle: "open marketplace sync conflicts",
+    badgeTitle: "marketplace conflicts",
   },
   {
     id: "activity-log",

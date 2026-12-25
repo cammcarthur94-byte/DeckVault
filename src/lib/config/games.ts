@@ -1,11 +1,25 @@
+export type SupportedGameSlug =
+  | "pokemon"
+  | "mtg"
+  | "yugioh"
+  | "riftbound"
+  | "lorcana"
+  | "one-piece"
+  | "naruto"
+  | "star-wars-unlimited"
+  | "flesh-and-blood"
+  | "digimon"
+  | "dragon-ball-super"
+  | "sports";
+
 export interface SupportedGame {
-  slug: string;
+  slug: SupportedGameSlug;
   name: string;
   category: "tcg" | "sports";
   catalogProviderHint: string;
 }
 
-export const SUPPORTED_GAMES: readonly SupportedGame[] = [
+export const SUPPORTED_GAMES = [
   {
     slug: "pokemon",
     name: "Pokémon",
@@ -78,6 +92,16 @@ export const SUPPORTED_GAMES: readonly SupportedGame[] = [
     category: "sports",
     catalogProviderHint: "Sports Checklist & Parallel Adapter",
   },
-] as const;
+] as const satisfies readonly SupportedGame[];
 
-export const SUPPORTED_GAME_SLUGS = new Set(SUPPORTED_GAMES.map((g) => g.slug));
+export const SUPPORTED_GAME_SLUGS: Set<string> = new Set(
+  SUPPORTED_GAMES.map((g) => g.slug)
+);
+
+export function isSupportedGameSlug(value: unknown): value is SupportedGameSlug {
+  return typeof value === "string" && SUPPORTED_GAME_SLUGS.has(value);
+}
+
+export function getSupportedGame(slug: string | null | undefined) {
+  return SUPPORTED_GAMES.find((game) => game.slug === slug) ?? null;
+}

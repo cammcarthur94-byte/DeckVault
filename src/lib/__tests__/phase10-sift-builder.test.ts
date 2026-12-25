@@ -308,6 +308,7 @@ describe("Phase 10: full-page sifting rule builder", () => {
 
   it("builds catalog options from real catalog values", () => {
     const options = buildSiftCatalogOptions({
+      marketplaces: [{ id: "conn-1", label: "eBay · seller" }],
       games: [{ slug: "pokemon", name: "Pokémon" }],
       cards: [
         {
@@ -337,6 +338,9 @@ describe("Phase 10: full-page sifting rule builder", () => {
     expect(options.games).toEqual([{ value: "pokemon", label: "Pokémon" }]);
     expect(options.locations[0].value).toBe("Box A");
     expect(options.categories).toContain("Singles");
+    expect(options.marketplaces).toEqual([
+      { value: "conn-1", label: "eBay · seller" },
+    ]);
   });
 
   it("validates conditions and actions with inline messages", () => {

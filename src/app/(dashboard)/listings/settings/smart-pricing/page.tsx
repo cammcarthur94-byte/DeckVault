@@ -4,6 +4,7 @@ import { AlertTriangle } from "lucide-react";
 import { getTenantContext } from "@/lib/tenant/context";
 import { SmartPricingSettings } from "@/components/listings/smart-pricing-settings";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { PageLoadingSkeleton } from "@/components/shared/loading-skeleton";
 
 export const metadata = { title: "Smart Pricing" };
 
@@ -29,13 +30,7 @@ async function SmartPricingContent() {
 
 export default function SmartPricingSettingsPage() {
   return (
-    <Suspense
-      fallback={
-        <div className="py-12 text-center text-sm text-muted-foreground">
-          Loading smart pricing...
-        </div>
-      }
-    >
+    <Suspense fallback={<PageLoadingSkeleton cards={2} />}>
       <SmartPricingContent />
     </Suspense>
   );

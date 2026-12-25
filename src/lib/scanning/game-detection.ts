@@ -21,6 +21,7 @@ const GAME_ALIASES: Record<string, string> = {
   "one piece": "one-piece",
   "one piece card game": "one-piece",
   naruto: "naruto",
+  "naruto card game": "naruto",
   "star-wars-unlimited": "star-wars-unlimited",
   swu: "star-wars-unlimited",
   "flesh-and-blood": "flesh-and-blood",
@@ -105,6 +106,10 @@ const TEXT_SIGNALS: Array<{ gameSlug: string; patterns: RegExp[] }> = [
     patterns: [
       /\bdragon\s*ball\s+super\b/i,
       /\b(?:dbs\s+masters|fusion\s+world|dragon\s+ball\s+super\s+card\s+game)\b/i,    ],
+  },
+  {
+    gameSlug: "naruto",
+    patterns: [/\bnaruto\b/i, /\bninja\s+card\b/i],
   },
   {
     gameSlug: "sports",

@@ -86,7 +86,7 @@ describe("Phase 1: Supported Games & Navigation Registry", () => {
       "Inventory Cleanup",
       "Listings",
       "Order Management",
-      "Repricing",
+      "Price Rules",
       "Marketplaces",
       "Activity Log",
       "Settings",

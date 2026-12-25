@@ -18,6 +18,15 @@ import {
 import { SUPPORTED_GAME_SLUGS } from "@/lib/config/games";
 import { getPreferencesForBusiness } from "@/lib/settings/preferences";
 import { enforceRateLimit } from "@/lib/api/rate-limit-guard";
+import { getMobileSessionEndBlock } from "@/lib/scanning/mobile-safety";
+import {
+  detectDevicePlatform,
+  recordScanTelemetry,
+} from "@/lib/scanning/telemetry";
+import {
+  buildSessionVariantKey,
+  resolveEffectiveFinish,
+} from "@/lib/scanning/finish";
 import {
   consumeScanUsage,
   scanQuotaExceededMessage,
@@ -91,11 +100,40 @@ export async function GET(
   const { data: recentItems } = await supabase
     .from("scan_items")
     .select(
-      "id, status, confidence_score, review_reason, finish_override, vision_raw, created_at, card_catalog:matched_catalog_id(card_name, set_name, card_number, rarity, finish)"
+      "id, status, matched_catalog_id, confidence_score, review_reason, finish_override, language_override, vision_raw, created_at, front_image_path, inventory_item_id, card_catalog:matched_catalog_id(id, card_name, set_name, card_number, rarity, finish, language)"
     )
     .eq("session_id", session.id)
     .order("created_at", { ascending: false })
     .limit(15);
+
+  const frontPaths = Array.from(
+    new Set(
+      (recentItems ?? [])
+        .map((row) => row.front_image_path as string | null)
+        .filter((p): p is string => Boolean(p))
+    )
+  );
+  const signedFronts = new Map<string, string>();
+  if (frontPaths.length > 0) {
+    const { data: signed } = await supabase.storage
+      .from("card-scans")
+      .createSignedUrls(frontPaths, 3600);
+    for (const entry of signed ?? []) {
+      if (entry.path && entry.signedUrl) signedFronts.set(entry.path, entry.signedUrl);
+    }
+  }
+
+  const { count: savedCount } = await supabase
+    .from("scan_items")
+    .select("id", { count: "exact", head: true })
+    .eq("session_id", session.id)
+    .eq("status", "added_to_inventory");
+
+  const { count: failedCount } = await supabase
+    .from("scan_items")
+    .select("id", { count: "exact", head: true })
+    .eq("session_id", session.id)
+    .eq("status", "failed");
 
   let pendingFinishItem: {
     id: string;
@@ -115,6 +153,9 @@ export async function GET(
     verificationTier: string | null;
     reviewReason: string | null;
     createdAt: string;
+    frontImageUrl: string | null;
+    inventoryItemId: string | null;
+    variantKey: string | null;
   }> = [];
 
   for (const row of recentItems ?? []) {
@@ -127,12 +168,19 @@ export async function GET(
         ? (vr.foilDetection as Record<string, unknown>)
         : null;
     const catObj = row.card_catalog as {
+      id?: string;
       card_name?: string;
       set_name?: string;
       card_number?: string;
       rarity?: string;
       finish?: string;
+      language?: string;
     } | null;
+    const effectiveFinish = resolveEffectiveFinish(row, {
+      id: catObj?.id ?? (row.matched_catalog_id as string | null | undefined),
+      finish: catObj?.finish ?? null,
+      language: catObj?.language ?? null,
+    });
 
     if (!pendingFinishItem && !row.finish_override && fd?.requires_multi_angle_hint === true) {
       pendingFinishItem = {
@@ -159,12 +207,25 @@ export async function GET(
         catObj?.card_number ||
         (typeof vr?.cardNumber === "string" ? vr.cardNumber : null),
       rarity: catObj?.rarity ?? null,
-      finish: row.finish_override ?? catObj?.finish ?? null,
+      finish: effectiveFinish,
       confidenceScore: row.confidence_score ?? null,
       verificationTier:
         typeof vr?.verificationTier === "string" ? vr.verificationTier : null,
       reviewReason: row.review_reason ?? null,
       createdAt: row.created_at,
+      frontImageUrl: row.front_image_path
+        ? signedFronts.get(row.front_image_path) ?? null
+        : null,
+      inventoryItemId: (row.inventory_item_id as string | null) ?? null,
+      variantKey: buildSessionVariantKey(
+        row,
+        {
+          id: catObj?.id ?? (row.matched_catalog_id as string | null | undefined),
+          finish: catObj?.finish ?? null,
+          language: catObj?.language ?? null,
+        },
+        row.matched_catalog_id as string | null | undefined
+      ),
     });
   }
 
@@ -175,13 +236,153 @@ export async function GET(
     },
     pendingFinishItem,
     recentItems: recentSummaries,
+    summary: {
+      totalScans: session.total_items ?? recentSummaries.length,
+      saved: savedCount ?? 0,
+      needsReview: session.needs_review_items ?? 0,
+      failed: failedCount ?? 0,
+    },
   });
+}
+
+export async function PATCH(
+  request: Request,
+  context: { params: Promise<{ token: string }> }
+) {
+  const { token } = await context.params;
+  const { supabase, user, viaQrToken } = await resolveMobileClient(token);
+  if (!supabase) {
+    return NextResponse.json({ error: "Supabase not configured." }, { status: 503 });
+  }
+  if (!viaQrToken && !user) {
+    return NextResponse.json({ error: "Authentication required." }, { status: 401 });
+  }
+
+  const body = await request.json().catch(() => null);
+  const status = body && typeof body.status === "string" ? body.status : null;
+  const force = body && typeof body.force === "boolean" ? body.force : false;
+  if (status !== "completed") {
+    return NextResponse.json(
+      { error: "Only completing a session is supported from mobile." },
+      { status: 400 }
+    );
+  }
+
+  const { data: session } = await supabase
+    .from("scan_sessions")
+    .select("id, business_id, status, created_at, updated_at")
+    .eq("qr_token", token)
+    .maybeSingle();
+
+  if (!session) {
+    return NextResponse.json(
+      { error: "Invalid or unauthorized QR session." },
+      { status: 404 }
+    );
+  }
+
+  const rate = await enforceRateLimit(request, supabase, {
+    scope: "scan_upload",
+    businessId: String(session.business_id),
+    userId: user?.id ?? null,
+    bucketSuffix: user?.id ?? `qr-end:${session.id}`,
+  });
+  if (rate.blocked) return rate.blocked;
+
+  const endBlock = getMobileSessionEndBlock(session);
+  if (endBlock) {
+    return NextResponse.json({ error: endBlock.message }, { status: endBlock.status });
+  }
+
+  if (!force) {
+    const [queued, processing, matched] = await Promise.all([
+      supabase
+        .from("scan_items")
+        .select("id", { count: "exact", head: true })
+        .eq("session_id", session.id)
+        .eq("status", "queued"),
+      supabase
+        .from("scan_items")
+        .select("id", { count: "exact", head: true })
+        .eq("session_id", session.id)
+        .eq("status", "processing"),
+      supabase
+        .from("scan_items")
+        .select("id", { count: "exact", head: true })
+        .eq("session_id", session.id)
+        .eq("status", "matched")
+        .is("inventory_item_id", null),
+    ]);
+    const pendingUploads = queued.count ?? 0;
+    const pendingRecognition = processing.count ?? 0;
+    const pendingSaves = matched.count ?? 0;
+    if (pendingUploads + pendingRecognition + pendingSaves > 0) {
+      return NextResponse.json(
+        {
+          error: "Session still has pending scans. Finish them before ending.",
+          code: "SESSION_PENDING",
+          pendingUploads,
+          pendingRecognition,
+          pendingSaves,
+        },
+        { status: 409 }
+      );
+    }
+  }
+
+  const { error: updateErr } = await supabase
+    .from("scan_sessions")
+    .update({ status, updated_at: new Date().toISOString() })
+    .eq("id", session.id)
+    .eq("business_id", session.business_id);
+
+  if (updateErr) {
+    return NextResponse.json({ error: updateErr.message }, { status: 500 });
+  }
+
+  await recomputeSessionCounters(supabase, session.id);
+
+  const [totalCount, savedCount, failedCount, reviewCount] = await Promise.all([
+    supabase
+      .from("scan_items")
+      .select("id", { count: "exact", head: true })
+      .eq("session_id", session.id),
+    supabase
+      .from("scan_items")
+      .select("id", { count: "exact", head: true })
+      .eq("session_id", session.id)
+      .eq("status", "added_to_inventory"),
+    supabase
+      .from("scan_items")
+      .select("id", { count: "exact", head: true })
+      .eq("session_id", session.id)
+      .eq("status", "failed"),
+    supabase
+      .from("scan_items")
+      .select("id", { count: "exact", head: true })
+      .eq("session_id", session.id)
+      .eq("status", "needs_review"),
+  ]);
+
+  const summary = {
+    totalScans: totalCount.count ?? 0,
+    saved: savedCount.count ?? 0,
+    needsReview: reviewCount.count ?? 0,
+    failed: failedCount.count ?? 0,
+  };
+
+  return NextResponse.json(
+    { ok: true, status, summary },
+    { headers: rate.headers }
+  );
 }
 
 export async function POST(
   request: Request,
   context: { params: Promise<{ token: string }> }
 ) {
+  const uploadStartedAt = performance.now();
+  const devicePlatform = detectDevicePlatform(request.headers.get("user-agent"));
   const { token } = await context.params;
   const { supabase, user, viaQrToken } = await resolveMobileClient(token);
   if (!supabase) {
@@ -252,6 +453,24 @@ export async function POST(
     );
   }
 
+  // Validate and buffer the back image before writing anything to storage so a
+  // rejected back image never leaves an orphan front image.
+  let backMime: string | null = null;
+  let backBuffer: Buffer | null = null;
+  if (backFile instanceof File && backFile.size > 0) {
+    if (backFile.size > MAX_SCAN_UPLOAD_BYTES) {
+      return NextResponse.json({ error: "Back image exceeds 15 MB limit." }, { status: 400 });
+    }
+    backMime = backFile.type || "image/jpeg";
+    if (!ALLOWED_SCAN_UPLOAD_MIME.has(backMime)) {
+      return NextResponse.json(
+        { error: `Unsupported back image type: ${backMime}` },
+        { status: 400 }
+      );
+    }
+    backBuffer = Buffer.from(await backFile.arrayBuffer());
+  }
+
   const frontBuffer = Buffer.from(await frontFile.arrayBuffer());
   const contentHash = createHash("sha256")
     .update(session.id)
@@ -268,6 +487,18 @@ export async function POST(
   const shouldReprocess = shouldReprocessUpload(existing);
 
   if (existing && !shouldReprocess) {
+    void recordScanTelemetry(supabase, {
+      sessionId: session.id,
+      scanItemId: existing.id,
+      stage: "upload",
+      outcome: "skipped",
+      durationMs: performance.now() - uploadStartedAt,
+      rawBytes: frontBuffer.length,
+      detectedGame: null,
+      devicePlatform,
+      errorCode: "DUPLICATE_UPLOAD",
+      meta: { reprocessed: false, mimeType: frontMime },
+    });
     return NextResponse.json({
       duplicate: true,
       scanItemId: existing.id,
@@ -331,6 +562,18 @@ export async function POST(
     .upload(frontPath, frontBuffer, { contentType: frontMime, upsert: false });
 
   if (uploadErr) {
+    void recordScanTelemetry(supabase, {
+      sessionId: session.id,
+      scanItemId: itemId,
+      stage: "upload",
+      outcome: "error",
+      durationMs: performance.now() - uploadStartedAt,
+      rawBytes: frontBuffer.length,
+      detectedGame: null,
+      devicePlatform,
+      errorCode: "STORAGE_UPLOAD_FAILED",
+      meta: { reprocessed: Boolean(existing) },
+    });
     return NextResponse.json(
       { error: `Storage upload failed: ${uploadErr.message}` },
       { status: 500 }
@@ -338,21 +581,8 @@ export async function POST(
   }
 
   let backPath: string | null = existing?.back_image_path ?? null;
-  let backBuffer: Buffer | null = null;
-  let backMime: string | null = null;
 
-  if (backFile instanceof File && backFile.size > 0) {
-    if (backFile.size > MAX_SCAN_UPLOAD_BYTES) {
-      return NextResponse.json({ error: "Back image exceeds 15 MB limit." }, { status: 400 });
-    }
-    backMime = backFile.type || "image/jpeg";
-    if (!ALLOWED_SCAN_UPLOAD_MIME.has(backMime)) {
-      return NextResponse.json(
-        { error: `Unsupported back image type: ${backMime}` },
-        { status: 400 }
-      );
-    }
-    backBuffer = Buffer.from(await backFile.arrayBuffer());
+  if (backBuffer && backMime) {
     const backExt = scanUploadFileExtension(backMime);
     backPath = `${session.business_id}/${session.id}/${itemId}${
       retryTag ? `-${retryTag}` : ""
@@ -361,6 +591,18 @@ export async function POST(
       .from("card-scans")
       .upload(backPath, backBuffer, { contentType: backMime, upsert: false });
     if (backUploadErr) {
+      void recordScanTelemetry(supabase, {
+        sessionId: session.id,
+        scanItemId: itemId,
+        stage: "upload",
+        outcome: "error",
+        durationMs: performance.now() - uploadStartedAt,
+        rawBytes: frontBuffer.length + (backBuffer?.length ?? 0),
+        detectedGame: null,
+        devicePlatform,
+        errorCode: "STORAGE_UPLOAD_FAILED",
+        meta: { reprocessed: Boolean(existing), side: "back" },
+      });
       return NextResponse.json(
         { error: `Back image upload failed: ${backUploadErr.message}` },
         { status: 500 }
@@ -382,7 +624,18 @@ export async function POST(
         game_hint: gameHint,
         error_message: null,
         review_reason: null,
+        diagnostic_reason: null,
         confidence_score: null,
+        matched_catalog_id: null,
+        condition_estimate: null,
+        market_price_snapshot: null,
+        market_price: null,
+        manual_price: null,
+        price_status: "unavailable",
+        price_updated_at: null,
+        currency: null,
+        price_source: null,
+        price_retrieved_at: null,
       })
       .eq("id", itemId)
       .eq("business_id", session.business_id);
@@ -426,6 +679,7 @@ export async function POST(
           ? null
           : preferences.defaultLanguage,
       conditionMode: preferences.conditionMode,
+      devicePlatform,
     },
     idempotencyKey: contentHash,
   });
@@ -450,6 +704,18 @@ export async function POST(
       },
       supabase
     );
+    void recordScanTelemetry(supabase, {
+      sessionId: session.id,
+      scanItemId: itemId,
+      stage: "upload",
+      outcome: "error",
+      durationMs: performance.now() - uploadStartedAt,
+      rawBytes: frontBuffer.length + (backBuffer?.length ?? 0),
+      detectedGame: null,
+      devicePlatform,
+      errorCode: "ENQUEUE_FAILED",
+      meta: { reprocessed: Boolean(existing) },
+    });
     return NextResponse.json(
       {
         error: "Could not queue recognition job. Please retry.",
@@ -495,6 +761,22 @@ export async function POST(
         supabase
       );
     }
+  });
+
+  void recordScanTelemetry(supabase, {
+    sessionId: session.id,
+    scanItemId: itemId,
+    stage: "upload",
+    outcome: "ok",
+    durationMs: performance.now() - uploadStartedAt,
+    rawBytes: frontBuffer.length + (backBuffer?.length ?? 0),
+    detectedGame: null,
+    devicePlatform,
+    meta: {
+      reprocessed: Boolean(existing),
+      mimeType: frontMime,
+      hasBack: Boolean(backBuffer),
+    },
   });
 
   return NextResponse.json(
